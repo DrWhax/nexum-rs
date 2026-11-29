@@ -33,6 +33,150 @@ const MAX_CONCURRENT_QUERIES: usize = 128;
 const MAX_UDP_DNS_LEN: usize = 4096;
 const MAX_TCP_DNS_LEN: usize = 16384;
 const MAX_DYNAMIC_IFACES: usize = 16;
+const DOT_FALLBACK_INITIAL_SECS: u64 = 60;
+const DOT_FALLBACK_MAX_SECS: u64 = 300;
+const DOT_PROBE_TIMEOUT_SECS: u64 = 3;
+
+/// 3-state circuit breaker governing DoT (port 853) -> DoH (port 443) failover and recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpstreamTransportState {
+    /// Normal operation: DoT (port 853) is primary.
+    DotPrimary,
+    /// DoT failed: all public queries go directly to DoH (port 443) with zero 853 timeout penalty.
+    DohFallback {
+        retry_dot_at: Instant,
+        backoff_secs: u64,
+    },
+    /// Exactly one in-flight query is probing DoT (port 853) for recovery; concurrent queries stay on DoH.
+    HalfOpenProbe {
+        backoff_secs: u64,
+        started_at: Instant,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportChoice {
+    TryDot { is_probe: bool },
+    UseDohDirect,
+}
+
+#[derive(Debug)]
+pub struct DotCircuitBreaker {
+    state: UpstreamTransportState,
+}
+
+impl DotCircuitBreaker {
+    pub fn new() -> Self {
+        Self {
+            state: UpstreamTransportState::DotPrimary,
+        }
+    }
+
+    pub fn state(&self) -> UpstreamTransportState {
+        self.state
+    }
+
+    pub fn choose(&mut self, now: Instant, has_doh: bool) -> TransportChoice {
+        if !has_doh {
+            return TransportChoice::TryDot { is_probe: false };
+        }
+        match self.state {
+            UpstreamTransportState::DotPrimary => TransportChoice::TryDot { is_probe: false },
+            UpstreamTransportState::DohFallback {
+                retry_dot_at,
+                backoff_secs,
+            } => {
+                if now >= retry_dot_at {
+                    self.state = UpstreamTransportState::HalfOpenProbe {
+                        backoff_secs,
+                        started_at: now,
+                    };
+                    TransportChoice::TryDot { is_probe: true }
+                } else {
+                    TransportChoice::UseDohDirect
+                }
+            }
+            UpstreamTransportState::HalfOpenProbe {
+                backoff_secs,
+                started_at,
+            } => {
+                // Safety valve in case an in-flight probe task was cancelled before reporting
+                if now.saturating_duration_since(started_at) >= Duration::from_secs(10) {
+                    self.state = UpstreamTransportState::HalfOpenProbe {
+                        backoff_secs,
+                        started_at: now,
+                    };
+                    TransportChoice::TryDot { is_probe: true }
+                } else {
+                    TransportChoice::UseDohDirect
+                }
+            }
+        }
+    }
+
+    /// Record a successful DoT reply (including real `NXDomain`/`NoRecordsFound` from the DoT server).
+    /// Returns `true` if the circuit transitioned back from fallback/probe to `DotPrimary`.
+    pub fn on_dot_success(&mut self) -> bool {
+        let recovered = self.state != UpstreamTransportState::DotPrimary;
+        self.state = UpstreamTransportState::DotPrimary;
+        recovered
+    }
+
+    /// Record a DoT transport/timeout failure. Returns the newly scheduled backoff duration (seconds)
+    /// when tripping or extending `DohFallback`, or `None` if DoH is unavailable.
+    pub fn on_dot_transport_failure(&mut self, now: Instant, has_doh: bool) -> Option<u64> {
+        if !has_doh {
+            return None;
+        }
+        match self.state {
+            UpstreamTransportState::DotPrimary => {
+                let next = DOT_FALLBACK_INITIAL_SECS;
+                self.state = UpstreamTransportState::DohFallback {
+                    retry_dot_at: now + Duration::from_secs(next),
+                    backoff_secs: next,
+                };
+                Some(next)
+            }
+            UpstreamTransportState::HalfOpenProbe { backoff_secs, .. } => {
+                let next = (backoff_secs.saturating_mul(2)).min(DOT_FALLBACK_MAX_SECS);
+                self.state = UpstreamTransportState::DohFallback {
+                    retry_dot_at: now + Duration::from_secs(next),
+                    backoff_secs: next,
+                };
+                Some(next)
+            }
+            UpstreamTransportState::DohFallback { backoff_secs, .. } => {
+                // Another concurrent in-flight DoT query failed after we already tripped; don't double-backoff
+                Some(backoff_secs)
+            }
+        }
+    }
+
+    /// Reset circuit to `DotPrimary` when the underlying network/DNS servers genuinely change.
+    /// Returns `true` if a degraded state was reset.
+    pub fn on_network_changed(&mut self) -> bool {
+        let was_degraded = self.state != UpstreamTransportState::DotPrimary;
+        self.state = UpstreamTransportState::DotPrimary;
+        was_degraded
+    }
+
+    pub fn snapshot(&self, now: Instant) -> (&'static str, u64) {
+        match self.state {
+            UpstreamTransportState::DotPrimary => ("dot", 0),
+            UpstreamTransportState::DohFallback { retry_dot_at, .. } => {
+                let rem = retry_dot_at.saturating_duration_since(now).as_secs();
+                ("doh_fallback", rem)
+            }
+            UpstreamTransportState::HalfOpenProbe { .. } => ("dot_probe", 0),
+        }
+    }
+}
+
+impl Default for DotCircuitBreaker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 struct StaticSplitEntry {
     domains: Vec<String>,
@@ -59,6 +203,7 @@ pub struct DnsEngine {
     cfg: DnsConfig,
     dot_resolver: TokioResolver,
     doh_resolver: Option<TokioResolver>,
+    dot_circuit: std::sync::Mutex<DotCircuitBreaker>,
     static_splits: Vec<StaticSplitEntry>,
     dynamic_dns: RwLock<BTreeMap<String, DynamicIfaceDns>>,
     captive_until: RwLock<Option<Instant>>,
@@ -217,6 +362,7 @@ impl DnsEngine {
             cfg,
             dot_resolver,
             doh_resolver,
+            dot_circuit: std::sync::Mutex::new(DotCircuitBreaker::new()),
             static_splits,
             dynamic_dns: RwLock::new(BTreeMap::new()),
             captive_until: RwLock::new(None),
@@ -340,6 +486,14 @@ impl DnsEngine {
             );
             return;
         }
+        let prev_active = dyn_map
+            .iter()
+            .filter(|(_, v)| v.resolver.is_some())
+            .min_by_key(|(_, v)| v.metric)
+            .map(|(k, _)| k.clone());
+        let entry_changed = dyn_map.get(&iface).is_none_or(|prev| {
+            prev.servers != valid_servers || prev.search_domains != clean_domains || prev.metric != metric
+        });
         info!(
             iface = %iface,
             metric,
@@ -356,11 +510,27 @@ impl DnsEngine {
                 resolver,
             },
         );
+        let new_active = dyn_map
+            .iter()
+            .filter(|(_, v)| v.resolver.is_some())
+            .min_by_key(|(_, v)| v.metric)
+            .map(|(k, _)| k.clone());
+        drop(dyn_map);
+        // Only reset DoH fallback circuit when network topology/DNS servers actually changed
+        // (ignores identical periodic IPv6 RA refreshes on the same firewalled network).
+        if (entry_changed || prev_active != new_active)
+            && self.dot_circuit.lock().unwrap().on_network_changed()
+        {
+            info!("Network/DNS configuration changed; reset DoT circuit breaker to DotPrimary");
+        }
     }
 
     pub async fn clear_dynamic_dns(&self, iface: &str) {
         if self.dynamic_dns.write().await.remove(iface).is_some() {
             info!(iface = %iface, "Cleared dynamic DNS servers for interface");
+            if self.dot_circuit.lock().unwrap().on_network_changed() {
+                info!("Interface removed; reset DoT circuit breaker to DotPrimary");
+            }
         }
     }
 
@@ -402,21 +572,35 @@ impl DnsEngine {
             .flat_map(|s| s.domains.iter().cloned())
             .collect();
 
+        let (transport_state, dot_retry_in_secs) =
+            self.dot_circuit.lock().unwrap().snapshot(Instant::now());
+        let active_transport = if captive_rem > 0 {
+            "captive_portal".to_string()
+        } else {
+            transport_state.to_string()
+        };
+
+        let dnssec_tag = if self.cfg.dnssec { " + DNSSEC" } else { "" };
         let mode = if captive_rem > 0 {
             format!("Captive Portal ({captive_rem}s)")
-        } else if self.cfg.dnssec && self.doh_resolver.is_some() {
-            "Encrypted DoT/DoH + DNSSEC".into()
-        } else if self.cfg.dnssec {
-            "Encrypted DoT + DNSSEC".into()
-        } else if self.doh_resolver.is_some() {
-            "Encrypted DoT/DoH".into()
         } else {
-            "Encrypted DoT".into()
+            match transport_state {
+                "doh_fallback" => {
+                    format!("Encrypted DoH fallback (retry DoT in {dot_retry_in_secs}s){dnssec_tag}")
+                }
+                "dot_probe" => format!("Probing DoT (DoH active){dnssec_tag}"),
+                _ if self.doh_resolver.is_some() => {
+                    format!("Encrypted DoT (DoH standby){dnssec_tag}")
+                }
+                _ => format!("Encrypted DoT{dnssec_tag}"),
+            }
         };
 
         DnsDaemonStatus {
             listen: self.cfg.listen.to_string(),
             mode,
+            active_transport,
+            dot_retry_in_secs: if captive_rem > 0 { 0 } else { dot_retry_in_secs },
             dnssec_enabled: self.cfg.dnssec,
             block_dns_rebinding: self.block_rebinding.load(Ordering::Relaxed),
             captive_portal_remaining_secs: captive_rem,
@@ -536,31 +720,80 @@ impl DnsEngine {
             RouteKind::CaptivePortal => {
                 self.queries_captive_portal.fetch_add(1, Ordering::Relaxed);
             }
-            RouteKind::EncryptedDot => {
-                self.queries_encrypted_dot.fetch_add(1, Ordering::Relaxed);
-            }
+            RouteKind::EncryptedDot => {}
         }
 
         debug!(qname = %qname_lower, ?qtype, ?route_kind, "Resolving DNS query");
 
-        let mut lookup_res = resolver.lookup(query.name().clone(), qtype).await;
-        if route_kind == RouteKind::EncryptedDot
-            && let Err(ref dot_err) = lookup_res
-            && !dot_err.is_nx_domain()
-            && !dot_err.is_no_records_found()
-            && let Some(doh) = &self.doh_resolver
-        {
-            debug!(
-                qname = %qname_lower,
-                err = %dot_err,
-                "DoT (port 853) failed; falling back to encrypted DoH (port 443)"
-            );
-            let doh_res = doh.lookup(query.name().clone(), qtype).await;
-            if doh_res.is_ok() {
-                self.queries_encrypted_doh.fetch_add(1, Ordering::Relaxed);
+        let lookup_res = if route_kind == RouteKind::EncryptedDot {
+            let has_doh = self.doh_resolver.is_some();
+            let choice = self.dot_circuit.lock().unwrap().choose(Instant::now(), has_doh);
+            match choice {
+                TransportChoice::UseDohDirect => {
+                    // Circuit breaker open (or another query is already probing DoT):
+                    // go directly to DoH (443) with zero 853 timeout penalty & full DoH cache hit!
+                    self.queries_encrypted_doh.fetch_add(1, Ordering::Relaxed);
+                    self.doh_resolver
+                        .as_ref()
+                        .unwrap()
+                        .lookup(query.name().clone(), qtype)
+                        .await
+                }
+                TransportChoice::TryDot { is_probe } => {
+                    let dot_attempt = if is_probe {
+                        match tokio::time::timeout(
+                            Duration::from_secs(DOT_PROBE_TIMEOUT_SECS),
+                            self.dot_resolver.lookup(query.name().clone(), qtype),
+                        )
+                        .await
+                        {
+                            Ok(r) => Some(r),
+                            Err(_) => None, // Probe timed out -> treat as transport failure
+                        }
+                    } else {
+                        Some(self.dot_resolver.lookup(query.name().clone(), qtype).await)
+                    };
+
+                    let dot_is_transport_err = match &dot_attempt {
+                        None => true,
+                        Some(Ok(_)) => false,
+                        Some(Err(e)) => !e.is_nx_domain() && !e.is_no_records_found(),
+                    };
+
+                    if !dot_is_transport_err {
+                        self.queries_encrypted_dot.fetch_add(1, Ordering::Relaxed);
+                        if self.dot_circuit.lock().unwrap().on_dot_success() {
+                            info!(
+                                qname = %qname_lower,
+                                "DoT (port 853) recovered; switched back from DoH fallback to DotPrimary"
+                            );
+                        }
+                        dot_attempt.unwrap()
+                    } else if let Some(doh) = &self.doh_resolver {
+                        if let Some(backoff_secs) = self
+                            .dot_circuit
+                            .lock()
+                            .unwrap()
+                            .on_dot_transport_failure(Instant::now(), true)
+                        {
+                            warn!(
+                                qname = %qname_lower,
+                                is_probe,
+                                retry_dot_in_secs = backoff_secs,
+                                "DoT (port 853) unreachable; using encrypted DoH (port 443) fallback"
+                            );
+                        }
+                        self.queries_encrypted_doh.fetch_add(1, Ordering::Relaxed);
+                        doh.lookup(query.name().clone(), qtype).await
+                    } else {
+                        self.queries_encrypted_dot.fetch_add(1, Ordering::Relaxed);
+                        dot_attempt.unwrap()
+                    }
+                }
             }
-            lookup_res = doh_res;
-        }
+        } else {
+            resolver.lookup(query.name().clone(), qtype).await
+        };
 
         match lookup_res {
             Ok(lookup) => {
@@ -786,5 +1019,55 @@ mod tests {
         assert!(!is_safe_dynamic_lan_suffix("google.com."));
         assert!(!is_safe_dynamic_lan_suffix("github.com."));
         assert!(!is_safe_dynamic_lan_suffix("evilhome."));
+    }
+
+    #[test]
+    fn dot_doh_circuit_breaker_transitions_backoff_single_probe_and_recovery() {
+        let mut cb = DotCircuitBreaker::new();
+        let t0 = Instant::now();
+
+        // 1. Starts in DotPrimary
+        assert_eq!(cb.choose(t0, true), TransportChoice::TryDot { is_probe: false });
+        assert_eq!(cb.snapshot(t0), ("dot", 0));
+
+        // 2. First DoT transport failure trips circuit into DohFallback for 60s
+        assert_eq!(cb.on_dot_transport_failure(t0, true), Some(60));
+        assert_eq!(cb.snapshot(t0 + Duration::from_secs(10)), ("doh_fallback", 50));
+
+        // 3. Subsequent queries during backoff bypass 853 completely (zero timeout penalty!)
+        assert_eq!(
+            cb.choose(t0 + Duration::from_secs(30), true),
+            TransportChoice::UseDohDirect
+        );
+
+        // 4. When 60s expires, EXACTLY ONE query gets HalfOpenProbe; concurrent queries stay on DoH!
+        let t60 = t0 + Duration::from_secs(60);
+        assert_eq!(cb.choose(t60, true), TransportChoice::TryDot { is_probe: true });
+        assert_eq!(cb.snapshot(t60), ("dot_probe", 0));
+        assert_eq!(
+            cb.choose(t60 + Duration::from_millis(50), true),
+            TransportChoice::UseDohDirect
+        );
+
+        // 5. Probe fails -> exponential backoff doubles 60 -> 120 -> 240 -> 300 (capped)
+        assert_eq!(cb.on_dot_transport_failure(t60 + Duration::from_secs(1), true), Some(120));
+        let t181 = t60 + Duration::from_secs(121);
+        assert_eq!(cb.choose(t181, true), TransportChoice::TryDot { is_probe: true });
+        assert_eq!(cb.on_dot_transport_failure(t181, true), Some(240));
+        let t421 = t181 + Duration::from_secs(240);
+        assert_eq!(cb.choose(t421, true), TransportChoice::TryDot { is_probe: true });
+        assert_eq!(cb.on_dot_transport_failure(t421, true), Some(300));
+
+        // 6. Probe succeeds -> immediately recovers to DotPrimary and resets backoff!
+        let t721 = t421 + Duration::from_secs(300);
+        assert_eq!(cb.choose(t721, true), TransportChoice::TryDot { is_probe: true });
+        assert!(cb.on_dot_success());
+        assert_eq!(cb.snapshot(t721), ("dot", 0));
+        assert_eq!(cb.on_dot_transport_failure(t721, true), Some(60));
+
+        // 7. Network change immediately resets DohFallback -> DotPrimary
+        assert!(cb.on_network_changed());
+        assert_eq!(cb.snapshot(t721), ("dot", 0));
+        assert!(!cb.on_network_changed());
     }
 }

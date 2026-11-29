@@ -70,6 +70,12 @@ pub struct DnsStatsSnapshot {
 pub struct DnsDaemonStatus {
     pub listen: String,
     pub mode: String,
+    /// Active encrypted upstream transport state: `"dot"`, `"doh_fallback"`, `"dot_probe"`, or `"captive_portal"`.
+    #[serde(default)]
+    pub active_transport: String,
+    /// Seconds until next DoT (port 853) recovery probe when in `"doh_fallback"` state (`0` otherwise).
+    #[serde(default)]
+    pub dot_retry_in_secs: u64,
     pub dnssec_enabled: bool,
     pub block_dns_rebinding: bool,
     pub captive_portal_remaining_secs: u64,
