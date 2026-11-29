@@ -8,6 +8,7 @@ description = "Command-line control utility for nexum-rs (Wi-Fi, Bluetooth, L3 n
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+libc = "0.2"
 nexum-bt = { path = "../nexum-bt" }
 nexum-dnsd = { path = "../nexum-dnsd" }
 nexum-eth = { path = "../nexum-eth" }
@@ -15,3 +16,6 @@ nexum-netd = { path = "../nexum-netd" }
 nexum-wifi = { path = "../nexum-wifi" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[dev-dependencies]
+toml = "0.8"

@@ -128,7 +128,17 @@
 
 ## Hardware-Specific Configuration Before Installing
 
-The deployment templates in [`deploy/`](deploy/) default to the reference Tiger Lake laptop (`kafkax64`). Check and update these values for your machine before installing:
+Run the interactive setup wizard to auto-detect this machine's hardware (Intel AX201 PCI slot, VT-d IOMMU group, OTP MAC, BT USB port, USB CDC-ECM Ethernet adapter, wired NICs, desktop user/UID, Tailscale MagicDNS suffix, and `ntpd-rs`) and generate a tailored deployment bundle with sane defaults:
+
+```bash
+nexumctl init --output-dir ./my-host-deploy
+# Inspect generated configs, then apply:
+sudo ./my-host-deploy/apply.sh
+```
+
+Or pass `--yes --dry-run` to preview auto-detected hardware non-interactively.
+
+If configuring manually, the templates in [`deploy/`](deploy/) default to the reference Tiger Lake laptop (`kafkax64`). Check and update these values for your machine:
 
 | Value | Where to check on your machine | Files to update in `deploy/` |
 | :--- | :--- | :--- |

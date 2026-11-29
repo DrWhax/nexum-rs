@@ -1,0 +1,1007 @@
+//! Interactive setup wizard (`nexumctl init`) for bootstrapping `nexum-rs` on any Linux host.
+//!
+//! Probes `/sys` for Intel AX201 Wi-Fi (PCI + VT-d IOMMU group + OTP MAC), Intel AX201 USB BT,
+//! USB CDC-ECM Gigabit Ethernet, physical wired NICs, Tailscale MagicDNS suffix, Landlock/VT-d
+//! readiness, and desktop user/UID — then generates a tailored, ready-to-install deployment bundle.
+
+use anyhow::{Context, Result, bail};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, BufRead, Write};
+use std::path::Path;
+use std::process::Command;
+
+#[derive(Debug, Clone, Default)]
+pub struct WifiProbe {
+    pub pci_dev: String,
+    pub iommu_group: u32,
+    pub sole_in_group: bool,
+    pub otp_mac: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UsbEthProbe {
+    pub vid_pid: String,
+    pub vid: String,
+    pub pid: String,
+    pub usb_port: String,
+    pub mac: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HostProbe {
+    pub desktop_user: String,
+    pub desktop_uid: u32,
+    pub vtd_enabled: bool,
+    pub landlock_enabled: bool,
+    pub wifi: Option<WifiProbe>,
+    pub bt_usb_port: Option<String>,
+    pub usb_eth: Option<UsbEthProbe>,
+    pub wired_ifaces: Vec<String>,
+    pub tailscale_suffix: Option<String>,
+    pub has_ntpd_rs: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct InitAnswers {
+    pub desktop_user: String,
+    pub desktop_uid: u32,
+    pub enable_wifi: bool,
+    pub wifi_pci: String,
+    pub wifi_iommu_group: u32,
+    pub wifi_mac: String,
+    pub enable_bt: bool,
+    pub bt_usb_port: String,
+    pub enable_usb_eth: bool,
+    pub usb_eth_vid: String,
+    pub usb_eth_pid: String,
+    pub usb_eth_mac: String,
+    pub enable_netd: bool,
+    pub wired_ifaces: Vec<String>,
+    pub enable_ipv6: bool,
+    pub enable_dnsd: bool,
+    pub dnssec: bool,
+    pub blocklist: bool,
+    pub tailscale_suffix: Option<String>,
+    pub enable_nts: bool,
+}
+
+impl InitAnswers {
+    pub fn from_probe(p: &HostProbe) -> Self {
+        let (enable_wifi, wifi_pci, wifi_iommu_group, wifi_mac) = match &p.wifi {
+            Some(w) => (
+                w.sole_in_group && p.vtd_enabled,
+                w.pci_dev.clone(),
+                w.iommu_group,
+                w.otp_mac
+                    .clone()
+                    .unwrap_or_else(|| "02:00:00:00:00:01".into()),
+            ),
+            None => (
+                false,
+                "0000:00:14.3".into(),
+                10,
+                "02:00:00:00:00:01".into(),
+            ),
+        };
+        let (enable_bt, bt_usb_port) = match &p.bt_usb_port {
+            Some(port) => (true, port.clone()),
+            None => (false, "3-10".into()),
+        };
+        let (enable_usb_eth, usb_eth_vid, usb_eth_pid, usb_eth_mac) = match &p.usb_eth {
+            Some(e) => (
+                true,
+                e.vid.clone(),
+                e.pid.clone(),
+                e.mac.clone().unwrap_or_else(|| "02:00:00:00:00:02".into()),
+            ),
+            None => (false, "0bda".into(), "8153".into(), "02:00:00:00:00:02".into()),
+        };
+        Self {
+            desktop_user: p.desktop_user.clone(),
+            desktop_uid: p.desktop_uid,
+            enable_wifi,
+            wifi_pci,
+            wifi_iommu_group,
+            wifi_mac,
+            enable_bt,
+            bt_usb_port,
+            enable_usb_eth,
+            usb_eth_vid,
+            usb_eth_pid,
+            usb_eth_mac,
+            enable_netd: true,
+            wired_ifaces: p.wired_ifaces.clone(),
+            enable_ipv6: true,
+            enable_dnsd: true,
+            dnssec: true,
+            blocklist: true,
+            tailscale_suffix: p.tailscale_suffix.clone(),
+            enable_nts: p.has_ntpd_rs,
+        }
+    }
+}
+
+fn read_trimmed(path: &Path) -> Option<String> {
+    fs::read_to_string(path).ok().map(|s| s.trim().to_string())
+}
+
+fn detect_desktop_user() -> (String, u32) {
+    let user = std::env::var("SUDO_USER")
+        .ok()
+        .filter(|u| !u.is_empty() && u != "root")
+        .or_else(|| std::env::var("USER").ok().filter(|u| !u.is_empty()))
+        .unwrap_or_else(|| "user".into());
+
+    #[cfg(unix)]
+    let uid = {
+        std::ffi::CString::new(user.as_str())
+            .ok()
+            .and_then(|c| {
+                let pw = unsafe { libc::getpwnam(c.as_ptr()) };
+                if pw.is_null() {
+                    None
+                } else {
+                    Some(unsafe { (*pw).pw_uid })
+                }
+            })
+            .unwrap_or_else(|| unsafe { libc::getuid() })
+    };
+    #[cfg(not(unix))]
+    let uid = 1000u32;
+
+    (user, uid)
+}
+
+fn probe_wifi() -> Option<WifiProbe> {
+    let entries = fs::read_dir("/sys/bus/pci/devices").ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let vid = read_trimmed(&path.join("vendor")).unwrap_or_default();
+        let pid = read_trimmed(&path.join("device")).unwrap_or_default();
+        let class = read_trimmed(&path.join("class")).unwrap_or_default();
+        if vid == "0x8086" && pid == "0xa0f0" && class == "0x028000" {
+            let pci_dev = entry.file_name().to_string_lossy().into_owned();
+            let iommu_link = fs::read_link(path.join("iommu_group")).ok();
+            let iommu_group = iommu_link
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            let group_devs: Vec<String> = fs::read_dir(path.join("iommu_group/devices"))
+                .ok()
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|d| d.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let sole_in_group = group_devs.len() == 1 && group_devs[0] == pci_dev;
+
+            // Check kernel netdev under PCI device (before unbind) OR existing wlan-rs0 TAP MAC
+            let mut otp_mac = fs::read_dir(path.join("net"))
+                .ok()
+                .and_then(|mut rd| rd.next())
+                .and_then(|e| e.ok())
+                .and_then(|e| read_trimmed(&e.path().join("address")));
+            if otp_mac.is_none() {
+                otp_mac = read_trimmed(Path::new("/sys/class/net/wlan-rs0/address"));
+            }
+
+            return Some(WifiProbe {
+                pci_dev,
+                iommu_group,
+                sole_in_group,
+                otp_mac,
+            });
+        }
+    }
+    None
+}
+
+fn probe_usb_devices() -> (Option<String>, Option<UsbEthProbe>) {
+    let mut bt_port = None;
+    let mut usb_eth = None;
+
+    let Ok(entries) = fs::read_dir("/sys/bus/usb/devices") else {
+        return (None, None);
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.contains(':') || name.starts_with("usb") {
+            continue;
+        }
+        let path = entry.path();
+        let Some(vid) = read_trimmed(&path.join("idVendor")) else {
+            continue;
+        };
+        let Some(pid) = read_trimmed(&path.join("idProduct")) else {
+            continue;
+        };
+        if vid.eq_ignore_ascii_case("8087") && pid.eq_ignore_ascii_case("0026") {
+            bt_port = Some(name.clone());
+        }
+        let is_rtl8153 = vid.eq_ignore_ascii_case("0bda") && pid.eq_ignore_ascii_case("8153");
+        let has_cdc_ecm = fs::read_dir(&path)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|sub| {
+                let p = sub.path();
+                read_trimmed(&p.join("bInterfaceClass")).as_deref() == Some("02")
+                    && read_trimmed(&p.join("bInterfaceSubClass")).as_deref() == Some("06")
+            });
+        if (is_rtl8153 || has_cdc_ecm) && usb_eth.is_none() {
+            let mut mac = read_trimmed(Path::new("/sys/class/net/eth-rs0/address"));
+            if mac.is_none() {
+                mac = fs::read_dir(&path)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .find_map(|sub| {
+                        fs::read_dir(sub.path().join("net"))
+                            .ok()
+                            .and_then(|mut rd| rd.next())
+                            .and_then(|n| n.ok())
+                            .and_then(|n| read_trimmed(&n.path().join("address")))
+                    });
+            }
+            usb_eth = Some(UsbEthProbe {
+                vid_pid: format!("{vid}:{pid}"),
+                vid,
+                pid,
+                usb_port: name,
+                mac,
+            });
+        }
+    }
+    (bt_port, usb_eth)
+}
+
+fn probe_wired_ifaces() -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir("/sys/class/net") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "lo"
+            || name.starts_with("docker")
+            || name.starts_with("tailscale")
+            || name.starts_with("veth")
+            || name.starts_with("br-")
+            || name.starts_with("virbr")
+            || name.starts_with("wg")
+            || name.starts_with("wlan")
+            || name.starts_with("wlp")
+            || name.starts_with("eth-rs")
+        {
+            continue;
+        }
+        let path = entry.path();
+        if !path.join("device").exists() || path.join("wireless").exists() {
+            continue;
+        }
+        if read_trimmed(&path.join("type")).as_deref() == Some("1") {
+            out.push(name);
+        }
+    }
+    out.sort();
+    out
+}
+
+fn probe_tailscale_suffix() -> Option<String> {
+    let out = Command::new("tailscale")
+        .args(["status", "--json"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let suf = val.get("MagicDNSSuffix")?.as_str()?.trim();
+    if suf.is_empty() {
+        None
+    } else if suf.ends_with('.') {
+        Some(suf.to_string())
+    } else {
+        Some(format!("{suf}."))
+    }
+}
+
+pub fn probe_host() -> HostProbe {
+    let (desktop_user, desktop_uid) = detect_desktop_user();
+    let vtd_enabled = fs::read_dir("/sys/kernel/iommu_groups")
+        .ok()
+        .and_then(|mut rd| rd.next())
+        .is_some();
+    let landlock_enabled = read_trimmed(Path::new("/sys/kernel/security/lsm"))
+        .map(|s| s.split(',').any(|m| m.trim() == "landlock"))
+        .unwrap_or(false);
+    let wifi = probe_wifi();
+    let (bt_usb_port, usb_eth) = probe_usb_devices();
+    let wired_ifaces = probe_wired_ifaces();
+    let tailscale_suffix = probe_tailscale_suffix();
+    let has_ntpd_rs = Path::new("/usr/bin/ntp-ctl").exists()
+        || Path::new("/usr/bin/ntp-daemon").exists()
+        || Path::new("/etc/ntpd-rs").exists();
+
+    HostProbe {
+        desktop_user,
+        desktop_uid,
+        vtd_enabled,
+        landlock_enabled,
+        wifi,
+        bt_usb_port,
+        usb_eth,
+        wired_ifaces,
+        tailscale_suffix,
+        has_ntpd_rs,
+    }
+}
+
+fn prompt_bool(label: &str, default: bool) -> Result<bool> {
+    let hint = if default { "Y/n" } else { "y/N" };
+    print!("{label} [{hint}]: ");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    io::stdin().lock().read_line(&mut line)?;
+    let trimmed = line.trim().to_ascii_lowercase();
+    Ok(match trimmed.as_str() {
+        "" => default,
+        "y" | "yes" => true,
+        "n" | "no" => false,
+        _ => default,
+    })
+}
+
+fn prompt_string(label: &str, default: &str) -> Result<String> {
+    print!("{label} [{default}]: ");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    io::stdin().lock().read_line(&mut line)?;
+    let trimmed = line.trim();
+    Ok(if trimmed.is_empty() {
+        default.to_string()
+    } else {
+        trimmed.to_string()
+    })
+}
+
+/// Generate a complete, internally consistent map of `<relative_filename> -> <file_contents>`
+/// tailored for the target host. Pure function (zero host side effects; easy to unit-test).
+pub fn generate_bundle(ans: &InitAnswers) -> BTreeMap<String, String> {
+    let mut files = BTreeMap::new();
+
+    // 1. nexum-netd config.toml + sysctl
+    if ans.enable_netd {
+        let mut net_toml = String::from(
+            "# Generated by `nexumctl init` — Pure-Rust L3 Network Manager (`/etc/nexum-netd/config.toml`).\n\
+             # Only interfaces listed here are managed; lo, tailscale0, and docker0 are untouched.\n\n",
+        );
+        net_toml.push_str("control_socket = \"/run/nexum-netd/control.sock\"\n");
+        net_toml.push_str(&format!("control_uid = {}\n", ans.desktop_uid));
+        net_toml.push_str("dnsd_socket = \"/run/nexum-dnsd/control.sock\"\n\n");
+
+        let mut sysctl = String::from(
+            "# Generated by `nexumctl init` — disable in-kernel IPv6 RA on nexum-netd managed interfaces.\n",
+        );
+
+        let mut push_iface = |name: &str, metric: u32, with_static: bool| {
+            net_toml.push_str("[[interfaces]]\n");
+            net_toml.push_str(&format!("name = \"{name}\"\n"));
+            net_toml.push_str(&format!("metric = {metric}\n"));
+            net_toml.push_str("dhcp4 = true\n");
+            net_toml.push_str(&format!("ipv6_slaac = {}\n", ans.enable_ipv6));
+            net_toml.push_str(&format!("dhcp6 = {}\n", ans.enable_ipv6));
+            if with_static {
+                net_toml.push_str("\n  [interfaces.static_profiles.switch-static]\n");
+                net_toml.push_str("  ipv4 = \"10.0.0.1/24\"\n");
+                net_toml.push_str(&format!("  ipv6_slaac = {}\n", ans.enable_ipv6));
+            }
+            net_toml.push('\n');
+            sysctl.push_str(&format!("net.ipv6.conf.{name}.accept_ra = 0\n"));
+        };
+
+        if ans.enable_usb_eth {
+            push_iface("eth-rs0", 90, true);
+        }
+        for (i, nic) in ans.wired_ifaces.iter().enumerate() {
+            push_iface(nic, 100 + (i as u32 * 10), i == 0);
+        }
+        if ans.enable_wifi {
+            push_iface("wlan-rs0", 600, false);
+        }
+
+        files.insert("nexum-netd.toml".into(), net_toml);
+        files.insert("99-nexum-netd-sysctl.conf".into(), sysctl);
+    }
+
+    // 2. nexum-dnsd config.toml
+    if ans.enable_dnsd {
+        let mut dns_toml = String::from(
+            "# Generated by `nexumctl init` — Pure-Rust hickory-dns encrypted stub (`/etc/nexum-dnsd/config.toml`).\n\n",
+        );
+        dns_toml.push_str("listen = \"127.0.0.53:53\"\n");
+        dns_toml.push_str("control_socket = \"/run/nexum-dnsd/control.sock\"\n");
+        dns_toml.push_str(&format!("control_uid = {}\n", ans.desktop_uid));
+        dns_toml.push_str("netd_user = \"nexum-net\"\n");
+        dns_toml.push_str(&format!("dnssec = {}\n", ans.dnssec));
+        dns_toml.push_str("block_dns_rebinding = true\n");
+        dns_toml.push_str(&format!("blocklist_enabled = {}\n", ans.blocklist));
+        if ans.blocklist {
+            dns_toml.push_str("blocklist_files = [\"/etc/nexum-dnsd/blocklist.txt\"]\n");
+        }
+        dns_toml.push_str("captive_portal_max_secs = 900\n\n");
+
+        dns_toml.push_str(
+            "[[dot_upstreams]]\nip = \"9.9.9.9\"\nport = 853\ntls_dns_name = \"dns.quad9.net\"\n\n\
+             [[dot_upstreams]]\nip = \"1.1.1.1\"\nport = 853\ntls_dns_name = \"cloudflare-dns.com\"\n\n",
+        );
+        if ans.enable_ipv6 {
+            dns_toml.push_str(
+                "[[dot_upstreams]]\nip = \"2620:fe::9\"\nport = 853\ntls_dns_name = \"dns.quad9.net\"\n\n\
+                 [[dot_upstreams]]\nip = \"2606:4700:4700::1111\"\nport = 853\ntls_dns_name = \"cloudflare-dns.com\"\n\n",
+            );
+        }
+
+        dns_toml.push_str(
+            "[[doh_upstreams]]\nip = \"9.9.9.9\"\nport = 443\ntls_dns_name = \"dns.quad9.net\"\nhttp_endpoint = \"/dns-query\"\n\n\
+             [[doh_upstreams]]\nip = \"1.1.1.1\"\nport = 443\ntls_dns_name = \"cloudflare-dns.com\"\nhttp_endpoint = \"/dns-query\"\n\n",
+        );
+        if ans.enable_ipv6 {
+            dns_toml.push_str(
+                "[[doh_upstreams]]\nip = \"2620:fe::9\"\nport = 443\ntls_dns_name = \"dns.quad9.net\"\nhttp_endpoint = \"/dns-query\"\n\n\
+                 [[doh_upstreams]]\nip = \"2606:4700:4700::1111\"\nport = 443\ntls_dns_name = \"cloudflare-dns.com\"\nhttp_endpoint = \"/dns-query\"\n\n",
+            );
+        }
+
+        if let Some(suf) = &ans.tailscale_suffix {
+            let servers = if ans.enable_ipv6 {
+                "[\"100.100.100.100:53\", \"[fd7a:115c:a1e0::53]:53\"]"
+            } else {
+                "[\"100.100.100.100:53\"]"
+            };
+            dns_toml.push_str(&format!(
+                "[[split_dns]]\ndomains = [\"{suf}\", \"ts.net.\"]\nservers = {servers}\nallow_private_answers = true\n"
+            ));
+        }
+        files.insert("nexum-dnsd.toml".into(), dns_toml);
+    }
+
+    // 3. Polkit rule tailored to desktop_user
+    files.insert(
+        "50-nexum-polkit.rules".into(),
+        format!(
+            "// Generated by `nexumctl init` — allow local desktop user `{}` to manage nexum-rs units.\n\
+             polkit.addRule(function(action, subject) {{\n\
+                 if (action.id == \"org.freedesktop.systemd1.manage-units\" &&\n\
+                     subject.local && subject.active && subject.user == \"{}\") {{\n\
+                     var unit = action.lookup(\"unit\");\n\
+                     if (unit == \"nexum-bt.service\" ||\n\
+                         unit == \"nexum-ble.service\" ||\n\
+                         unit == \"bluetooth.service\" ||\n\
+                         unit == \"nexum-wifi.service\" ||\n\
+                         unit == \"nexum-wifi-prep.service\" ||\n\
+                         unit == \"nexum-eth.service\" ||\n\
+                         unit == \"nexum-eth-prep.service\" ||\n\
+                         unit == \"nexum-netd.service\" ||\n\
+                         unit == \"nexum-dnsd.service\") {{\n\
+                         return polkit.Result.YES;\n\
+                     }}\n\
+                 }}\n\
+             }});\n",
+            ans.desktop_user, ans.desktop_user
+        ),
+    );
+
+    // 4. Wi-Fi VFIO units + .link tailored to PCI, IOMMU group, MAC, UID
+    if ans.enable_wifi {
+        files.insert(
+            "10-wlan-rs0.link".into(),
+            format!("[Match]\nOriginalName=wlan-rs0\n\n[Link]\nMACAddress={}\n", ans.wifi_mac),
+        );
+        files.insert(
+            "nexum-wifi-prep.service".into(),
+            format!(
+                "[Unit]\n\
+                 Description=Prepare VT-d VFIO Group {} and Persistent TAP wlan-rs0 for nexum-wifi\n\
+                 After=systemd-udev-settle.service\n\
+                 Before=nexum-wifi.service nexum-netd.service\n\n\
+                 [Service]\n\
+                 Type=oneshot\n\
+                 RemainAfterExit=yes\n\
+                 ExecStart=/usr/local/libexec/nexum-wifi-prep.sh {} wlan-rs0 {}\n\n\
+                 [Install]\n\
+                 WantedBy=multi-user.target\n",
+                ans.wifi_iommu_group, ans.wifi_pci, ans.wifi_mac
+            ),
+        );
+        files.insert(
+            "nexum-wifi.service".into(),
+            format!(
+                "[Unit]\n\
+                 Description=Hardened 100% Pure-Rust VT-d VFIO Intel AX201 Wi-Fi Driver (nexum-wifi)\n\
+                 After=nexum-wifi-prep.service\n\
+                 Requires=nexum-wifi-prep.service\n\
+                 Wants=nexum-netd.service\n\n\
+                 [Service]\n\
+                 Type=simple\n\
+                 User=nexum-wifi\n\
+                 Group=nexum-wifi\n\
+                 RuntimeDirectory=nexum-wifi\n\
+                 RuntimeDirectoryMode=0755\n\
+                 StateDirectory=nexum-wifi\n\
+                 StateDirectoryMode=0700\n\
+                 ExecStart=/usr/local/bin/nexum-wifi --daemon --pci-dev {} --tap wlan-rs0 --control-socket /run/nexum-wifi/control.sock --control-uid {} --status-file /run/nexum-wifi/status.json --profiles-file /var/lib/nexum-wifi/profiles.json\n\
+                 Restart=on-failure\n\
+                 RestartSec=3\n\
+                 LimitMEMLOCK=64M\n\
+                 LimitCORE=0\n\
+                 MemoryMax=128M\n\
+                 NoNewPrivileges=yes\n\
+                 CapabilityBoundingSet=\n\
+                 AmbientCapabilities=\n\
+                 ProtectSystem=strict\n\
+                 ProtectHome=yes\n\
+                 PrivateTmp=yes\n\
+                 PrivateIPC=yes\n\
+                 ProtectProc=invisible\n\
+                 ProcSubset=pid\n\
+                 InaccessiblePaths=-/var/lib/nexum-bt -/var/lib/nexum-ble -/run/nexum-bt -/run/nexum-ble -/run/nexum-netd -/run/nexum-dnsd -/run/nexum-eth\n\
+                 ProtectKernelTunables=yes\n\
+                 ProtectKernelModules=yes\n\
+                 ProtectKernelLogs=yes\n\
+                 ProtectControlGroups=yes\n\
+                 ProtectClock=yes\n\
+                 ProtectHostname=yes\n\
+                 LockPersonality=yes\n\
+                 MemoryDenyWriteExecute=yes\n\
+                 RestrictRealtime=yes\n\
+                 RestrictNamespaces=yes\n\
+                 RestrictSUIDSGID=yes\n\
+                 RestrictAddressFamilies=AF_UNIX\n\
+                 SystemCallFilter=@system-service\n\
+                 SystemCallFilter=~@privileged @resources\n\
+                 SystemCallArchitectures=native\n\
+                 UMask=0077\n\
+                 DevicePolicy=closed\n\
+                 DeviceAllow=/dev/vfio/vfio rw\n\
+                 DeviceAllow=/dev/vfio/{} rw\n\
+                 DeviceAllow=/dev/net/tun rw\n\n\
+                 [Install]\n\
+                 WantedBy=multi-user.target\n",
+                ans.wifi_pci, ans.desktop_uid, ans.wifi_iommu_group
+            ),
+        );
+    }
+
+    // 5. Bluetooth units tailored to USB port & UID
+    if ans.enable_bt {
+        files.insert(
+            "nexum-bt.service".into(),
+            format!(
+                "[Unit]\n\
+                 Description=Sandboxed Pure-Rust Intel AX201 USB Bluetooth Driver + HCI/L2CAP Firewall (nexum-bt)\n\
+                 After=systemd-udev-settle.service\n\
+                 Before=bluetooth.service\n\
+                 Wants=bluetooth.service\n\
+                 Conflicts=nexum-ble.service\n\n\
+                 [Service]\n\
+                 Type=simple\n\
+                 User=nexum-bt\n\
+                 Group=nexum-bt\n\
+                 RuntimeDirectory=nexum-bt\n\
+                 RuntimeDirectoryMode=0755\n\
+                 StateDirectory=nexum-bt\n\
+                 StateDirectoryMode=0750\n\
+                 ExecStart=/usr/local/bin/nexum-bt --usb-port {} --allowlist-only --allow-file /var/lib/nexum-bt/allowlist.txt --control-socket /run/nexum-bt/control.sock --control-uid {}\n\
+                 Restart=on-failure\n\
+                 RestartSec=2\n\
+                 LimitCORE=0\n\
+                 MemoryMax=128M\n\
+                 NoNewPrivileges=yes\n\
+                 CapabilityBoundingSet=\n\
+                 AmbientCapabilities=\n\
+                 ProtectSystem=strict\n\
+                 ProtectHome=yes\n\
+                 PrivateTmp=yes\n\
+                 PrivateIPC=yes\n\
+                 PrivateNetwork=yes\n\
+                 ProtectProc=invisible\n\
+                 ProcSubset=pid\n\
+                 ProtectKernelTunables=yes\n\
+                 ProtectKernelModules=yes\n\
+                 ProtectKernelLogs=yes\n\
+                 ProtectControlGroups=yes\n\
+                 ProtectClock=yes\n\
+                 ProtectHostname=yes\n\
+                 LockPersonality=yes\n\
+                 MemoryDenyWriteExecute=yes\n\
+                 RestrictRealtime=yes\n\
+                 RestrictNamespaces=yes\n\
+                 RestrictSUIDSGID=yes\n\
+                 RestrictAddressFamilies=AF_UNIX\n\
+                 SystemCallFilter=@system-service\n\
+                 SystemCallFilter=~@privileged @resources\n\
+                 SystemCallArchitectures=native\n\
+                 UMask=0077\n\
+                 DevicePolicy=closed\n\
+                 DeviceAllow=/dev/vhci rw\n\
+                 DeviceAllow=char-usb_device rw\n\n\
+                 [Install]\n\
+                 WantedBy=multi-user.target\n",
+                ans.bt_usb_port, ans.desktop_uid
+            ),
+        );
+    }
+
+    // 6. USB CDC-ECM Ethernet units + udev rule tailored to VID/PID/MAC/UID
+    if ans.enable_usb_eth {
+        files.insert(
+            "99-nexum-eth.rules".into(),
+            format!(
+                "# Generated by `nexumctl init` — pure-Rust USB CDC-ECM Gigabit Ethernet hotplug\n\
+                 SUBSYSTEM==\"usb\", ATTR{{idVendor}}==\"{}\", ATTR{{idProduct}}==\"{}\", GROUP=\"nexum-eth\", MODE=\"0660\", TAG+=\"systemd\", ENV{{SYSTEMD_WANTS}}=\"nexum-eth.service\"\n",
+                ans.usb_eth_vid, ans.usb_eth_pid
+            ),
+        );
+        files.insert(
+            "nexum-eth-prep.service".into(),
+            format!(
+                "[Unit]\n\
+                 Description=Prepare Persistent TAP eth-rs0 for Unprivileged nexum-eth\n\
+                 After=systemd-udev-settle.service\n\
+                 Before=nexum-eth.service nexum-netd.service\n\n\
+                 [Service]\n\
+                 Type=oneshot\n\
+                 RemainAfterExit=yes\n\
+                 ExecStart=/usr/local/libexec/nexum-eth-prep.sh eth-rs0 {}\n\n\
+                 [Install]\n\
+                 WantedBy=multi-user.target\n",
+                ans.usb_eth_mac
+            ),
+        );
+        files.insert(
+            "nexum-eth.service".into(),
+            format!(
+                "[Unit]\n\
+                 Description=Hardened 100% Pure-Rust Userspace USB CDC-ECM Gigabit Ethernet Driver (nexum-eth)\n\
+                 After=nexum-eth-prep.service systemd-udev-settle.service\n\
+                 Requires=nexum-eth-prep.service\n\
+                 Wants=nexum-netd.service\n\n\
+                 [Service]\n\
+                 Type=simple\n\
+                 User=nexum-eth\n\
+                 Group=nexum-eth\n\
+                 RuntimeDirectory=nexum-eth\n\
+                 RuntimeDirectoryMode=0755\n\
+                 ExecStart=/usr/local/bin/nexum-eth --vid 0x{} --pid 0x{} --tap eth-rs0 --control-socket /run/nexum-eth/control.sock --control-uid {}\n\
+                 Restart=on-failure\n\
+                 RestartSec=3\n\
+                 LimitCORE=0\n\
+                 MemoryMax=64M\n\
+                 NoNewPrivileges=yes\n\
+                 CapabilityBoundingSet=\n\
+                 AmbientCapabilities=\n\
+                 ProtectSystem=strict\n\
+                 ProtectHome=yes\n\
+                 PrivateTmp=yes\n\
+                 PrivateIPC=yes\n\
+                 ProtectProc=invisible\n\
+                 ProcSubset=pid\n\
+                 ProtectKernelTunables=yes\n\
+                 ProtectKernelModules=yes\n\
+                 ProtectKernelLogs=yes\n\
+                 ProtectControlGroups=yes\n\
+                 ProtectClock=yes\n\
+                 ProtectHostname=yes\n\
+                 LockPersonality=yes\n\
+                 MemoryDenyWriteExecute=yes\n\
+                 RestrictRealtime=yes\n\
+                 RestrictNamespaces=yes\n\
+                 RestrictSUIDSGID=yes\n\
+                 RestrictAddressFamilies=AF_UNIX\n\
+                 SystemCallFilter=@system-service\n\
+                 SystemCallFilter=~@privileged @resources\n\
+                 SystemCallArchitectures=native\n\
+                 UMask=0077\n\
+                 DevicePolicy=closed\n\
+                 DeviceAllow=/dev/net/tun rw\n\
+                 DeviceAllow=char-usb_device rw\n",
+                ans.usb_eth_vid, ans.usb_eth_pid, ans.desktop_uid
+            ),
+        );
+    }
+
+    // 7. 100% NTS ntpd-rs config
+    if ans.enable_nts {
+        files.insert(
+            "ntpd-rs-nts.toml".into(),
+            "# Generated by `nexumctl init` — 100% TLS-authenticated NTS (RFC 8915) for `ntpd-rs`.\n\
+             [observability]\n\
+             log-level = \"info\"\n\
+             observation-path = \"/var/run/ntpd-rs/observe\"\n\n\
+             [[source]]\nmode = \"nts\"\naddress = \"time.cloudflare.com\"\n\n\
+             [[source]]\nmode = \"nts\"\naddress = \"nts.netnod.se\"\n\n\
+             [[source]]\nmode = \"nts\"\naddress = \"ptbtime1.ptb.de\"\n\n\
+             [[source]]\nmode = \"nts\"\naddress = \"ptbtime2.ptb.de\"\n\n\
+             [synchronization]\n\
+             minimum-agreeing-sources = 2\n\
+             single-step-panic-threshold = 1800\n\
+             startup-step-panic-threshold = { forward = \"inf\", backward = 86400 }\n"
+                .into(),
+        );
+    }
+
+    // 8. Tailored apply.sh helper so the user can inspect and install in one command
+    let mut apply = String::from(
+        "#!/usr/bin/env bash\n\
+         set -euo pipefail\n\
+         # Generated by `nexumctl init`. Inspect files in this directory, then run: sudo ./apply.sh\n\
+         DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\n\
+         install -m 0644 \"$DIR/50-nexum-polkit.rules\" /etc/polkit-1/rules.d/50-nexum-polkit.rules\n",
+    );
+    if ans.enable_netd {
+        apply.push_str(
+            "install -d -m 0755 /etc/nexum-netd\n\
+             install -m 0644 \"$DIR/nexum-netd.toml\" /etc/nexum-netd/config.toml\n\
+             install -m 0644 \"$DIR/99-nexum-netd-sysctl.conf\" /etc/sysctl.d/99-nexum-netd.conf\n",
+        );
+    }
+    if ans.enable_dnsd {
+        apply.push_str(
+            "install -d -m 0755 /etc/nexum-dnsd\n\
+             install -m 0644 \"$DIR/nexum-dnsd.toml\" /etc/nexum-dnsd/config.toml\n",
+        );
+    }
+    if ans.enable_wifi {
+        apply.push_str(
+            "install -d -m 0755 /etc/systemd/network\n\
+             install -m 0644 \"$DIR/10-wlan-rs0.link\" /etc/systemd/network/10-wlan-rs0.link\n\
+             install -m 0644 \"$DIR/nexum-wifi-prep.service\" /etc/systemd/system/nexum-wifi-prep.service\n\
+             install -m 0644 \"$DIR/nexum-wifi.service\" /etc/systemd/system/nexum-wifi.service\n",
+        );
+    }
+    if ans.enable_bt {
+        apply.push_str(
+            "install -m 0644 \"$DIR/nexum-bt.service\" /etc/systemd/system/nexum-bt.service\n",
+        );
+    }
+    if ans.enable_usb_eth {
+        apply.push_str(
+            "install -m 0644 \"$DIR/99-nexum-eth.rules\" /etc/udev/rules.d/99-nexum-eth.rules\n\
+             install -m 0644 \"$DIR/nexum-eth-prep.service\" /etc/systemd/system/nexum-eth-prep.service\n\
+             install -m 0644 \"$DIR/nexum-eth.service\" /etc/systemd/system/nexum-eth.service\n",
+        );
+    }
+    if ans.enable_nts {
+        apply.push_str(
+            "install -d -m 0755 /etc/ntpd-rs\n\
+             install -m 0644 \"$DIR/ntpd-rs-nts.toml\" /etc/ntpd-rs/ntp.toml\n\
+             systemctl disable --now systemd-timesyncd.service 2>/dev/null || true\n\
+             systemctl enable --now ntpd-rs.service\n",
+        );
+    }
+    apply.push_str(
+        "udevadm control --reload-rules\n\
+         sysctl --quiet --load /etc/sysctl.d/99-nexum-netd.conf 2>/dev/null || true\n\
+         systemctl daemon-reload\n\
+         echo 'Tailored nexum-rs host configs applied!'\n",
+    );
+    files.insert("apply.sh".into(), apply);
+
+    files
+}
+
+pub fn run_init_wizard(output_dir: &Path, assume_yes: bool, dry_run: bool) -> Result<()> {
+    let probe = probe_host();
+
+    println!("=== nexum-rs Setup Wizard (Hardware & Host Auto-Detection) ===");
+    println!("  Desktop user:     {} (UID {})", probe.desktop_user, probe.desktop_uid);
+    println!(
+        "  Kernel VT-d:      {}",
+        if probe.vtd_enabled { "ENABLED" } else { "NOT DETECTED" }
+    );
+    println!(
+        "  Kernel Landlock:  {}",
+        if probe.landlock_enabled { "ENABLED" } else { "NOT DETECTED" }
+    );
+    match &probe.wifi {
+        Some(w) => println!(
+            "  Intel AX201 Wi-Fi: {} (IOMMU group {}, sole_in_group={}, MAC={})",
+            w.pci_dev,
+            w.iommu_group,
+            w.sole_in_group,
+            w.otp_mac.as_deref().unwrap_or("unknown")
+        ),
+        None => println!("  Intel AX201 Wi-Fi: not found (8086:a0f0)"),
+    }
+    println!(
+        "  Intel AX201 BT:   {}",
+        probe.bt_usb_port.as_deref().unwrap_or("not found (8087:0026)")
+    );
+    match &probe.usb_eth {
+        Some(e) => println!(
+            "  USB CDC-ECM Eth:  {} on port {} (MAC={})",
+            e.vid_pid,
+            e.usb_port,
+            e.mac.as_deref().unwrap_or("unknown")
+        ),
+        None => println!("  USB CDC-ECM Eth:  not attached"),
+    }
+    println!(
+        "  Wired NICs:       {}",
+        if probe.wired_ifaces.is_empty() {
+            "none".into()
+        } else {
+            probe.wired_ifaces.join(", ")
+        }
+    );
+    println!(
+        "  Tailscale DNS:    {}",
+        probe.tailscale_suffix.as_deref().unwrap_or("not detected")
+    );
+    println!(
+        "  ntpd-rs (NTS):    {}",
+        if probe.has_ntpd_rs { "installed" } else { "not installed" }
+    );
+    println!();
+
+    let mut ans = InitAnswers::from_probe(&probe);
+
+    if !assume_yes {
+        ans.desktop_user = prompt_string("Desktop username (Polkit access)", &ans.desktop_user)?;
+        let uid_str = prompt_string("Desktop numeric UID (SO_PEERCRED)", &ans.desktop_uid.to_string())?;
+        ans.desktop_uid = uid_str.parse().context("Invalid numeric UID")?;
+
+        ans.enable_wifi = prompt_bool("Enable nexum-wifi (VT-d VFIO Intel AX201 Wi-Fi)?", ans.enable_wifi)?;
+        if ans.enable_wifi {
+            ans.wifi_pci = prompt_string("  AX201 PCI address", &ans.wifi_pci)?;
+            let grp = prompt_string("  AX201 IOMMU group", &ans.wifi_iommu_group.to_string())?;
+            ans.wifi_iommu_group = grp.parse().context("Invalid IOMMU group")?;
+            ans.wifi_mac = prompt_string("  AX201 OTP MAC address", &ans.wifi_mac)?;
+        }
+
+        ans.enable_bt = prompt_bool("Enable nexum-bt / nexum-ble (USB Bluetooth firewall)?", ans.enable_bt)?;
+        if ans.enable_bt {
+            ans.bt_usb_port = prompt_string("  AX201 USB topology port", &ans.bt_usb_port)?;
+        }
+
+        ans.enable_usb_eth = prompt_bool("Enable nexum-eth (USB CDC-ECM Gigabit Ethernet)?", ans.enable_usb_eth)?;
+        if ans.enable_usb_eth {
+            ans.usb_eth_vid = prompt_string("  USB Ethernet Vendor ID (4 hex)", &ans.usb_eth_vid)?;
+            ans.usb_eth_pid = prompt_string("  USB Ethernet Product ID (4 hex)", &ans.usb_eth_pid)?;
+            ans.usb_eth_mac = prompt_string("  USB Ethernet MAC address", &ans.usb_eth_mac)?;
+        }
+
+        ans.enable_netd = prompt_bool("Enable nexum-netd (pure-Rust L3 DHCPv4/DHCPv6/SLAAC)?", ans.enable_netd)?;
+        if ans.enable_netd {
+            ans.enable_ipv6 = prompt_bool("  Enable IPv6 (RFC 7217 SLAAC + DHCPv6)?", ans.enable_ipv6)?;
+        }
+
+        ans.enable_dnsd = prompt_bool("Enable nexum-dnsd (hickory-dns DoT/DoH + DNSSEC)?", ans.enable_dnsd)?;
+        if ans.enable_dnsd {
+            ans.dnssec = prompt_bool("  Enable DNSSEC validation?", ans.dnssec)?;
+            ans.blocklist = prompt_bool("  Enable in-memory DNS blocklist?", ans.blocklist)?;
+            let ts_def = ans.tailscale_suffix.as_deref().unwrap_or("");
+            let ts = prompt_string("  Tailscale MagicDNS suffix (empty to skip)", ts_def)?;
+            ans.tailscale_suffix = if ts.is_empty() { None } else { Some(ts) };
+        }
+
+        ans.enable_nts = prompt_bool("Generate 100% NTS-authenticated ntpd-rs config?", ans.enable_nts)?;
+    }
+
+    if ans.enable_wifi && ans.wifi_mac.len() != 17 {
+        bail!("Invalid Wi-Fi MAC '{}'", ans.wifi_mac);
+    }
+
+    let bundle = generate_bundle(&ans);
+    if dry_run {
+        println!("Dry-run complete. Would write {} tailored files to {}:", bundle.len(), output_dir.display());
+        for (name, content) in &bundle {
+            println!("  - {:<30} ({} bytes)", name, content.len());
+        }
+        return Ok(());
+    }
+
+    fs::create_dir_all(output_dir)
+        .with_context(|| format!("Failed creating output directory {}", output_dir.display()))?;
+    for (name, content) in &bundle {
+        let dest = output_dir.join(name);
+        fs::write(&dest, content)
+            .with_context(|| format!("Failed writing {}", dest.display()))?;
+        #[cfg(unix)]
+        if name.ends_with(".sh") {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    println!(
+        "Generated {} tailored nexum-rs deployment files in {}:",
+        bundle.len(),
+        output_dir.display()
+    );
+    for name in bundle.keys() {
+        println!("  - {}", output_dir.join(name).display());
+    }
+    println!("\nReview the generated configs, then apply with:\n  sudo {}/apply.sh", output_dir.display());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexum_dnsd::config::DnsConfig;
+    use nexum_netd::config::NetConfig;
+
+    #[test]
+    fn init_bundle_generates_valid_parseable_netd_and_dnsd_configs_and_tailored_units() {
+        let probe = HostProbe {
+            desktop_user: "alice".into(),
+            desktop_uid: 1001,
+            vtd_enabled: true,
+            landlock_enabled: true,
+            wifi: Some(WifiProbe {
+                pci_dev: "0000:00:14.3".into(),
+                iommu_group: 14,
+                sole_in_group: true,
+                otp_mac: Some("aa:bb:cc:dd:ee:ff".into()),
+            }),
+            bt_usb_port: Some("1-14".into()),
+            usb_eth: Some(UsbEthProbe {
+                vid_pid: "0bda:8153".into(),
+                vid: "0bda".into(),
+                pid: "8153".into(),
+                usb_port: "2-3".into(),
+                mac: Some("00:e0:4c:11:22:33".into()),
+            }),
+            wired_ifaces: vec!["enp2s0".into()],
+            tailscale_suffix: Some("my-tailnet.ts.net.".into()),
+            has_ntpd_rs: true,
+        };
+        let ans = InitAnswers::from_probe(&probe);
+        let bundle = generate_bundle(&ans);
+
+        // Generated nexum-netd.toml must parse cleanly with NetConfig!
+        let net_cfg: NetConfig = toml::from_str(&bundle["nexum-netd.toml"]).expect("valid netd TOML");
+        assert_eq!(net_cfg.control_uid, Some(1001));
+        assert_eq!(net_cfg.interfaces.len(), 3);
+        assert_eq!(net_cfg.interfaces[0].name, "eth-rs0");
+        assert_eq!(net_cfg.interfaces[1].name, "enp2s0");
+        assert_eq!(net_cfg.interfaces[2].name, "wlan-rs0");
+
+        // Generated nexum-dnsd.toml must parse cleanly with DnsConfig!
+        let mut dns_cfg: DnsConfig =
+            toml::from_str(&bundle["nexum-dnsd.toml"]).expect("valid dnsd TOML");
+        dns_cfg.validate().expect("valid dnsd config");
+        assert_eq!(dns_cfg.control_uid, Some(1001));
+        assert_eq!(dns_cfg.dot_upstreams.len(), 4);
+        assert_eq!(dns_cfg.doh_upstreams.len(), 4);
+        assert_eq!(dns_cfg.split_dns.len(), 1);
+        assert_eq!(dns_cfg.split_dns[0].domains[0], "my-tailnet.ts.net.");
+
+        // Tailored IOMMU group, Polkit user, and USB port appear verbatim
+        assert!(bundle["nexum-wifi.service"].contains("DeviceAllow=/dev/vfio/14 rw"));
+        assert!(bundle["nexum-wifi.service"].contains("--control-uid 1001"));
+        assert!(bundle["50-nexum-polkit.rules"].contains("subject.user == \"alice\""));
+        assert!(bundle["nexum-bt.service"].contains("--usb-port 1-14"));
+        assert!(bundle["99-nexum-eth.rules"].contains("idVendor}==\"0bda\""));
+        assert!(bundle.contains_key("ntpd-rs-nts.toml"));
+        assert!(bundle.contains_key("apply.sh"));
+
+        // IPv4-only mode cleanly omits IPv6 DoT/DoH upstreams and sets ipv6_slaac/dhcp6 = false
+        let mut v4_only = ans;
+        v4_only.enable_ipv6 = false;
+        let b4 = generate_bundle(&v4_only);
+        let d4: DnsConfig = toml::from_str(&b4["nexum-dnsd.toml"]).unwrap();
+        assert_eq!(d4.dot_upstreams.len(), 2);
+        assert_eq!(d4.doh_upstreams.len(), 2);
+        let n4: NetConfig = toml::from_str(&b4["nexum-netd.toml"]).unwrap();
+        assert!(n4.interfaces.iter().all(|i| !i.ipv6_slaac && !i.dhcp6));
+    }
+}

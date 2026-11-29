@@ -3,6 +3,8 @@
 //! Talks directly to `nexum-wifi`, `nexum-bt`, `nexum-netd`, and `nexum-dnsd` over their
 //! `SO_PEERCRED`-authenticated Unix domain sockets (zero root required for authorized desktop UID).
 
+mod init;
+
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use nexum_bt::control::{ControlRequest, ControlResponse, DEFAULT_CONTROL_SOCKET, DaemonStatus};
@@ -19,7 +21,7 @@ use nexum_wifi::control::{
 use serde::{Serialize, de::DeserializeOwned};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -43,6 +45,18 @@ struct Cli {
 enum TopCmd {
     /// Show unified status across Wi-Fi, Bluetooth, L3 Network, and Encrypted DNS
     Status,
+    /// Interactive setup wizard: auto-detect hardware & generate tailored configs/units for this machine
+    Init {
+        /// Output directory for generated host-specific configs, rules, and systemd units
+        #[arg(long, default_value = "./nexum-deploy")]
+        output_dir: PathBuf,
+        /// Accept all auto-detected sane defaults without interactive prompts
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Show detected hardware and files that would be generated without writing anything
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Manage pure-Rust VFIO Wi-Fi (`nexum-wifi`)
     Wifi {
         #[command(subcommand)]
@@ -375,6 +389,13 @@ fn main() -> Result<()> {
                     None => println!("Encrypted DNS: OFFLINE"),
                 }
             }
+        }
+        TopCmd::Init {
+            output_dir,
+            yes,
+            dry_run,
+        } => {
+            init::run_init_wizard(&output_dir, yes, dry_run)?;
         }
         TopCmd::Eth { cmd } => match cmd {
             EthCmd::Status => {
