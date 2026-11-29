@@ -1,0 +1,59 @@
+[Unit]
+Description=Hardened 100% Pure-Rust VT-d VFIO Intel AX201 Wi-Fi Driver (zero iwlwifi/mac80211/cfg80211)
+After=iwlwifi-vfio-prep.service NetworkManager.service
+Requires=iwlwifi-vfio-prep.service
+
+[Service]
+Type=simple
+User=iwlwifi
+Group=iwlwifi
+RuntimeDirectory=iwlwifi-vfio
+RuntimeDirectoryMode=0755
+StateDirectory=iwlwifi-vfio
+StateDirectoryMode=0700
+
+# Zero root hooks, zero Linux capabilities! Dedicated `iwlwifi` UID isolated from Bluetooth (`btintel`).
+# Attaches to pre-created persistent TAP `wlan-rs0` and VT-d IOMMU-isolated `/dev/vfio/10` (`0000:00:14.3`).
+ExecStart=/usr/local/bin/iwlwifi-vfio --daemon --pci-dev 0000:00:14.3 --tap wlan-rs0 --control-socket /run/iwlwifi-vfio/control.sock --control-uid 1000 --status-file /run/iwlwifi-vfio/status.json --profiles-file /var/lib/iwlwifi-vfio/profiles.json
+Restart=on-failure
+RestartSec=3
+
+# Required for VFIO Type1v2 DMA page pinning (~6 MiB used for AX201 firmware & rings)
+LimitMEMLOCK=64M
+LimitCORE=0
+MemoryMax=128M
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateIPC=yes
+ProtectProc=invisible
+ProcSubset=pid
+InaccessiblePaths=-/var/lib/btintel-vhci -/var/lib/btintel-ble-uhid -/run/btintel-vhci -/run/btintel-ble-uhid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallArchitectures=native
+UMask=0077
+
+DevicePolicy=closed
+DeviceAllow=/dev/vfio/vfio rw
+DeviceAllow=/dev/vfio/10 rw
+DeviceAllow=/dev/net/tun rw
+
+[Install]
+WantedBy=multi-user.target

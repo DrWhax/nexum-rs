@@ -1,0 +1,18 @@
+[package]
+name = "btintel-vhci"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust userspace USB Bluetooth driver for Intel AX201 bridged to Linux /dev/vhci"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+nusb = { version = "0.2", features = ["tokio"] }
+ruzstd = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "io-util", "net"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

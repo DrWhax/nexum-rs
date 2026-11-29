@@ -1,0 +1,3 @@
+# Create dedicated unprivileged system user/group for Rust Bluetooth userspace drivers
+# Install to: /etc/sysusers.d/btintel.conf
+u btintel - "Unprivileged Intel Bluetooth userspace driver" /nonexistent /usr/bin/nologin

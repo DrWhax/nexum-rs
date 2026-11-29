@@ -1,0 +1,4 @@
+# Create dedicated unprivileged system user/group for pure-Rust VFIO Intel Wi-Fi driver.
+# Isolates Wi-Fi passphrases, control socket, and VT-d VFIO node from Bluetooth daemons (`btintel`).
+# Install to: /etc/sysusers.d/iwlwifi.conf
+u iwlwifi - "Unprivileged Intel Wi-Fi VFIO userspace driver" /nonexistent /usr/bin/nologin

@@ -1,0 +1,12 @@
+[Unit]
+Description=Prepare VT-d VFIO Group 10 and Persistent TAP wlan-rs0 for Unprivileged iwlwifi-vfio
+After=systemd-udev-settle.service NetworkManager.service
+Before=iwlwifi-vfio.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/iwlwifi-vfio-prep.sh 0000:00:14.3 wlan-rs0 f0:57:a6:c5:df:91
+
+[Install]
+WantedBy=multi-user.target
