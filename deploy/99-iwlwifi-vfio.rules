@@ -1,5 +1,0 @@
-# Grant dedicated unprivileged `iwlwifi` group access to the VFIO container node.
-# Exact AX201 IOMMU group node permissions are applied dynamically by `iwlwifi-vfio-prep.sh`
-# only after verifying VID=0x8086, PID=0xa0f0, class=0x028000, and sole IOMMU group membership.
-# Install to: /etc/udev/rules.d/99-iwlwifi-vfio.rules
-SUBSYSTEM=="vfio", KERNEL=="vfio", GROUP="iwlwifi", MODE="0660"

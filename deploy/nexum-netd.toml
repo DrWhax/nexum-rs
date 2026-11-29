@@ -1,0 +1,24 @@
+# Pure-Rust L3 Network Manager configuration for kafkax64 (`/etc/nexum-netd/config.toml`).
+# Only interfaces explicitly listed here are managed; lo, tailscale0, and docker0 are untouched.
+
+control_socket = "/run/nexum-netd/control.sock"
+control_uid = 1000
+dnsd_socket = "/run/nexum-dnsd/control.sock"
+
+[[interfaces]]
+name = "enp0s31f6"
+metric = 100
+dhcp4 = true
+ipv6_slaac = true
+dhcp6 = true
+
+  [interfaces.static_profiles.switch-static]
+  ipv4 = "10.0.0.1/24"
+  ipv6_slaac = true
+
+[[interfaces]]
+name = "wlan-rs0"
+metric = 600
+dhcp4 = true
+ipv6_slaac = true
+dhcp6 = true

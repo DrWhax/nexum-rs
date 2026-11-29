@@ -1,0 +1,11 @@
+[Unit]
+Description=Socket Activation for nexum-dnsd (127.0.0.53:53 UDP+TCP — Zero Capabilities)
+Before=nss-lookup.target
+
+[Socket]
+ListenDatagram=127.0.0.53:53
+ListenStream=127.0.0.53:53
+ReusePort=false
+
+[Install]
+WantedBy=sockets.target

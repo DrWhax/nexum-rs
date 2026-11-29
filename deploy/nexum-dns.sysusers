@@ -1,0 +1,4 @@
+# Dedicated unprivileged system account for `nexum-dnsd` (hickory-dns encrypted stub resolver).
+# Isolated from `nexum-wifi`, `nexum-bt`, and `nexum-net`.
+# Install to: /etc/sysusers.d/nexum-dns.conf
+u nexum-dns - "Pure-Rust nexum-dnsd Encrypted DNS Stub" /nonexistent /usr/bin/nologin

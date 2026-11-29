@@ -1,0 +1,4 @@
+# Dedicated unprivileged system account for `nexum-netd` (L3 DHCPv4/DHCPv6/SLAAC/rtnetlink).
+# Isolated from `nexum-wifi`, `nexum-bt`, and `nexum-dns`.
+# Install to: /etc/sysusers.d/nexum-net.conf
+u nexum-net - "Pure-Rust nexum-netd L3 Network Manager" /nonexistent /usr/bin/nologin

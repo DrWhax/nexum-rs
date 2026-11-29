@@ -1,0 +1,21 @@
+// Allow active local desktop session for jurre to manage nexum-rs units
+// (Full Mode nexum-bt + bluetooth, Travel Mode nexum-ble, VT-d VFIO Wi-Fi nexum-wifi,
+// L3 network manager nexum-netd, and encrypted DNS stub nexum-dnsd)
+// without pkexec root shells or password prompts.
+// Install to: /etc/polkit-1/rules.d/50-nexum-polkit.rules
+
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        subject.local && subject.active && subject.user == "jurre") {
+        var unit = action.lookup("unit");
+        if (unit == "nexum-bt.service" ||
+            unit == "nexum-ble.service" ||
+            unit == "bluetooth.service" ||
+            unit == "nexum-wifi.service" ||
+            unit == "nexum-wifi-prep.service" ||
+            unit == "nexum-netd.service" ||
+            unit == "nexum-dnsd.service") {
+            return polkit.Result.YES;
+        }
+    }
+});

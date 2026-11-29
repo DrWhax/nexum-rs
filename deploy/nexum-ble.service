@@ -1,0 +1,58 @@
+[Unit]
+Description=Hardened 100% Pure-Rust Kernel-Free BLE HID Host (nexum-ble Travel Mode — zero bluetooth.ko)
+After=systemd-udev-settle.service usbguard-rs-desktop.service
+Conflicts=nexum-bt.service
+
+[Service]
+Type=simple
+User=nexum-bt
+Group=nexum-bt
+RuntimeDirectory=nexum-ble
+RuntimeDirectoryMode=0755
+StateDirectory=nexum-ble
+StateDirectoryMode=0700
+
+# Zero root hooks! `uhid` is loaded via /etc/modules-load.d/nexum-bt.conf.
+# Pins to internal USB port 3-10, reads target & LTK from 0600 bonds.json,
+# enforces mouse-only HID descriptor filter & TOFU SHA-256 pinning,
+# and writes non-secret status telemetry while keeping RestrictAddressFamilies=none.
+ExecStart=/usr/local/bin/nexum-ble --usb-port 3-10 --bond-file /var/lib/nexum-ble/bonds.json --status-file /run/nexum-ble/status.json
+Restart=on-failure
+RestartSec=2
+
+LimitCORE=0
+MemoryMax=128M
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateIPC=yes
+PrivateNetwork=yes
+ProtectProc=invisible
+ProcSubset=pid
+InaccessiblePaths=-/var/lib/nexum-wifi -/run/nexum-wifi -/run/nexum-netd -/run/nexum-dnsd
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=none
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallArchitectures=native
+UMask=0077
+
+DevicePolicy=closed
+DeviceAllow=/dev/uhid rw
+DeviceAllow=char-usb_device rw
+
+[Install]
+WantedBy=multi-user.target

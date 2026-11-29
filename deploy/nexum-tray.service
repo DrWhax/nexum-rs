@@ -1,0 +1,15 @@
+[Unit]
+Description=nexum-rs egui control panel and system tray (nexum-tray)
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionEnvironment=|WAYLAND_DISPLAY
+ConditionEnvironment=|DISPLAY
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/nexum-tray --start-hidden
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,12 @@
+[Unit]
+Description=Prepare VT-d VFIO Group 10 and Persistent TAP wlan-rs0 for Unprivileged nexum-wifi
+After=systemd-udev-settle.service
+Before=nexum-wifi.service nexum-netd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/nexum-wifi-prep.sh 0000:00:14.3 wlan-rs0 f0:57:a6:c5:df:91
+
+[Install]
+WantedBy=multi-user.target

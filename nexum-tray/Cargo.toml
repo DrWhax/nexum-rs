@@ -1,0 +1,20 @@
+[package]
+name = "nexum-tray"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "egui control panel and StatusNotifierItem system tray for nexum-rs (Wi-Fi, Bluetooth, L3 network, and encrypted DNS)"
+
+[dependencies]
+anyhow = "1"
+nexum-bt = { path = "../nexum-bt" }
+nexum-dnsd = { path = "../nexum-dnsd" }
+nexum-netd = { path = "../nexum-netd" }
+nexum-wifi = { path = "../nexum-wifi" }
+clap = { version = "4", features = ["derive"] }
+eframe = "0.37"
+ksni = { version = "0.3", features = ["blocking"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zbus = { version = "5", default-features = false, features = ["blocking-api"] }
+zeroize = "1"

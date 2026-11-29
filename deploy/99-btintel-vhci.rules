@@ -1,5 +1,0 @@
-# Grant unprivileged `btintel` group access to Intel AX201 USB, /dev/vhci, and /dev/uhid
-# Install to: /etc/udev/rules.d/99-btintel-vhci.rules
-SUBSYSTEM=="usb", ATTR{idVendor}=="8087", ATTR{idProduct}=="0026", GROUP="btintel", MODE="0660"
-SUBSYSTEM=="misc", KERNEL=="vhci", GROUP="btintel", MODE="0660"
-SUBSYSTEM=="misc", KERNEL=="uhid", GROUP="btintel", MODE="0660"

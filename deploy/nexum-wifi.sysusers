@@ -1,0 +1,4 @@
+# Create dedicated unprivileged system user/group for pure-Rust VFIO Intel Wi-Fi driver (`nexum-wifi`).
+# Isolates Wi-Fi passphrases, control socket, and VT-d VFIO node from Bluetooth, L3 networking, and DNS.
+# Install to: /etc/sysusers.d/nexum-wifi.conf
+u nexum-wifi - "Pure-Rust nexum-wifi VT-d VFIO Wi-Fi Driver" /nonexistent /usr/bin/nologin

@@ -1,0 +1,3 @@
+# Create dedicated unprivileged system user/group for pure-Rust Bluetooth userspace drivers (`nexum-bt`, `nexum-ble`).
+# Install to: /etc/sysusers.d/nexum-bt.conf
+u nexum-bt - "Pure-Rust nexum-bt / nexum-ble Bluetooth Driver" /nonexistent /usr/bin/nologin

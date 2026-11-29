@@ -1,0 +1,782 @@
+//! Pure-Rust Linux in-process sandboxing: **Landlock LSM** + **strict x86_64 Seccomp-BPF allowlist**.
+//!
+//! Zero external C dependencies — invokes the Linux kernel Landlock (`444..=446`) and
+//! `seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC)` syscalls directly via `libc`.
+//!
+//! Explicitly kills the process (`SECCOMP_RET_KILL_PROCESS`) on dangerous syscalls
+//! (`execve`, `execveat`, `fork`, `vfork`, `ptrace`, `mount`, `bpf`, `io_uring_setup`, etc.),
+//! allows only a tight per-profile syscall allowlist, and returns `EPERM` on any other unlisted call.
+
+use anyhow::{Result, bail};
+use std::path::Path;
+use tracing::{info, warn};
+
+/// Filesystem access right for Landlock path allowlisting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LandlockAccess {
+    ReadOnly,
+    ReadWrite,
+}
+
+/// Strictness profile for the in-process x86_64 Seccomp-BPF syscall allowlist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeccompProfile {
+    /// Strictest profile: `nexum-netd --worker` (single-threaded untrusted DHCP/IPv6 parser).
+    /// Blocks `execve`, `execveat`, `fork`, `vfork`, `clone`, `clone3`, `open`, `openat`,
+    /// `openat2`, `socket`, `connect`, `bind`, `accept*`, `ptrace`, `mount`, `bpf`, etc.
+    NetWorkerStrict,
+    /// `nexum-dnsd` (encrypted DoT stub resolver after config, CAs, and control socket are ready).
+    /// Blocks `execve`, `execveat`, `fork`, `vfork`, `ptrace`, `open`, `openat`, `openat2`,
+    /// `unlink`, `rename`, `chmod`, `chown`, `mount`, `bpf`, `io_uring_setup`, etc.
+    DnsResolver,
+    /// `nexum-netd` supervisor (holds `CAP_NET_ADMIN` only after spawning worker & dropping `CAP_NET_RAW`).
+    /// Blocks `execve`, `execveat`, `fork`, `vfork`, `ptrace`, `mount`, `bpf`, `io_uring_setup`, etc.
+    NetSupervisor,
+}
+
+/// Disable core dumps and ptrace attachment (`PR_SET_DUMPABLE = 0`).
+pub fn harden_process_dumpable() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+    }
+}
+
+/// Drop all Linux capabilities (`Effective`, `Permitted`, `Inheritable`, `Ambient`, and `Bounding` set).
+/// Used by `nexum-netd --worker` after inheriting pre-opened packet/ICMPv6 sockets.
+#[cfg(target_os = "linux")]
+pub fn drop_all_capabilities() -> Result<()> {
+    #[repr(C)]
+    struct CapHeader {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CapData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    const PR_CAPBSET_DROP: libc::c_int = 24;
+    const PR_CAP_AMBIENT: libc::c_int = 47;
+    const PR_CAP_AMBIENT_CLEAR_ALL: libc::c_ulong = 4;
+
+    unsafe {
+        // Clear ambient capabilities first
+        let _ = libc::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
+        // Drop every capability from the bounding set (0..=63)
+        for cap in 0..64 {
+            let _ = libc::prctl(PR_CAPBSET_DROP, cap, 0, 0, 0);
+        }
+        // Clear effective, permitted, inheritable sets
+        let hdr = CapHeader {
+            version: LINUX_CAPABILITY_VERSION_3,
+            pid: 0,
+        };
+        let data = [
+            CapData {
+                effective: 0,
+                permitted: 0,
+                inheritable: 0,
+            },
+            CapData {
+                effective: 0,
+                permitted: 0,
+                inheritable: 0,
+            },
+        ];
+        let rc = libc::syscall(libc::SYS_capset, &hdr, data.as_ptr());
+        if rc != 0 {
+            bail!(
+                "capset(0) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Retain ONLY `CAP_NET_ADMIN` (cap 12) in effective/permitted and drop `CAP_NET_RAW` + everything else.
+/// Used by `nexum-netd` supervisor immediately after opening packet sockets and handing them to the worker.
+#[cfg(target_os = "linux")]
+pub fn drop_to_net_admin_only() -> Result<()> {
+    #[repr(C)]
+    struct CapHeader {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CapData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    const CAP_NET_ADMIN: u32 = 12;
+    const PR_CAPBSET_DROP: libc::c_int = 24;
+    const PR_CAP_AMBIENT: libc::c_int = 47;
+    const PR_CAP_AMBIENT_CLEAR_ALL: libc::c_ulong = 4;
+
+    unsafe {
+        let _ = libc::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
+        for cap in 0..64 {
+            if cap != CAP_NET_ADMIN as libc::c_ulong {
+                let _ = libc::prctl(PR_CAPBSET_DROP, cap, 0, 0, 0);
+            }
+        }
+        let mask = 1u32 << CAP_NET_ADMIN;
+        let hdr = CapHeader {
+            version: LINUX_CAPABILITY_VERSION_3,
+            pid: 0,
+        };
+        let data = [
+            CapData {
+                effective: mask,
+                permitted: mask,
+                inheritable: 0,
+            },
+            CapData {
+                effective: 0,
+                permitted: 0,
+                inheritable: 0,
+            },
+        ];
+        let rc = libc::syscall(libc::SYS_capset, &hdr, data.as_ptr());
+        if rc != 0 {
+            bail!(
+                "capset(CAP_NET_ADMIN) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn drop_all_capabilities() -> Result<()> {
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn drop_to_net_admin_only() -> Result<()> {
+    Ok(())
+}
+
+/// Apply Linux Landlock LSM filesystem confinement.
+///
+/// Passing an empty `allowed_paths` slice creates an **empty ruleset** that denies **100% of
+/// filesystem access** (cannot open, execute, create, unlink, or list any path on the host).
+#[cfg(target_os = "linux")]
+pub fn apply_landlock(allowed_paths: &[(&Path, LandlockAccess)]) -> Result<u32> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
+    const SYS_LANDLOCK_ADD_RULE: libc::c_long = 445;
+    const SYS_LANDLOCK_RESTRICT_SELF: libc::c_long = 446;
+    const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
+    const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+
+    // Access bits (Linux include/uapi/linux/landlock.h)
+    const FS_EXECUTE: u64 = 1 << 0;
+    const FS_WRITE_FILE: u64 = 1 << 1;
+    const FS_READ_FILE: u64 = 1 << 2;
+    const FS_READ_DIR: u64 = 1 << 3;
+    const FS_REMOVE_DIR: u64 = 1 << 4;
+    const FS_REMOVE_FILE: u64 = 1 << 5;
+    const FS_MAKE_CHAR: u64 = 1 << 6;
+    const FS_MAKE_DIR: u64 = 1 << 7;
+    const FS_MAKE_REG: u64 = 1 << 8;
+    const FS_MAKE_SOCK: u64 = 1 << 9;
+    const FS_MAKE_FIFO: u64 = 1 << 10;
+    const FS_MAKE_BLOCK: u64 = 1 << 11;
+    const FS_MAKE_SYM: u64 = 1 << 12;
+    const FS_REFER: u64 = 1 << 13; // ABI v2+
+    const FS_TRUNCATE: u64 = 1 << 14; // ABI v3+
+    const FS_IOCTL_DEV: u64 = 1 << 15; // ABI v5+
+
+    #[repr(C)]
+    struct RulesetAttr {
+        handled_access_fs: u64,
+    }
+    #[repr(C, packed)]
+    struct PathBeneathAttr {
+        allowed_access: u64,
+        parent_fd: i32,
+    }
+
+    let abi = unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            std::ptr::null::<RulesetAttr>(),
+            0usize,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    };
+    if abi < 0 {
+        let err = std::io::Error::last_os_error();
+        warn!(err = %err, "Landlock LSM not available on this kernel; skipping Landlock");
+        return Ok(0);
+    }
+    let abi = abi as u32;
+
+    let mut handled: u64 = FS_EXECUTE
+        | FS_WRITE_FILE
+        | FS_READ_FILE
+        | FS_READ_DIR
+        | FS_REMOVE_DIR
+        | FS_REMOVE_FILE
+        | FS_MAKE_CHAR
+        | FS_MAKE_DIR
+        | FS_MAKE_REG
+        | FS_MAKE_SOCK
+        | FS_MAKE_FIFO
+        | FS_MAKE_BLOCK
+        | FS_MAKE_SYM;
+    if abi >= 2 {
+        handled |= FS_REFER;
+    }
+    if abi >= 3 {
+        handled |= FS_TRUNCATE;
+    }
+    if abi >= 5 {
+        handled |= FS_IOCTL_DEV;
+    }
+
+    let attr = RulesetAttr {
+        handled_access_fs: handled,
+    };
+    let ruleset_fd = unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            &attr as *const RulesetAttr,
+            std::mem::size_of::<RulesetAttr>(),
+            0u32,
+        )
+    };
+    if ruleset_fd < 0 {
+        bail!(
+            "landlock_create_ruleset failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    let ruleset_fd = ruleset_fd as i32;
+
+    for (path, access) in allowed_paths {
+        if !path.exists() {
+            continue;
+        }
+        let c_path = CString::new(path.as_os_str().as_bytes())?;
+        let dir_fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if dir_fd < 0 {
+            unsafe { libc::close(ruleset_fd) };
+            bail!(
+                "Landlock open({}) failed: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            );
+        }
+        let is_dir = path.is_dir();
+        let mut allowed = match access {
+            LandlockAccess::ReadOnly => {
+                if is_dir {
+                    FS_READ_FILE | FS_READ_DIR
+                } else {
+                    FS_READ_FILE
+                }
+            }
+            LandlockAccess::ReadWrite => {
+                if is_dir {
+                    let mut m = FS_READ_FILE
+                        | FS_WRITE_FILE
+                        | FS_READ_DIR
+                        | FS_MAKE_SOCK
+                        | FS_MAKE_REG
+                        | FS_REMOVE_FILE;
+                    if abi >= 3 {
+                        m |= FS_TRUNCATE;
+                    }
+                    m
+                } else {
+                    let mut m = FS_READ_FILE | FS_WRITE_FILE;
+                    if abi >= 3 {
+                        m |= FS_TRUNCATE;
+                    }
+                    m
+                }
+            }
+        };
+        allowed &= handled;
+        let rule = PathBeneathAttr {
+            allowed_access: allowed,
+            parent_fd: dir_fd,
+        };
+        let rc = unsafe {
+            libc::syscall(
+                SYS_LANDLOCK_ADD_RULE,
+                ruleset_fd,
+                LANDLOCK_RULE_PATH_BENEATH,
+                &rule as *const PathBeneathAttr,
+                0u32,
+            )
+        };
+        unsafe { libc::close(dir_fd) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe { libc::close(ruleset_fd) };
+            bail!("landlock_add_rule({}) failed: {err}", path.display());
+        }
+    }
+
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        let err = std::io::Error::last_os_error();
+        unsafe { libc::close(ruleset_fd) };
+        bail!("prctl(PR_SET_NO_NEW_PRIVS) failed: {err}");
+    }
+
+    let rc = unsafe { libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0u32) };
+    unsafe { libc::close(ruleset_fd) };
+    if rc < 0 {
+        bail!(
+            "landlock_restrict_self failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    info!(
+        abi,
+        allowed_paths = allowed_paths.len(),
+        "Applied in-process Landlock LSM confinement"
+    );
+    Ok(abi)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn apply_landlock(_allowed_paths: &[(&Path, LandlockAccess)]) -> Result<u32> {
+    Ok(0)
+}
+
+/// Install a strict x86_64 Seccomp-BPF syscall allowlist across all threads (`TSYNC`).
+///
+/// - Rejects non-x86_64 syscall ABIs (`SECCOMP_RET_KILL_PROCESS`).
+/// - Immediately kills (`SECCOMP_RET_KILL_PROCESS`) on dangerous syscalls (`execve`, `execveat`,
+///   `fork`, `vfork`, `ptrace`, `mount`, `bpf`, `io_uring_setup`, `userfaultfd`, `keyctl`, etc.).
+/// - Allows only the tight per-profile syscall set.
+/// - Returns `EPERM` for any other unlisted syscall.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SockFilter {
+        code: u16,
+        jt: u8,
+        jf: u8,
+        k: u32,
+    }
+    #[repr(C)]
+    struct SockFprog {
+        len: u16,
+        filter: *const SockFilter,
+    }
+
+    const BPF_LD: u16 = 0x00;
+    const BPF_W: u16 = 0x00;
+    const BPF_ABS: u16 = 0x20;
+    const BPF_JMP: u16 = 0x05;
+    const BPF_JEQ: u16 = 0x10;
+    const BPF_JGE: u16 = 0x30;
+    const BPF_K: u16 = 0x00;
+    const BPF_RET: u16 = 0x06;
+
+    const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
+    const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+    const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+    const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0000 | (libc::EPERM as u32);
+    const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+
+    const SYS_SECCOMP: libc::c_long = 317;
+    const SECCOMP_SET_MODE_FILTER: libc::c_ulong = 1;
+    const SECCOMP_FILTER_FLAG_TSYNC: libc::c_ulong = 1;
+
+    // Always KILL on these dangerous syscalls (x86_64 numbers)
+    let mut kill_nrs: Vec<u32> = vec![
+        57,  // fork
+        58,  // vfork
+        59,  // execve
+        101, // ptrace
+        105, // setuid
+        106, // setgid
+        113, // setreuid
+        114, // setregid
+        117, // setresuid
+        119, // setresgid
+        155, // pivot_root
+        161, // chroot
+        165, // mount
+        166, // umount2
+        167, // swapon
+        168, // swapoff
+        169, // reboot
+        175, // init_module
+        176, // delete_module
+        246, // kexec_load
+        250, // keyctl
+        272, // unshare
+        308, // setns
+        310, // process_vm_readv
+        311, // process_vm_writev
+        313, // finit_module
+        320, // kexec_file_load
+        321, // bpf
+        322, // execveat
+        323, // userfaultfd
+        425, // io_uring_setup
+        426, // io_uring_enter
+        427, // io_uring_register
+    ];
+
+    // Minimal common runtime syscalls for Tokio / Rust std
+    let mut allow_nrs: Vec<u32> = vec![
+        0,   // read
+        1,   // write
+        3,   // close
+        5,   // fstat
+        7,   // poll
+        9,   // mmap
+        10,  // mprotect
+        11,  // munmap
+        12,  // brk
+        13,  // rt_sigaction
+        14,  // rt_sigprocmask
+        15,  // rt_sigreturn
+        19,  // readv
+        20,  // writev
+        24,  // sched_yield
+        25,  // mremap
+        28,  // madvise
+        35,  // nanosleep
+        39,  // getpid
+        44,  // sendto
+        45,  // recvfrom
+        46,  // sendmsg
+        47,  // recvmsg
+        48,  // shutdown
+        51,  // getsockname
+        52,  // getpeername
+        54,  // setsockopt
+        55,  // getsockopt
+        60,  // exit
+        72,  // fcntl
+        96,  // gettimeofday
+        102, // getuid
+        104, // getgid
+        107, // geteuid
+        108, // getegid
+        131, // sigaltstack
+        186, // gettid
+        202, // futex
+        204, // sched_getaffinity
+        219, // restart_syscall
+        228, // clock_gettime
+        230, // clock_nanosleep
+        231, // exit_group
+        232, // epoll_wait
+        233, // epoll_ctl
+        271, // ppoll
+        281, // epoll_pwait
+        283, // timerfd_create
+        286, // timerfd_settime
+        287, // timerfd_gettime
+        290, // eventfd2
+        291, // epoll_create1
+        299, // recvmmsg
+        307, // sendmmsg
+        318, // getrandom
+        334, // rseq
+        441, // epoll_pwait2
+    ];
+
+    match profile {
+        SeccompProfile::NetWorkerStrict => {
+            // Worker is single-threaded with pre-opened sockets & zero FS access:
+            // KILL ioctl/open/openat/openat2/socket/connect/bind/accept/clone/clone3 too!
+            kill_nrs.extend_from_slice(&[
+                2,   // open
+                16,  // ioctl
+                41,  // socket
+                42,  // connect
+                43,  // accept
+                49,  // bind
+                50,  // listen
+                56,  // clone
+                257, // openat
+                288, // accept4
+                435, // clone3
+                437, // openat2
+            ]);
+        }
+        SeccompProfile::DnsResolver => {
+            // Single-threaded Tokio resolver: needs outbound sockets (DoT/Split-DNS) & accept4
+            // (control.sock). KILL filesystem open/unlink/rename/chmod/chown AND clone/clone3!
+            kill_nrs.extend_from_slice(&[
+                2,   // open
+                56,  // clone
+                82,  // rename
+                87,  // unlink
+                90,  // chmod
+                92,  // chown
+                257, // openat
+                263, // unlinkat
+                264, // renameat
+                316, // renameat2
+                435, // clone3
+                437, // openat2
+            ]);
+            allow_nrs.extend_from_slice(&[
+                8,   // lseek
+                16,  // ioctl (FIONBIO on sockets)
+                41,  // socket
+                42,  // connect
+                43,  // accept
+                49,  // bind
+                50,  // listen
+                53,  // socketpair
+                262, // newfstatat
+                288, // accept4
+                293, // pipe2
+                332, // statx
+            ]);
+        }
+        SeccompProfile::NetSupervisor => {
+            // Single-threaded supervisor AFTER spawning --worker and dropping CAP_NET_RAW:
+            // uses rtnetlink + Unix control sockets only. KILL clone/clone3 too!
+            kill_nrs.extend_from_slice(&[
+                56,  // clone
+                435, // clone3
+            ]);
+            allow_nrs.extend_from_slice(&[
+                8,   // lseek
+                16,  // ioctl (FIONBIO on sockets)
+                41,  // socket
+                42,  // connect
+                43,  // accept
+                49,  // bind
+                50,  // listen
+                53,  // socketpair
+                61,  // wait4 (reap worker on shutdown)
+                87,  // unlink (clean up control.sock)
+                257, // openat (confined by Landlock to /run/nexum-netd & /run/nexum-dnsd)
+                262, // newfstatat
+                263, // unlinkat
+                288, // accept4
+                293, // pipe2
+                332, // statx
+            ]);
+        }
+    }
+
+    kill_nrs.sort_unstable();
+    kill_nrs.dedup();
+    allow_nrs.sort_unstable();
+    allow_nrs.dedup();
+    // Ensure no overlap: kill wins
+    allow_nrs.retain(|nr| !kill_nrs.contains(nr));
+
+    let mut prog: Vec<SockFilter> = Vec::with_capacity(kill_nrs.len() + allow_nrs.len() + 8);
+    // 0: load seccomp_data.arch (offset 4)
+    prog.push(SockFilter {
+        code: BPF_LD | BPF_W | BPF_ABS,
+        jt: 0,
+        jf: 0,
+        k: 4,
+    });
+    // 1: if arch == AUDIT_ARCH_X86_64 skip kill
+    prog.push(SockFilter {
+        code: BPF_JMP | BPF_JEQ | BPF_K,
+        jt: 1,
+        jf: 0,
+        k: AUDIT_ARCH_X86_64,
+    });
+    // 2: wrong arch -> KILL_PROCESS
+    prog.push(SockFilter {
+        code: BPF_RET | BPF_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_KILL_PROCESS,
+    });
+    // 3: load seccomp_data.nr (offset 0)
+    prog.push(SockFilter {
+        code: BPF_LD | BPF_W | BPF_ABS,
+        jt: 0,
+        jf: 0,
+        k: 0,
+    });
+    // 4: kill x32 ABI syscalls (nr >= X32_SYSCALL_BIT) immediately
+    let x32_check_idx = prog.len();
+    let kill_checks_start = x32_check_idx + 1;
+    let allow_checks_start = kill_checks_start + kill_nrs.len();
+    let ret_eperm_idx = allow_checks_start + allow_nrs.len();
+    let ret_kill_idx = ret_eperm_idx + 1;
+    let ret_allow_idx = ret_eperm_idx + 2;
+
+    if ret_allow_idx - x32_check_idx - 1 > u8::MAX as usize {
+        bail!(
+            "Seccomp BPF jump offset exceeds u8::MAX ({})",
+            ret_allow_idx - x32_check_idx - 1
+        );
+    }
+
+    prog.push(SockFilter {
+        code: BPF_JMP | BPF_JGE | BPF_K,
+        jt: (ret_kill_idx - x32_check_idx - 1) as u8,
+        jf: 0,
+        k: X32_SYSCALL_BIT,
+    });
+
+    for (i, &nr) in kill_nrs.iter().enumerate() {
+        let cur = kill_checks_start + i;
+        let jt = (ret_kill_idx - cur - 1) as u8;
+        prog.push(SockFilter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt,
+            jf: 0,
+            k: nr,
+        });
+    }
+    for (i, &nr) in allow_nrs.iter().enumerate() {
+        let cur = allow_checks_start + i;
+        let jt = (ret_allow_idx - cur - 1) as u8;
+        prog.push(SockFilter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt,
+            jf: 0,
+            k: nr,
+        });
+    }
+
+    // Default: EPERM
+    prog.push(SockFilter {
+        code: BPF_RET | BPF_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ERRNO_EPERM,
+    });
+    // Kill target
+    prog.push(SockFilter {
+        code: BPF_RET | BPF_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_KILL_PROCESS,
+    });
+    // Allow target
+    prog.push(SockFilter {
+        code: BPF_RET | BPF_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ALLOW,
+    });
+
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        bail!(
+            "prctl(PR_SET_NO_NEW_PRIVS) failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    let fprog = SockFprog {
+        len: prog.len() as u16,
+        filter: prog.as_ptr(),
+    };
+    let rc = unsafe {
+        libc::syscall(
+            SYS_SECCOMP,
+            SECCOMP_SET_MODE_FILTER,
+            SECCOMP_FILTER_FLAG_TSYNC,
+            &fprog as *const SockFprog,
+        )
+    };
+    if rc != 0 {
+        bail!(
+            "seccomp(SECCOMP_SET_MODE_FILTER, TSYNC) failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    info!(
+        ?profile,
+        allowed = allow_nrs.len(),
+        killed = kill_nrs.len(),
+        "Installed strict in-process x86_64 Seccomp-BPF allowlist (TSYNC)"
+    );
+    Ok(())
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+pub fn apply_seccomp(_profile: SeccompProfile) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn landlock_empty_ruleset_and_seccomp_block_open_and_kill_execve() {
+        // Test 1: Fork child, apply empty Landlock, verify open("/etc/passwd") -> EACCES
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            if let Ok(abi) = apply_landlock(&[])
+                && abi > 0
+            {
+                let res = std::fs::File::open("/etc/passwd");
+                assert!(res.is_err(), "empty Landlock must deny /etc/passwd");
+            }
+            unsafe { libc::_exit(0) };
+        }
+        let mut status = 0;
+        unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+
+        // Test 2: Fork child, apply NetWorkerStrict seccomp, verify execve kills process with SIGSYS!
+        let pid2 = unsafe { libc::fork() };
+        assert!(pid2 >= 0);
+        if pid2 == 0 {
+            let _ = apply_seccomp(SeccompProfile::NetWorkerStrict);
+            let prog = std::ffi::CString::new("/bin/true").unwrap();
+            let argv = [prog.as_ptr(), std::ptr::null()];
+            let envp = [std::ptr::null()];
+            unsafe { libc::execve(prog.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+            unsafe { libc::_exit(99) };
+        }
+        let mut status2 = 0;
+        unsafe { libc::waitpid(pid2, &mut status2, 0) };
+        assert!(
+            libc::WIFSIGNALED(status2) && libc::WTERMSIG(status2) == libc::SIGSYS,
+            "execve under SeccompProfile::NetWorkerStrict must be killed with SIGSYS (status={status2})"
+        );
+
+        // Test 3: Verify x32 ABI syscall (nr | 0x40000000) is ALSO killed with SIGSYS!
+        let pid3 = unsafe { libc::fork() };
+        assert!(pid3 >= 0);
+        if pid3 == 0 {
+            let _ = apply_seccomp(SeccompProfile::DnsResolver);
+            unsafe { libc::syscall(0x4000_0000 | 39) }; // x32 getpid -> must KILL!
+            unsafe { libc::_exit(99) };
+        }
+        let mut status3 = 0;
+        unsafe { libc::waitpid(pid3, &mut status3, 0) };
+        assert!(
+            libc::WIFSIGNALED(status3) && libc::WTERMSIG(status3) == libc::SIGSYS,
+            "x32 syscall bit must be killed with SIGSYS (status={status3})"
+        );
+    }
+}

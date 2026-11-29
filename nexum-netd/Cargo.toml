@@ -1,0 +1,24 @@
+[package]
+name = "nexum-netd"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Privilege-separated pure-Rust L3 network manager (DHCPv4, DHCPv6, IPv6 SLAAC/RA, rtnetlink, static profiles, Landlock/Seccomp)"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+nexum-dnsd = { path = "../nexum-dnsd" }
+dhcproto = "0.15"
+futures = "0.3"
+libc = "0.2"
+rand = "0.8"
+rtnetlink = "0.24"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+socket2 = "0.5"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util", "process"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

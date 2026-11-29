@@ -1,0 +1,53 @@
+[Unit]
+Description=Hardened Zero-Capability Pure-Rust Encrypted DNS Stub Resolver (nexum-dnsd — hickory-dns DoT + DNSSEC + Landlock/Seccomp)
+Requires=nexum-dnsd.socket
+After=nexum-dnsd.socket network-pre.target
+Before=nss-lookup.target
+Wants=nss-lookup.target
+
+[Service]
+Type=simple
+User=nexum-dns
+Group=nexum-dns
+RuntimeDirectory=nexum-dnsd
+RuntimeDirectoryMode=0755
+
+# Receives pre-bound 127.0.0.53:53 UDP+TCP FDs via nexum-dnsd.socket -> ZERO Linux capabilities!
+# Applies empty Landlock ruleset (zero FS access) + strict x86_64 Seccomp-BPF allowlist in-process.
+ExecStart=/usr/local/bin/nexum-dnsd --config /etc/nexum-dnsd/config.toml
+Restart=on-failure
+RestartSec=2
+
+LimitCORE=0
+MemoryMax=128M
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectProc=invisible
+ProcSubset=pid
+InaccessiblePaths=-/var/lib/nexum-wifi -/run/nexum-wifi -/var/lib/nexum-bt -/run/nexum-bt -/var/lib/nexum-ble -/run/nexum-ble -/run/nexum-netd
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @module @raw-io @reboot @swap @debug @obsolete
+SystemCallArchitectures=native
+UMask=0077
+DevicePolicy=closed
+
+[Install]
+WantedBy=multi-user.target

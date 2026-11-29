@@ -1,0 +1,35 @@
+# Pure-Rust hickory-dns encrypted local stub resolver (`/etc/nexum-dnsd/config.toml`).
+
+listen = "127.0.0.53:53"
+control_socket = "/run/nexum-dnsd/control.sock"
+control_uid = 1000
+netd_user = "nexum-net"
+dnssec = true
+block_dns_rebinding = true
+captive_portal_max_secs = 900
+
+[[dot_upstreams]]
+ip = "9.9.9.9"
+port = 853
+tls_dns_name = "dns.quad9.net"
+
+[[dot_upstreams]]
+ip = "2620:fe::9"
+port = 853
+tls_dns_name = "dns.quad9.net"
+
+[[dot_upstreams]]
+ip = "1.1.1.1"
+port = 853
+tls_dns_name = "cloudflare-dns.com"
+
+[[dot_upstreams]]
+ip = "2606:4700:4700::1111"
+port = 853
+tls_dns_name = "cloudflare-dns.com"
+
+# Tailscale MagicDNS split-DNS (coexists with `tailscale set --accept-dns=false`)
+[[split_dns]]
+domains = ["cloudforest-halibut.ts.net.", "ts.net."]
+servers = ["100.100.100.100:53", "[fd7a:115c:a1e0::53]:53"]
+allow_private_answers = true

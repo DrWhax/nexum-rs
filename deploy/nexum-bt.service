@@ -1,0 +1,62 @@
+[Unit]
+Description=Sandboxed Pure-Rust Intel AX201 USB Bluetooth Driver + Hardened HCI/L2CAP Firewall (nexum-bt)
+After=systemd-udev-settle.service usbguard-rs-desktop.service
+Before=bluetooth.service
+Wants=bluetooth.service
+Conflicts=nexum-ble.service
+
+[Service]
+Type=simple
+User=nexum-bt
+Group=nexum-bt
+RuntimeDirectory=nexum-bt
+RuntimeDirectoryMode=0755
+StateDirectory=nexum-bt
+StateDirectoryMode=0750
+
+# Zero root hooks! Kernel modules (`hci_vhci`) are loaded via /etc/modules-load.d/nexum-bt.conf
+# and `btusb` is blacklisted via /etc/modprobe.d/blacklist-btusb.conf.
+# `--allowlist-only` ensures fail-closed behavior even if allowlist.txt is empty.
+# `--usb-port 3-10` pins to the internal Tiger Lake PCH CNVi USB port (rejects spoofed external dongles).
+# `--control-socket` exposes SO_PEERCRED-authenticated local IPC to UID 0 and desktop UID 1000 only.
+ExecStart=/usr/local/bin/nexum-bt --usb-port 3-10 --allowlist-only --allow-file /var/lib/nexum-bt/allowlist.txt --control-socket /run/nexum-bt/control.sock --control-uid 1000
+Restart=on-failure
+RestartSec=2
+
+# Hardened unprivileged sandbox — zero capabilities, zero IP/network, read-only rootfs (except State/Runtime dirs)
+LimitCORE=0
+MemoryMax=128M
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateIPC=yes
+PrivateNetwork=yes
+ProtectProc=invisible
+ProcSubset=pid
+InaccessiblePaths=-/var/lib/nexum-wifi -/run/nexum-wifi -/run/nexum-netd -/run/nexum-dnsd
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallArchitectures=native
+UMask=0077
+
+DevicePolicy=closed
+DeviceAllow=/dev/vhci rw
+DeviceAllow=char-usb_device rw
+
+[Install]
+WantedBy=multi-user.target

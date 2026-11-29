@@ -1,0 +1,18 @@
+[package]
+name = "nexum-dnsd"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Hardened zero-capability pure-Rust encrypted local DNS stub resolver (hickory-dns DoT + DNSSEC + Tailscale split-DNS + Landlock/Seccomp)"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+hickory-resolver = { version = "0.26", features = ["tokio", "tls-ring", "dnssec-ring", "webpki-roots"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

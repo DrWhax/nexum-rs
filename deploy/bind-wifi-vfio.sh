@@ -36,4 +36,4 @@ echo "$PCI_DEV" | sudo tee /sys/bus/pci/drivers/vfio-pci/bind >/dev/null || \
 
 GROUP=$(basename "$(readlink -f "/sys/bus/pci/devices/$PCI_DEV/iommu_group")")
 echo "Bound $PCI_DEV to vfio-pci (IOMMU Group $GROUP -> /dev/vfio/$GROUP)."
-echo "Run: sudo /usr/local/bin/iwlwifi-vfio --pci-dev $PCI_DEV"
+echo "Run: sudo /usr/local/bin/nexum-wifi --pci-dev $PCI_DEV"

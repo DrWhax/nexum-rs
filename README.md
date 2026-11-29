@@ -1,12 +1,14 @@
-# cnvi-rs
+# nexum-rs
 
-**A hardened, 100% pure-Rust, userspace wireless stack for Intel CNVi silicon on Linux.**
+**A hardened, 100% pure-Rust, userspace wireless, L3 network, and encrypted DNS stack for Linux.**
 
-`cnvi-rs` moves both halves of an Intel CNVi wireless chipset—**Wi-Fi (PCIe via Intel VT-d / VFIO)** and **Bluetooth (USB via `nusb` / `usbfs`)**—out of Ring 0 and into mutually isolated, zero-capability Linux userspace daemons, managed by a single desktop tray & `egui` control panel.
+`nexum-rs` replaces the C kernel wireless drivers, `NetworkManager`, and `systemd-resolved` with mutually isolated, sandboxed Rust daemons—managed from a single desktop tray & `egui` control panel:
 
-- **Zero Ring-0 Wi-Fi kernel modules:** `iwlwifi`, `iwlmvm`, `mac80211`, and `cfg80211` are completely unloaded. The NIC runs inside an Intel VT-d IOMMU domain via `/dev/vfio/*` and bridges L2 Ethernet frames to a persistent TAP interface (`wlan-rs0`).
+- **Zero Ring-0 Wi-Fi kernel modules:** `iwlwifi`, `iwlmvm`, `mac80211`, and `cfg80211` are completely unloaded. The Intel AX201 NIC runs inside an Intel VT-d IOMMU domain via `/dev/vfio/*` and bridges L2 Ethernet frames to a persistent TAP interface (`wlan-rs0`).
 - **Zero Ring-0 USB Bluetooth driver (`btusb`):** Bluetooth firmware loading, HCI/L2CAP firewalling, and (in Travel Mode) the entire BLE GATT/SMP/HID host stack run in unprivileged userspace—optionally eliminating `bluetooth.ko` and `bluetoothd` altogether.
-- **Strict privilege & trust-boundary separation:** Wi-Fi runs as dedicated `iwlwifi` (`CapEff=0`), Bluetooth runs as dedicated `btintel` (`CapEff=0`), and neither daemon can read the other's secrets or sockets.
+- **Zero `NetworkManager` / zero C DHCP or kernel IPv6 RA parsers:** A privilege-separated pure-Rust L3 manager (`nexum-netd`) parses untrusted DHCPv4, DHCPv6, and ICMPv6 Router Advertisements inside a **zero-capability, empty-Landlock, Seccomp-BPF-jailed worker** (`CapEff=0`, `execve`/`fork`/`clone`/`ioctl`/`open*` killed with `SIGSYS`).
+- **Zero `systemd-resolved`:** A zero-capability pure-Rust stub resolver (`nexum-dnsd`, built on `hickory-resolver`) binds `127.0.0.53:53` via systemd socket activation, enforces DNS-over-TLS (Quad9 + Cloudflare) with DNSSEC validation, Tailscale MagicDNS split-DNS, DNS rebinding protection, and a time-boxed Captive Portal mode inside an empty Landlock ruleset + Seccomp-BPF allowlist.
+- **Four isolated Unix identities:** `nexum-wifi`, `nexum-bt`, `nexum-net`, and `nexum-dns` cannot access each other's secrets, sockets, or device nodes.
 
 ---
 
@@ -16,79 +18,93 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **Intel Wi-Fi 6 AX201 (CNVi, Gen2 `QuZ` / `22000` family)** | `8086:a0f0` | `iwlwifi-QuZ-a0-hr-b0-77.ucode(.zst)` | `8087:0026` (`ibt-19-0-4.sfi` / `.ddc`) | **Supported & live-verified** |
 
-> Only **1 card** (Intel AX201 CNVi) is currently supported. `iwlwifi-vfio` explicitly verifies PCI vendor `0x8086`, device `0xa0f0`, class `0x028000`, and sole IOMMU group membership before binding. Supporting additional Intel Gen2/Gen3 CNVi/PCIe cards (e.g., AX200, AX210, AX211, BE200) would require matching their context-info/TFD/RFH layout, NVM/firmware TLV format, and PCI/USB IDs.
+> Only **1 wireless card** (Intel AX201 CNVi) is currently supported for the userspace L2 Wi-Fi/BT drivers. `nexum-wifi` explicitly verifies PCI vendor `0x8086`, device `0xa0f0`, class `0x028000`, and sole IOMMU group membership before binding. `nexum-netd` and `nexum-dnsd` are hardware-agnostic and manage any configured Linux Ethernet/TAP interfaces (e.g., `enp0s31f6`, `wlan-rs0`).
 
 ---
 
 ## Workspace Crates & How They Combine
 
-`cnvi-rs` is a 4-crate Cargo workspace whose daemons operate independently under separate Unix identities and converge in a single desktop UI:
+`nexum-rs` is a 6-crate Cargo workspace whose daemons operate under 4 separate Unix accounts and converge in a single desktop UI:
 
 ```text
-                    ┌──────────────────────────────────────────┐
-                    │       btintel-tray (Desktop UID 1000)    │
-                    │   StatusNotifierItem + egui Control UI   │
-                    └──────┬────────────────────────────┬──────┘
-           SO_PEERCRED     │                            │  SO_PEERCRED
-         /run/iwlwifi-vfio │                            │ /run/btintel-vhci
-            /control.sock  │                            │    /control.sock
-                           ▼                            ▼
-┌────────────────────────────────────┐   ┌──────────────────────────────────────┐
-│    iwlwifi-vfio (uid: iwlwifi)     │   │  Full Mode: btintel-vhci (btintel)   │
-│  • Pure-Rust VFIO/VT-d AX201 drv   │   │  • Pure-Rust USB BT drv (zero btusb) │
-│  • WPA3-SAE P-256, WPA2-PSK, PMF   │   │  • Fail-closed MAC allowlist         │
-│  • HW AES-CCMP + VHT80/HE + BA     │   │  • L2CAP/A2MP/ACL/Adv HCI firewall   │
-│  • L2 TAP bridge -> wlan-rs0       │   │  • Bridges to /dev/vhci -> BlueZ     │
-│  • Zero iwlwifi/mac80211/cfg80211  │   ├──────────────────────────────────────┤
-└──────────────────┬─────────────────┘   │ Travel Mode: btintel-ble-uhid        │
-                   │ /dev/vfio/<grp>     │  • Pure-Rust BLE host (trouble-host) │
-                   │ (VT-d IOMMU)        │  • Zero bluetooth.ko / bluetoothd    │
-                   ▼                     │  • Mouse-only HID guard + TOFU hash  │
-         ┌───────────────────┐           │  • Direct /dev/uhid input injection  │
-         │ Intel AX201 PCIe  │           └──────────────────┬───────────────────┘
-         │   (0000:00:14.3)  │                              │ /dev/bus/usb
-         └───────────────────┘                              ▼
-                                                  ┌───────────────────┐
-                                                  │ Intel AX201 USB   │
-                                                  │   (8087:0026)     │
-                                                  └───────────────────┘
+                    ┌──────────────────────────────────────────────────┐
+                    │         nexum-tray (Desktop UID 1000)            │
+                    │     StatusNotifierItem + egui Control Panel      │
+                    │   [ Bluetooth | Wi-Fi (VFIO) | Network & DNS ]   │
+                    └────┬──────────────┬──────────────┬───────────┬───┘
+             SO_PEERCRED │              │              │           │ SO_PEERCRED
+       /run/nexum-wifi   │  /run/nexum-bt   /run/nexum-netd   /run/nexum-dnsd
+                         ▼              ▼              ▼           ▼
+┌──────────────────────────────┐ ┌───────────────────────────┐ ┌───────────────────────────┐
+│  nexum-wifi (uid: nexum-wifi)│ │ Full: nexum-bt (nexum-bt) │ │ nexum-netd (nexum-net)    │
+│ • VT-d VFIO AX201 driver     │ │ • Pure-Rust USB BT driver │ │ • Sup: CAP_NET_ADMIN only │
+│ • WPA3-SAE P-256, WPA2, PMF  │ │ • Fail-closed allowlist   │ │ • Worker: CapEff=0,       │
+│ • HW AES-CCMP, VHT80/HE, BA  │ │ • HCI/L2CAP/A2MP firewall │ │   Landlock=EMPTY, Seccomp │
+│ • L2 TAP bridge -> wlan-rs0  │ │ • /dev/vhci -> BlueZ      │ │ • DHCPv4/DHCPv6/SLAAC     │
+│ • Zero iwlwifi/mac80211      │ ├───────────────────────────┤ │ • Static profiles (L3)    │
+└──────────────┬───────────────┘ │ Travel: nexum-ble         │ └─────────────┬─────────────┘
+               │ /dev/vfio/<grp> │ • Pure-Rust BLE host      │               │ SetDynamicDns
+               ▼                 │ • Zero bluetooth.ko       │               │ (SO_PEERCRED)
+      ┌─────────────────┐        │ • Mouse-only HID + TOFU   │               ▼
+      │ Intel AX201 PCI │        │ • Direct /dev/uhid        │ ┌───────────────────────────┐
+      │ (0000:00:14.3)  │        └─────────────┬─────────────┘ │ nexum-dnsd (nexum-dns)    │
+      └─────────────────┘                      │ /dev/bus/usb  │ • CapEff=0 (socket-act.)  │
+                                               ▼               │ • hickory-dns DoT+DNSSEC  │
+                                      ┌─────────────────┐      │ • Tailscale split-DNS     │
+                                      │ Intel AX201 USB │      │ • Rebinding guard +       │
+                                      │  (8087:0026)    │      │   Captive Portal (5m)     │
+                                      └─────────────────┘      │ • Landlock=EMPTY+Seccomp  │
+                                                               └───────────────────────────┘
 ```
 
-### 1. [`iwlwifi-vfio`](iwlwifi-vfio/) — Userspace VT-d Wi-Fi Driver
+### 1. [`nexum-wifi`](nexum-wifi/) — Userspace VT-d Wi-Fi Driver
 - Drives the AX201 directly over VFIO BAR0 MMIO + MSI-X `eventfd` interrupts + Intel VT-d DMA rings (with **device-read-only** VT-d mappings for firmware sections, context info, command rings/buffers, RX free ring, TFD rings, and byte-count tables).
 - Implements 802.11 scanning, authentication, association, **WPA3-SAE (Dragonfly NIST P-256)**, **WPA2-PSK (SHA-1 & AKM-6 SHA-256)**, **802.11w PMF + SA Query**, hardware AES-CCMP offload, software CCMP PN replay filtering, HT/VHT 80 MHz & Wi-Fi 6 HE negotiation, RX/TX A-MPDU Block Ack, and TX ring flow control.
-- Bridges L2 frames to a pre-created persistent TAP device (`wlan-rs0`) managed by NetworkManager for standard IPv4/IPv6 DHCP.
-- Persists saved networks (`0600`) in `/var/lib/iwlwifi-vfio/profiles.json` only after authentication succeeds, with post-auth security-floor (`min_security`) downgrade pinning.
+- Bridges L2 frames to a pre-created persistent TAP device (`wlan-rs0`) with OTP MAC pinning (`10-wlan-rs0.link`), managed at L3 by `nexum-netd`.
+- Persists saved networks (`0600`) in `/var/lib/nexum-wifi/profiles.json` only after authentication succeeds, with post-auth security-floor (`min_security`) downgrade pinning.
 
-### 2. [`btintel-vhci`](btintel-vhci/) — Userspace USB Bluetooth Driver & HCI/L2CAP Firewall
+### 2. [`nexum-bt`](nexum-bt/) — Userspace USB Bluetooth Driver & HCI/L2CAP Firewall
 - Replaces kernel `btusb.ko` by driving the AX201 USB Bluetooth controller directly from userspace (`nusb` + `usbfs` isochronous SCO audio), loading `.sfi`/`.ddc` firmware, and exposing a filtered controller to BlueZ via `/dev/vhci`.
 - Enforces a **fail-closed BD_ADDR allowlist** (with temporary pairing windows), drops deprecated L2CAP A2MP (`CID 0x0003`) and connectionless L2CAP (`CID 0x0002`), validates L2CAP signaling/ACL reassembly & LE Extended Advertising reports, and pins to the internal CNVi USB port to reject spoofed external dongles.
 
-### 3. [`btintel-ble-uhid`](btintel-ble-uhid/) — Travel Mode (Kernel-Free BLE HID Host)
-- Mutually exclusive with `btintel-vhci` + `bluetooth.service` (toggled seamlessly from the tray via a scoped Polkit rule).
+### 3. [`nexum-ble`](nexum-ble/) — Travel Mode (Kernel-Free BLE HID Host)
+- Mutually exclusive with `nexum-bt` + `bluetooth.service` (toggled seamlessly from the tray via a scoped Polkit rule).
 - Runs a complete userspace BLE Central / SMP / GATT / HID-over-GATT host (`trouble-host`) directly over USB and injects validated mouse input into Linux `/dev/uhid` with **zero `bluetooth.ko` and zero `bluetoothd`**.
 - Enforces LE Secure Connections (P-256), blocks keyboard/system-control HID descriptors by default (anti-BadUSB-over-BLE), and TOFU-pins the peripheral's HID Report Map SHA-256 hash. Supports importing existing BlueZ LESC bonds (`--import-bluez`).
 
-### 4. [`btintel-tray`](btintel-tray/) — Desktop Tray & `egui` Control Panel
-- Runs as a normal desktop user service (`btintel-tray.service`), showing live Wi-Fi & Bluetooth status in a StatusNotifierItem tray icon and providing a two-tab `egui` control panel (**Bluetooth** + **Wi-Fi (VFIO)**).
-- Communicates with `iwlwifi-vfio` and `btintel-vhci` strictly over `SO_PEERCRED`-authenticated Unix domain sockets, and switches between Full Mode, Travel Mode, and VFIO Wi-Fi via scoped Polkit rules (`deploy/50-btintel-mode.rules`) without root shells.
+### 4. [`nexum-netd`](nexum-netd/) — Privilege-Separated Pure-Rust L3 Network Manager
+- Replaces `NetworkManager` on explicitly configured interfaces (`enp0s31f6`, `wlan-rs0`) while leaving `lo`, `tailscale0`, and `docker0` completely untouched.
+- **Privilege separation:** The supervisor opens BPF-filtered `AF_PACKET` DHCPv4, `ICMPv6` RA/RS (`IPV6_HOPLIMIT == 255` RFC 4861 enforcement), and `DHCPv6` (`udp/546`) sockets at startup, hands them via `SCM_RIGHTS` to `nexum-netd --worker`, drops `CAP_NET_RAW` + `CAP_NET_BIND_SERVICE` down to `CAP_NET_ADMIN` only, and confines itself with Landlock + Seccomp-BPF (`NetSupervisor`).
+- The `--worker` drops to **`CapEff=0`**, installs an **empty Landlock ruleset** (zero filesystem access), and activates **`NetWorkerStrict` Seccomp-BPF** (killing `execve`, `execveat`, `fork`, `clone`, `ioctl`, `open*`, `socket`, `connect`, `bind`, `ptrace`, `bpf`, `io_uring`, and x32 syscalls).
+- Supports DHCPv4 (RFC 2131 with kernel `IFA_CACHEINFO` lease expiration), RFC 7217 opaque IPv6 SLAAC + RDNSS/DNSSL, DHCPv6 (stateless & stateful IA_NA), per-interface route metrics (`enp0s31f6` 100 > `wlan-rs0` 600), and named static profiles (e.g. `switch-static` `10.0.0.1/24`).
+
+### 5. [`nexum-dnsd`](nexum-dnsd/) — Zero-Capability Encrypted Local DNS Stub (`hickory-dns`)
+- Replaces `systemd-resolved` on `127.0.0.53:53` (UDP + TCP) using systemd socket activation (`nexum-dnsd.socket`) so the process runs with **`CapEff=0`** from start to finish.
+- Forwards general queries exclusively over **DNS-over-TLS (port 853)** to Quad9 (`9.9.9.9` / `2620:fe::9`) and Cloudflare (`1.1.1.1` / `2606:4700:4700::1111`) with **DNSSEC validation** (honoring RFC 4035 `AD` bit semantics), routes Tailscale MagicDNS zones (`*.ts.net.`) to `100.100.100.100:53`, blocks DNS rebinding (`RFC 1918` / loopback / link-local / ULA answers from public upstreams), and supports a time-boxed **Captive Portal mode** (max 15 min) triggered from the tray.
+- Confines itself post-init with an **empty Landlock ruleset** and **`DnsResolver` Seccomp-BPF** allowlist.
+
+### 6. [`nexum-tray`](nexum-tray/) — Desktop Tray & `egui` Control Panel
+- Runs as a normal desktop user service (`nexum-tray.service`), showing live Wi-Fi & Bluetooth status in a StatusNotifierItem tray icon and providing a three-tab `egui` control panel (**Bluetooth**, **Wi-Fi (VFIO)**, and **Network & DNS**).
+- Communicates with `nexum-wifi`, `nexum-bt`, `nexum-netd`, and `nexum-dnsd` strictly over `SO_PEERCRED`-authenticated Unix domain sockets, and manages units via scoped Polkit rules (`deploy/50-nexum-polkit.rules`) without root shells.
 
 ---
 
 ## Security Highlights
 
-- **Isolated UIDs & mutual path denial:** `iwlwifi` (`iwlwifi-vfio.service`) and `btintel` (`btintel-vhci.service`, `btintel-ble-uhid.service`) run under separate system accounts with `InaccessiblePaths=` blocking cross-access to each other's state/runtime directories and `SO_PEERCRED` rejecting unauthorized local peers.
-- **Zero capabilities & tight sandboxes:** All three system daemons run with `CapabilityBoundingSet=`, `AmbientCapabilities=`, `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateIPC=yes`, `ProtectProc=invisible`, `ProcSubset=pid`, `MemoryDenyWriteExecute=yes`, `LimitCORE=0`, `MemoryMax=128M`, `prctl(PR_SET_DUMPABLE, 0)`, `DevicePolicy=closed`, and `SystemCallFilter=@system-service` / `~@privileged @resources`:
-  - `iwlwifi-vfio.service`: **`1.2 OK`** (`systemd-analyze security`)
-  - `btintel-vhci.service`: **`0.7 SAFE`**
-  - `btintel-ble-uhid.service`: **`0.7 SAFE`**
-- **Over-the-air & DMA hardening:** Hardware VT-d read-only DMA on firmware/command/descriptor rings, `MADV_DONTDUMP` + `Zeroize` on key/DMA buffers, KRACK/FragAttacks/Hole196/PMF/evil-twin downgrade defenses, and 71 adversarial workspace unit tests.
+- **Four isolated UIDs & mutual path denial:** `nexum-wifi`, `nexum-bt`, `nexum-net`, and `nexum-dns` run under separate system accounts with `InaccessiblePaths=` blocking cross-access to each other's state/runtime directories and `SO_PEERCRED` rejecting unauthorized local peers.
+- **In-process Landlock (ABI v11) + Seccomp-BPF + systemd sandboxes:**
+  - `nexum-bt.service`: **`0.7 SAFE`** (`CapEff=0`)
+  - `nexum-ble.service`: **`0.7 SAFE`** (`CapEff=0`, `RestrictAddressFamilies=none`)
+  - `nexum-wifi.service`: **`1.2 OK`** (`CapEff=0`, VT-d RO DMA)
+  - `nexum-dnsd.service`: **`1.3 OK`** (`CapEff=0`, empty Landlock + `DnsResolver` Seccomp-BPF)
+  - `nexum-netd.service`: **`1.9 OK`** (supervisor `CAP_NET_ADMIN` + Landlock/Seccomp; worker `CapEff=0` + empty Landlock + `NetWorkerStrict` Seccomp-BPF)
+- **Over-the-air, DMA & L3/DNS hardening:** Hardware VT-d read-only DMA on firmware/command/descriptor rings, `MADV_DONTDUMP` + `Zeroize` on key/DMA buffers, KRACK/FragAttacks/Hole196/PMF/evil-twin downgrade defenses, BPF-filtered DHCPv4 sockets, RFC 4861 hop-limit 255 checks, DNS rebinding protection, and **78 workspace unit + sandbox tests**.
 
 ---
 
 ## Prerequisites
 
-1. **Linux x86_64 with Intel VT-d enabled** in BIOS/UEFI and kernel cmdline:
+1. **Linux x86_64 with Intel VT-d & Landlock enabled** in BIOS/UEFI and kernel cmdline:
    ```text
    intel_iommu=on iommu=pt
    ```
@@ -100,27 +116,28 @@
    - Wi-Fi: `/lib/firmware/iwlwifi-QuZ-a0-hr-b0-77.ucode` (or `.zst`)
    - Bluetooth: `/lib/firmware/intel/ibt-*.sfi` and `.ddc` (or `.zst`)
 3. **Kernel modules available:** `vfio-pci`, `tun`, `hci_vhci`, `uhid`.
-4. **Rust toolchain** (edition 2024 / Rust 1.85+) and NetworkManager (for `wlan-rs0` DHCP).
+4. **Rust toolchain** (edition 2024 / Rust 1.85+).
 
 ---
 
 ## Hardware-Specific Configuration Before Installing
 
-The deployment templates in [`deploy/`](deploy/) default to the reference Tiger Lake laptop (`kafkax64`). Check and update these 5 values for your machine before installing:
+The deployment templates in [`deploy/`](deploy/) default to the reference Tiger Lake laptop (`kafkax64`). Check and update these values for your machine before installing:
 
 | Value | Where to check on your machine | Files to update in `deploy/` |
 | :--- | :--- | :--- |
-| **PCI address** (`0000:00:14.3`) | `lspci -Dnn \| grep -i a0f0` | `iwlwifi-vfio.service`, `iwlwifi-vfio-prep.service`, `90-iwlwifi-vfio-sleep.sh` |
-| **IOMMU group** (`10`) | `basename $(readlink -f /sys/bus/pci/devices/<PCI>/iommu_group)` | `iwlwifi-vfio.service` (`DeviceAllow=/dev/vfio/<GRP> rw`), `99-iwlwifi-vfio.rules` |
-| **AX201 OTP MAC** | `cat /sys/class/net/wlp*/address` *(before unbinding `iwlwifi`)* | `iwlwifi-vfio-prep.service`, `10-wlan-rs0.link` |
-| **Internal USB port** (`3-10`) | `grep -l 0026 /sys/bus/usb/devices/*/idProduct` | `btintel-vhci.service`, `btintel-ble-uhid.service` |
-| **Desktop UID** (`1000`) | `id -u` | `iwlwifi-vfio.service`, `btintel-vhci.service` (`--control-uid`), `50-btintel-mode.rules` |
+| **PCI address** (`0000:00:14.3`) | `lspci -Dnn \| grep -i a0f0` | `nexum-wifi.service`, `nexum-wifi-prep.service`, `90-nexum-wifi-sleep.sh` |
+| **IOMMU group** (`10`) | `basename $(readlink -f /sys/bus/pci/devices/<PCI>/iommu_group)` | `nexum-wifi.service` (`DeviceAllow=/dev/vfio/<GRP> rw`) |
+| **AX201 OTP MAC** | `cat /sys/class/net/wlp*/address` *(before unbinding `iwlwifi`)* | `nexum-wifi-prep.service`, `10-wlan-rs0.link` |
+| **Internal USB port** (`3-10`) | `grep -l 0026 /sys/bus/usb/devices/*/idProduct` | `nexum-bt.service`, `nexum-ble.service` |
+| **Managed NICs & Tailnet** | `ip -br link`, `tailscale status` | `nexum-netd.toml`, `99-nexum-netd-sysctl.conf`, `nexum-dnsd.toml` |
+| **Desktop UID & User** (`1000` / `jurre`) | `id -u`, `whoami` | `nexum-wifi.service`, `nexum-bt.service`, `nexum-netd.toml`, `nexum-dnsd.toml`, `50-nexum-polkit.rules` |
 
 ---
 
 ## Build, Test & Install
 
-### 1. Build & Run Unit Tests
+### 1. Build & Run All Tests (including Landlock/Seccomp tests)
 ```bash
 cargo test --workspace --all-targets
 cargo build --workspace --release
@@ -128,32 +145,35 @@ cargo build --workspace --release
 
 ### 2. Install Bluetooth Daemons, Firewall, Travel Mode & Tray
 ```bash
-./deploy/install-sandboxed.sh
+./deploy/install-bt.sh
 ```
-Add any trusted Bluetooth device MACs to `/var/lib/btintel-vhci/allowlist.txt` (or pair them later via the tray's 60-second pairing window), then enable the Bluetooth daemon:
-```bash
-sudo systemctl enable --now btintel-vhci.service
-```
+Add any trusted Bluetooth device MACs to `/var/lib/nexum-bt/allowlist.txt` (or pair them later via the tray's 60-second pairing window).
 
 *(Optional — Travel Mode without re-pairing):* Import an existing BlueZ LE Secure Connections mouse bond:
 ```bash
-sudo -u btintel /usr/local/bin/btintel-ble-uhid \
+sudo -u nexum-bt /usr/local/bin/nexum-ble \
   --import-bluez /var/lib/bluetooth/<ADAPTER_MAC>/<MOUSE_MAC>/info \
-  --bond-file /var/lib/btintel-ble-uhid/bonds.json
+  --bond-file /var/lib/nexum-ble/bonds.json
 ```
 
-### 3. Install VT-d Userspace Wi-Fi (`iwlwifi-vfio`)
+### 3. Install VT-d Userspace Wi-Fi (`nexum-wifi`)
 ```bash
-./deploy/install-wifi-vfio.sh
+./deploy/install-wifi.sh
 ```
-This installs `/usr/local/bin/iwlwifi-vfio`, creates the isolated `iwlwifi` system user, sets up the VT-d + persistent TAP (`wlan-rs0`) prep service, installs the systemd suspend/resume hook (`90-iwlwifi-vfio-sleep.sh`), and enables `iwlwifi-vfio-prep.service` + `iwlwifi-vfio.service`.
+This installs `/usr/local/bin/nexum-wifi`, creates the isolated `nexum-wifi` system user, sets up the VT-d + persistent TAP (`wlan-rs0`) prep service, installs the systemd suspend/resume hook (`90-nexum-wifi-sleep.sh`), and enables `nexum-wifi-prep.service` + `nexum-wifi.service`.
 
-### 4. Enable the Desktop Tray & Control Panel
+### 4. Install Pure-Rust L3 Network Manager & Encrypted DNS (`nexum-netd` + `nexum-dnsd`)
+```bash
+./deploy/install-net-dns.sh
+```
+This creates the isolated `nexum-net` and `nexum-dns` users, switches DNS from `systemd-resolved` to `nexum-dnsd`, switches L3 management from `NetworkManager` to `nexum-netd`, and installs a one-command atomic rollback helper at `/usr/local/libexec/nexum-net-rollback.sh`.
+
+### 5. Enable the Desktop Tray & Control Panel
 ```bash
 systemctl --user daemon-reload
-systemctl --user enable --now btintel-tray.service
+systemctl --user enable --now nexum-tray.service
 ```
-Right-click the tray icon and select **Open Control Panel…** to manage both **Bluetooth** (Full Mode / Travel Mode / Allow-list / Pairing) and **Wi-Fi (VFIO)** (scan, connect, disconnect, forget).
+Right-click the tray icon and select **Open Control Panel…** to manage **Bluetooth**, **Wi-Fi (VFIO)**, and **Network & DNS** (static profiles, lease renewal, DNS cache flush, and Captive Portal mode).
 
 ---
 
@@ -163,15 +183,18 @@ Right-click the tray icon and select **Open Control Panel…** to manage both **
 # 1. Confirm zero Ring-0 Wi-Fi / btusb kernel modules are loaded
 lsmod | grep -E '^(iwlwifi|iwlmvm|mac80211|cfg80211|btusb)\b' || echo "ZERO_KERNEL_MODULES"
 
-# 2. Confirm services are active under separate unprivileged accounts
-systemctl is-active iwlwifi-vfio.service btintel-vhci.service
-systemctl --user is-active btintel-tray.service
+# 2. Confirm all nexum-* services are active under 4 separate unprivileged accounts
+systemctl is-active nexum-wifi.service nexum-bt.service nexum-netd.service nexum-dnsd.socket nexum-dnsd.service
+systemctl --user is-active nexum-tray.service
+ps -eo user:12,pid,comm | grep nexum-
 
-# 3. Confirm wlan-rs0 has its hardware MAC & IPv4 lease
+# 3. Confirm wlan-rs0 has its hardware MAC & IPv4 lease, and DoT + DNSSEC + Tailscale DNS work
 ip -4 addr show dev wlan-rs0
+dig +dnssec example.com | grep -E 'flags:|ANSWER:'
 
 # 4. Audit systemd sandbox exposure scores
-systemd-analyze security iwlwifi-vfio.service btintel-vhci.service btintel-ble-uhid.service
+systemd-analyze security nexum-bt.service nexum-ble.service nexum-wifi.service nexum-dnsd.service nexum-netd.service \
+  | grep -E 'Overall exposure'
 
 # 5. Confirm zero Intel VT-d DMAR faults
 sudo dmesg | grep -iE 'dmar|iommu fault|pte write' || echo "ZERO_DMAR_FAULTS"

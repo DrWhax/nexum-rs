@@ -1,0 +1,722 @@
+//! Pure-Rust encrypted local DNS stub engine built on `hickory-resolver` (`0.26`).
+//!
+//! Supports:
+//! - Encrypted **DNS-over-TLS (DoT)** default upstreams with **DNSSEC** validation (`webpki-roots`).
+//! - Longest-suffix **split-DNS** routing (Tailscale MagicDNS `*.ts.net.` -> `100.100.100.100`,
+//!   active interface DHCP/DNSSL local search domain -> LAN DNS).
+//! - **DNS Rebinding protection** on public encrypted answers (blocks RFC1918, loopback,
+//!   link-local, CGNAT, and IPv6 ULA/loopback/link-local answers from public resolvers).
+//! - Auto-expiring **Captive Portal mode** (temporarily routes all queries to active LAN DHCP DNS).
+
+use crate::config::{
+    DnsConfig, DotUpstream, is_safe_dynamic_lan_suffix, normalize_dns_suffix,
+};
+use crate::control::{DnsDaemonStatus, DnsStatsSnapshot, DynamicDnsInfo};
+use hickory_resolver::TokioResolver;
+use hickory_resolver::config::{
+    ConnectionConfig, NameServerConfig, ResolveHosts, ResolverConfig, ResolverOpts,
+};
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_resolver::proto::op::{Message, MessageType, Metadata, OpCode, ResponseCode};
+use hickory_resolver::proto::rr::{RData, Record};
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::{RwLock, Semaphore};
+use tracing::{debug, info, warn};
+
+const MAX_CONCURRENT_QUERIES: usize = 128;
+const MAX_UDP_DNS_LEN: usize = 4096;
+const MAX_TCP_DNS_LEN: usize = 16384;
+const MAX_DYNAMIC_IFACES: usize = 16;
+
+struct StaticSplitEntry {
+    domains: Vec<String>,
+    allow_private_answers: bool,
+    resolver: TokioResolver,
+}
+
+struct DynamicIfaceDns {
+    metric: u32,
+    servers: Vec<IpAddr>,
+    search_domains: Vec<String>,
+    resolver: Option<TokioResolver>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteKind {
+    TailscaleSplit,
+    LanSplit,
+    CaptivePortal,
+    EncryptedDot,
+}
+
+pub struct DnsEngine {
+    cfg: DnsConfig,
+    dot_resolver: TokioResolver,
+    static_splits: Vec<StaticSplitEntry>,
+    dynamic_dns: RwLock<BTreeMap<String, DynamicIfaceDns>>,
+    captive_until: RwLock<Option<Instant>>,
+    block_rebinding: AtomicBool,
+    landlock_abi: AtomicU32,
+    seccomp_active: AtomicBool,
+    queries_total: AtomicU64,
+    queries_encrypted_dot: AtomicU64,
+    queries_tailscale: AtomicU64,
+    queries_lan_split: AtomicU64,
+    queries_captive_portal: AtomicU64,
+    blocked_rebinding: AtomicU64,
+    upstream_errors: AtomicU64,
+}
+
+fn build_dot_resolver(upstreams: &[DotUpstream], dnssec: bool) -> TokioResolver {
+    let servers: Vec<NameServerConfig> = upstreams
+        .iter()
+        .map(|up| {
+            let mut conn = ConnectionConfig::tls(Arc::from(up.tls_dns_name.as_str()));
+            conn.port = up.port;
+            NameServerConfig::new(up.ip, true, vec![conn])
+        })
+        .collect();
+    let rcfg = ResolverConfig::from_name_servers(servers);
+    let mut opts = ResolverOpts::default();
+    opts.validate = dnssec;
+    opts.cache_size = 2048;
+    opts.use_hosts_file = ResolveHosts::Never;
+    opts.timeout = Duration::from_secs(4);
+    opts.attempts = 2;
+    opts.edns0 = true;
+
+    let mut builder =
+        TokioResolver::builder_with_config(rcfg, TokioRuntimeProvider::default());
+    *builder.options_mut() = opts;
+    builder.build().expect("valid DoT resolver config")
+}
+
+fn build_plain_resolver(servers: &[SocketAddr]) -> TokioResolver {
+    let ns_list: Vec<NameServerConfig> = servers
+        .iter()
+        .map(|&addr| {
+            let mut udp = ConnectionConfig::udp();
+            udp.port = addr.port();
+            let mut tcp = ConnectionConfig::tcp();
+            tcp.port = addr.port();
+            NameServerConfig::new(addr.ip(), true, vec![udp, tcp])
+        })
+        .collect();
+    let rcfg = ResolverConfig::from_name_servers(ns_list);
+    let mut opts = ResolverOpts::default();
+    opts.validate = false;
+    opts.cache_size = 512;
+    opts.use_hosts_file = ResolveHosts::Never;
+    opts.timeout = Duration::from_secs(2);
+    opts.attempts = 2;
+    opts.edns0 = true;
+
+    let mut builder =
+        TokioResolver::builder_with_config(rcfg, TokioRuntimeProvider::default());
+    *builder.options_mut() = opts;
+    builder.build().expect("valid plain resolver config")
+}
+
+/// Returns `true` if `ip` is a private, loopback, link-local, CGNAT, multicast, or unspecified
+/// address that should NEVER be returned by a public encrypted DNS resolver (DNS rebinding guard).
+pub fn is_rebinding_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_unspecified()
+                || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10 CGNAT / Tailscale
+                || o[0] == 0 // 0.0.0.0/8
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_rebinding_ip(IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 Unique Local (ULA, incl. Tailscale fd7a::)
+                || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 Link-Local
+        }
+    }
+}
+
+/// Exact DNS domain suffix match (`qname` and `suffix` must be lowercase with trailing dot).
+pub fn domain_matches_suffix(qname: &str, suffix: &str) -> bool {
+    if suffix.is_empty() {
+        return false;
+    }
+    if qname == suffix {
+        return true;
+    }
+    qname
+        .strip_suffix(suffix)
+        .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+impl DnsEngine {
+    pub fn new(cfg: DnsConfig) -> Self {
+        let dot_resolver = build_dot_resolver(&cfg.dot_upstreams, cfg.dnssec);
+        let static_splits = cfg
+            .split_dns
+            .iter()
+            .filter(|r| !r.domains.is_empty() && !r.servers.is_empty())
+            .map(|r| StaticSplitEntry {
+                domains: r.domains.clone(),
+                allow_private_answers: r.allow_private_answers,
+                resolver: build_plain_resolver(&r.servers),
+            })
+            .collect();
+
+        Self {
+            block_rebinding: AtomicBool::new(cfg.block_dns_rebinding),
+            cfg,
+            dot_resolver,
+            static_splits,
+            dynamic_dns: RwLock::new(BTreeMap::new()),
+            captive_until: RwLock::new(None),
+            landlock_abi: AtomicU32::new(0),
+            seccomp_active: AtomicBool::new(false),
+            queries_total: AtomicU64::new(0),
+            queries_encrypted_dot: AtomicU64::new(0),
+            queries_tailscale: AtomicU64::new(0),
+            queries_lan_split: AtomicU64::new(0),
+            queries_captive_portal: AtomicU64::new(0),
+            blocked_rebinding: AtomicU64::new(0),
+            upstream_errors: AtomicU64::new(0),
+        }
+    }
+
+    pub fn set_sandbox_state(&self, landlock_abi: u32, seccomp_active: bool) {
+        self.landlock_abi.store(landlock_abi, Ordering::Relaxed);
+        self.seccomp_active.store(seccomp_active, Ordering::Relaxed);
+    }
+
+    pub async fn enable_captive_portal(&self, secs: u64) {
+        let bounded = secs.clamp(30, self.cfg.captive_portal_max_secs);
+        *self.captive_until.write().await = Some(Instant::now() + Duration::from_secs(bounded));
+        info!(
+            secs = bounded,
+            "Captive Portal DNS mode ENABLED (routing via LAN DHCP DNS until expiry)"
+        );
+    }
+
+    pub async fn disable_captive_portal(&self) {
+        if self.captive_until.write().await.take().is_some() {
+            info!("Captive Portal DNS mode DISABLED (resumed encrypted DoT)");
+        }
+    }
+
+    pub fn set_rebinding_protection(&self, enabled: bool) {
+        self.block_rebinding.store(enabled, Ordering::Relaxed);
+        info!(enabled, "Updated DNS rebinding protection");
+    }
+
+    pub async fn flush_caches(&self) {
+        self.dot_resolver.clear_cache();
+        for s in &self.static_splits {
+            s.resolver.clear_cache();
+        }
+        for d in self.dynamic_dns.read().await.values() {
+            if let Some(r) = &d.resolver {
+                r.clear_cache();
+            }
+        }
+        info!("Flushed all nexum-dnsd DNS caches");
+    }
+
+    pub async fn set_dynamic_dns(
+        &self,
+        iface: String,
+        metric: u32,
+        servers: Vec<IpAddr>,
+        search_domains: Vec<String>,
+    ) {
+        if iface.is_empty()
+            || iface.len() > 15
+            || !iface
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+        {
+            warn!(iface = %iface, "SECURITY: Rejected invalid interface name in SetDynamicDns");
+            return;
+        }
+        // Filter out loopback/unspecified/multicast to prevent DNS reflection loops
+        let valid_servers: Vec<IpAddr> = servers
+            .into_iter()
+            .filter(|ip| match ip {
+                IpAddr::V4(v4) => {
+                    !v4.is_loopback() && !v4.is_unspecified() && !v4.is_multicast()
+                }
+                IpAddr::V6(v6) => {
+                    !v6.is_loopback() && !v6.is_unspecified() && !v6.is_multicast()
+                }
+            })
+            .take(4)
+            .collect();
+        // SECURITY: Only allow safe private/local suffixes from untrusted DHCP/RA advertisements
+        // so a rogue hotspot cannot advertise "com." or "github.com." to hijack DoT!
+        let mut clean_domains = Vec::new();
+        for raw_d in search_domains {
+            let norm = normalize_dns_suffix(&raw_d);
+            if norm.is_empty() {
+                continue;
+            }
+            if !is_safe_dynamic_lan_suffix(&norm) {
+                warn!(
+                    iface = %iface,
+                    domain = %norm,
+                    "SECURITY: Ignored non-private DHCP/RA search domain to prevent DoT downgrade"
+                );
+                continue;
+            }
+            if !clean_domains.contains(&norm) && clean_domains.len() < 4 {
+                clean_domains.push(norm);
+            }
+        }
+        let sock_addrs: Vec<SocketAddr> = valid_servers
+            .iter()
+            .map(|&ip| SocketAddr::new(ip, 53))
+            .collect();
+        let resolver = if sock_addrs.is_empty() {
+            None
+        } else {
+            Some(build_plain_resolver(&sock_addrs))
+        };
+        let mut dyn_map = self.dynamic_dns.write().await;
+        if !dyn_map.contains_key(&iface) && dyn_map.len() >= MAX_DYNAMIC_IFACES {
+            warn!(
+                iface = %iface,
+                "SECURITY: Ignoring SetDynamicDns — max tracked interfaces ({MAX_DYNAMIC_IFACES}) reached"
+            );
+            return;
+        }
+        info!(
+            iface = %iface,
+            metric,
+            servers = ?valid_servers,
+            domains = ?clean_domains,
+            "Updated dynamic interface DNS servers from nexum-netd"
+        );
+        dyn_map.insert(
+            iface,
+            DynamicIfaceDns {
+                metric,
+                servers: valid_servers,
+                search_domains: clean_domains,
+                resolver,
+            },
+        );
+    }
+
+    pub async fn clear_dynamic_dns(&self, iface: &str) {
+        if self.dynamic_dns.write().await.remove(iface).is_some() {
+            info!(iface = %iface, "Cleared dynamic DNS servers for interface");
+        }
+    }
+
+    pub async fn captive_remaining_secs(&self) -> u64 {
+        let mut guard = self.captive_until.write().await;
+        if let Some(until) = *guard {
+            let now = Instant::now();
+            if now < until {
+                return until.duration_since(now).as_secs().max(1);
+            }
+            *guard = None;
+            info!("Captive Portal DNS mode EXPIRED — resumed encrypted DoT");
+        }
+        0
+    }
+
+    pub async fn status_snapshot(&self) -> DnsDaemonStatus {
+        let captive_rem = self.captive_remaining_secs().await;
+        let dyn_map = self.dynamic_dns.read().await;
+        let active_lan_iface = dyn_map
+            .iter()
+            .filter(|(_, v)| v.resolver.is_some())
+            .min_by_key(|(_, v)| v.metric)
+            .map(|(k, _)| k.clone());
+
+        let dynamic_interfaces = dyn_map
+            .iter()
+            .map(|(iface, v)| DynamicDnsInfo {
+                iface: iface.clone(),
+                metric: v.metric,
+                servers: v.servers.iter().map(|s| s.to_string()).collect(),
+                search_domains: v.search_domains.clone(),
+            })
+            .collect();
+
+        let split_dns_domains: Vec<String> = self
+            .static_splits
+            .iter()
+            .flat_map(|s| s.domains.iter().cloned())
+            .collect();
+
+        let mode = if captive_rem > 0 {
+            format!("Captive Portal ({captive_rem}s)")
+        } else if self.cfg.dnssec {
+            "Encrypted DoT + DNSSEC".into()
+        } else {
+            "Encrypted DoT".into()
+        };
+
+        DnsDaemonStatus {
+            listen: self.cfg.listen.to_string(),
+            mode,
+            dnssec_enabled: self.cfg.dnssec,
+            block_dns_rebinding: self.block_rebinding.load(Ordering::Relaxed),
+            captive_portal_remaining_secs: captive_rem,
+            dot_upstreams: self
+                .cfg
+                .dot_upstreams
+                .iter()
+                .map(|u| format!("{} ({})", u.tls_dns_name, u.ip))
+                .collect(),
+            split_dns_domains,
+            dynamic_interfaces,
+            active_lan_iface,
+            landlock_abi: self.landlock_abi.load(Ordering::Relaxed),
+            seccomp_active: self.seccomp_active.load(Ordering::Relaxed),
+            stats: DnsStatsSnapshot {
+                queries_total: self.queries_total.load(Ordering::Relaxed),
+                queries_encrypted_dot: self.queries_encrypted_dot.load(Ordering::Relaxed),
+                queries_tailscale: self.queries_tailscale.load(Ordering::Relaxed),
+                queries_lan_split: self.queries_lan_split.load(Ordering::Relaxed),
+                queries_captive_portal: self.queries_captive_portal.load(Ordering::Relaxed),
+                blocked_rebinding: self.blocked_rebinding.load(Ordering::Relaxed),
+                upstream_errors: self.upstream_errors.load(Ordering::Relaxed),
+            },
+        }
+    }
+
+    /// Handle a single raw DNS wire query and return the serialized wire response.
+    /// If `is_udp` is true, cleanly truncates oversized replies via RFC 1035 `Message::truncate()`.
+    pub async fn handle_dns_packet(&self, raw: &[u8], is_udp: bool) -> Option<Vec<u8>> {
+        let req = Message::from_vec(raw).ok()?;
+        if req.metadata.message_type != MessageType::Query {
+            return None;
+        }
+        self.queries_total.fetch_add(1, Ordering::Relaxed);
+
+        let mut resp = Message::response(req.metadata.id, req.metadata.op_code);
+        resp.metadata = Metadata::response_from_request(&req.metadata);
+        resp.metadata.recursion_available = true;
+        resp.metadata.authoritative = false;
+        resp.metadata.authentic_data = false;
+
+        if req.metadata.op_code != OpCode::Query || req.queries.is_empty() {
+            resp.metadata.response_code = ResponseCode::NotImp;
+            return resp.to_vec().ok();
+        }
+
+        let query = req.queries[0].clone();
+        resp.add_query(query.clone());
+        let qname_lower = query.name().to_lowercase().to_utf8();
+        let qtype = query.query_type();
+        let client_dnssec_ok = req
+            .edns
+            .as_ref()
+            .map(|e| e.flags().dnssec_ok)
+            .unwrap_or(false);
+        let client_wants_ad = req.metadata.authentic_data || client_dnssec_ok;
+
+        // 1. Static split-DNS (e.g. Tailscale MagicDNS `*.ts.net.`)
+        let mut chosen: Option<(RouteKind, bool, TokioResolver)> = None;
+        let mut best_suffix_len = 0usize;
+        for entry in &self.static_splits {
+            for suf in &entry.domains {
+                if domain_matches_suffix(&qname_lower, suf) && suf.len() > best_suffix_len {
+                    best_suffix_len = suf.len();
+                    chosen = Some((
+                        RouteKind::TailscaleSplit,
+                        entry.allow_private_answers,
+                        entry.resolver.clone(),
+                    ));
+                }
+            }
+        }
+
+        // 2. Dynamic LAN split-DNS (active lowest-metric interface's search domains)
+        if chosen.is_none() {
+            let dyn_map = self.dynamic_dns.read().await;
+            let best_lan = dyn_map
+                .values()
+                .filter(|v| v.resolver.is_some())
+                .min_by_key(|v| v.metric);
+            if let Some(lan) = best_lan
+                && let Some(r) = &lan.resolver
+            {
+                let matches_lan = lan
+                    .search_domains
+                    .iter()
+                    .any(|suf| domain_matches_suffix(&qname_lower, suf))
+                    || domain_matches_suffix(&qname_lower, "lan.")
+                    || domain_matches_suffix(&qname_lower, "home.arpa.");
+                if matches_lan {
+                    chosen = Some((RouteKind::LanSplit, true, r.clone()));
+                } else if self.captive_remaining_secs().await > 0 {
+                    chosen = Some((RouteKind::CaptivePortal, true, r.clone()));
+                }
+            }
+        }
+
+        // 3. Default: encrypted DNS-over-TLS + DNSSEC
+        let (route_kind, allow_private, resolver) = chosen.unwrap_or_else(|| {
+            (RouteKind::EncryptedDot, false, self.dot_resolver.clone())
+        });
+
+        match route_kind {
+            RouteKind::TailscaleSplit => {
+                self.queries_tailscale.fetch_add(1, Ordering::Relaxed);
+            }
+            RouteKind::LanSplit => {
+                self.queries_lan_split.fetch_add(1, Ordering::Relaxed);
+            }
+            RouteKind::CaptivePortal => {
+                self.queries_captive_portal.fetch_add(1, Ordering::Relaxed);
+            }
+            RouteKind::EncryptedDot => {
+                self.queries_encrypted_dot.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        debug!(qname = %qname_lower, ?qtype, ?route_kind, "Resolving DNS query");
+
+        match resolver.lookup(query.name().clone(), qtype).await {
+            Ok(lookup) => {
+                let enforce_rebind =
+                    !allow_private && self.block_rebinding.load(Ordering::Relaxed);
+                let mut rebind_blocked = false;
+                let mut records: Vec<Record> = Vec::new();
+                for rec in lookup.answers() {
+                    // RFC 4035 §3.2.1: omit DNSSEC meta-records unless client requested DO=1 or queried them
+                    let rtype = rec.record_type();
+                    if !client_dnssec_ok
+                        && rtype != qtype
+                        && matches!(
+                            rtype,
+                            hickory_resolver::proto::rr::RecordType::RRSIG
+                                | hickory_resolver::proto::rr::RecordType::NSEC
+                                | hickory_resolver::proto::rr::RecordType::NSEC3
+                        )
+                    {
+                        continue;
+                    }
+                    if enforce_rebind {
+                        let ip_opt = match &rec.data {
+                            RData::A(a) => Some(IpAddr::V4(Ipv4Addr::from(*a))),
+                            RData::AAAA(aaaa) => Some(IpAddr::V6(Ipv6Addr::from(*aaaa))),
+                            _ => None,
+                        };
+                        if let Some(ip) = ip_opt
+                            && is_rebinding_ip(ip)
+                        {
+                            rebind_blocked = true;
+                            warn!(
+                                qname = %qname_lower,
+                                %ip,
+                                "SECURITY: Blocked DNS rebinding private/special IP from public resolver"
+                            );
+                            continue;
+                        }
+                    }
+                    records.push(rec.clone());
+                }
+                if rebind_blocked {
+                    self.blocked_rebinding.fetch_add(1, Ordering::Relaxed);
+                }
+                if rebind_blocked && records.is_empty() {
+                    resp.metadata.response_code = ResponseCode::Refused;
+                } else {
+                    // RFC 4035 §3.2.3 & RFC 6840 §5.8: ONLY set AD=1 when hickory-resolver
+                    // actually validated a DNSSEC chain (never forge AD=1 on unsigned domains!)
+                    // AND the client requested AD or DO.
+                    let upstream_ad = lookup.message().metadata.authentic_data;
+                    if route_kind == RouteKind::EncryptedDot
+                        && self.cfg.dnssec
+                        && upstream_ad
+                        && client_wants_ad
+                    {
+                        resp.metadata.authentic_data = true;
+                    }
+                    resp.add_answers(records);
+                    resp.metadata.response_code = ResponseCode::NoError;
+                }
+            }
+            Err(e) => {
+                if e.is_nx_domain() {
+                    resp.metadata.response_code = ResponseCode::NXDomain;
+                } else if e.is_no_records_found() {
+                    resp.metadata.response_code = ResponseCode::NoError;
+                } else {
+                    self.upstream_errors.fetch_add(1, Ordering::Relaxed);
+                    debug!(qname = %qname_lower, err = %e, "Upstream DNS lookup failed");
+                    resp.metadata.response_code = ResponseCode::ServFail;
+                }
+            }
+        }
+
+        // Preserve EDNS0 OPT record if client requested it
+        let max_udp = req
+            .edns
+            .as_ref()
+            .map(|e| e.max_payload() as usize)
+            .unwrap_or(512)
+            .clamp(512, MAX_UDP_DNS_LEN);
+        if let Some(edns) = req.edns.as_ref() {
+            let mut resp_edns = edns.clone();
+            resp_edns.set_max_payload(max_udp as u16);
+            resp.set_edns(resp_edns);
+        }
+
+        let wire = resp.to_vec().ok()?;
+        if is_udp && wire.len() > max_udp {
+            // Clean RFC 1035 truncation (drops answer RRs & sets TC=1 instead of slicing mid-RR)
+            return resp.truncate().to_vec().ok();
+        }
+        Some(wire)
+    }
+}
+
+pub async fn serve_udp(socket: UdpSocket, engine: Arc<DnsEngine>) {
+    let socket = Arc::new(socket);
+    let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_QUERIES));
+    let mut buf = vec![0u8; MAX_UDP_DNS_LEN];
+    loop {
+        let Ok((n, peer)) = socket.recv_from(&mut buf).await else {
+            continue;
+        };
+        if n < 12 || n > MAX_UDP_DNS_LEN {
+            continue;
+        }
+        let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+            continue;
+        };
+        let packet = buf[..n].to_vec();
+        let sock = Arc::clone(&socket);
+        let eng = Arc::clone(&engine);
+        tokio::spawn(async move {
+            let _permit = permit;
+            if let Some(reply) = eng.handle_dns_packet(&packet, true).await {
+                let _ = sock.send_to(&reply, peer).await;
+            }
+        });
+    }
+}
+
+pub async fn serve_tcp(listener: TcpListener, engine: Arc<DnsEngine>) {
+    let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_QUERIES));
+    loop {
+        let Ok((stream, _peer)) = listener.accept().await else {
+            continue;
+        };
+        let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+            continue;
+        };
+        let eng = Arc::clone(&engine);
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ = handle_tcp_client(stream, eng).await;
+        });
+    }
+}
+
+async fn handle_tcp_client(mut stream: TcpStream, engine: Arc<DnsEngine>) -> anyhow::Result<()> {
+    let _ = stream.set_nodelay(true);
+    // Support up to 16 pipelined queries on one TCP connection with a 5s per-query timeout
+    for _ in 0..16 {
+        let mut len_buf = [0u8; 2];
+        match tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut len_buf)).await {
+            Ok(Ok(_)) => {}
+            _ => break,
+        }
+        let qlen = u16::from_be_bytes(len_buf) as usize;
+        if qlen < 12 || qlen > MAX_TCP_DNS_LEN {
+            break;
+        }
+        let mut qbuf = vec![0u8; qlen];
+        if tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut qbuf))
+            .await
+            .is_err()
+        {
+            break;
+        }
+        if let Some(reply) = engine.handle_dns_packet(&qbuf, false).await {
+            if reply.len() > u16::MAX as usize {
+                break;
+            }
+            let rlen = (reply.len() as u16).to_be_bytes();
+            if stream.write_all(&rlen).await.is_err() || stream.write_all(&reply).await.is_err() {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rebinding_guard_blocks_private_loopback_cgnat_and_ula_but_allows_public() {
+        assert!(is_rebinding_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
+        assert!(is_rebinding_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
+        assert!(is_rebinding_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 254))));
+        assert!(is_rebinding_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))));
+        assert!(is_rebinding_ip(IpAddr::V4(Ipv4Addr::new(100, 96, 133, 56))));
+        assert!(is_rebinding_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(is_rebinding_ip(IpAddr::V6("fd7a:115c:a1e0::53".parse().unwrap())));
+        assert!(is_rebinding_ip(IpAddr::V6("fe80::1".parse().unwrap())));
+
+        assert!(!is_rebinding_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+        assert!(!is_rebinding_ip(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))));
+        assert!(!is_rebinding_ip(IpAddr::V6("2606:4700:4700::1111".parse().unwrap())));
+    }
+
+    #[test]
+    fn split_dns_suffix_matching_prevents_partial_label_bypass() {
+        assert!(domain_matches_suffix("kafkax64.cloudforest-halibut.ts.net.", "ts.net."));
+        assert!(domain_matches_suffix("ts.net.", "ts.net."));
+        // MUST NOT match "evilts.net."!
+        assert!(!domain_matches_suffix("evilts.net.", "ts.net."));
+        assert!(!domain_matches_suffix("notts.net.", "ts.net."));
+    }
+
+    #[test]
+    fn dns_suffix_normalizer_rejects_control_and_shell_injection() {
+        assert_eq!(normalize_dns_suffix("Home"), "home.");
+        assert_eq!(normalize_dns_suffix(".ts.net."), "ts.net.");
+        assert_eq!(normalize_dns_suffix("evil;rm -rf /"), "");
+        assert_eq!(normalize_dns_suffix("bad\nnameserver 6.6.6.6"), "");
+    }
+
+    #[test]
+    fn dynamic_lan_split_dns_rejects_public_tlds_and_domains_to_prevent_dot_downgrade() {
+        assert!(is_safe_dynamic_lan_suffix("home."));
+        assert!(is_safe_dynamic_lan_suffix("home.arpa."));
+        assert!(is_safe_dynamic_lan_suffix("lan."));
+        assert!(is_safe_dynamic_lan_suffix("office.lan."));
+        assert!(is_safe_dynamic_lan_suffix("fritz.box."));
+
+        // Rogue DHCP/RA advertisements MUST NOT hijack public TLDs or domains out of DoT!
+        assert!(!is_safe_dynamic_lan_suffix("com."));
+        assert!(!is_safe_dynamic_lan_suffix("org."));
+        assert!(!is_safe_dynamic_lan_suffix("net."));
+        assert!(!is_safe_dynamic_lan_suffix("google.com."));
+        assert!(!is_safe_dynamic_lan_suffix("github.com."));
+        assert!(!is_safe_dynamic_lan_suffix("evilhome."));
+    }
+}
