@@ -1,0 +1,16 @@
+# Local in-memory DNS blocklist for `nexum-dnsd` (`/etc/nexum-dnsd/blocklist.txt`).
+# Loaded into memory at startup BEFORE empty Landlock locks out the filesystem.
+# Supports plain domains, hosts format (`0.0.0.0 domain`), and AdGuard/OISD (`||domain^`).
+# Drop in any HaGeZi / OISD / StevenBlack list and run `sudo systemctl restart nexum-dnsd.service`.
+
+# Starter ad & telemetry domains (blocks all subdomains automatically)
+doubleclick.net
+googlesyndication.com
+googleadservices.com
+adservice.google.com
+pagead2.googlesyndication.com
+ads.linkedin.com
+px.ads.linkedin.com
+vortex.data.microsoft.com
+telemetry.mozilla.org
+app-measurement.com

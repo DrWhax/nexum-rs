@@ -5,6 +5,9 @@ use anyhow::{Context, Result, bail};
 use nexum_bt::control::{ControlRequest, ControlResponse, DaemonStatus};
 use nexum_dnsd::config::DEFAULT_DNS_CONTROL_SOCKET;
 use nexum_dnsd::control::{DnsControlRequest, DnsControlResponse, DnsDaemonStatus};
+use nexum_eth::control::{
+    DEFAULT_ETH_CONTROL_SOCKET, EthControlRequest, EthControlResponse, EthDaemonStatus,
+};
 use nexum_netd::config::DEFAULT_NET_CONTROL_SOCKET;
 use nexum_netd::ipc::{NetControlRequest, NetControlResponse, NetDaemonStatus};
 use nexum_wifi::control::{
@@ -244,5 +247,23 @@ pub fn send_dnsd_request(req: &DnsControlRequest) -> Result<DnsDaemonStatus> {
     {
         DnsControlResponse::Status(s) => Ok(s),
         DnsControlResponse::Error { message } => bail!("{message}"),
+    }
+}
+
+pub fn read_eth_status() -> Option<EthDaemonStatus> {
+    let sock = Path::new(DEFAULT_ETH_CONTROL_SOCKET);
+    let mut stream = UnixStream::connect(sock).ok()?;
+    stream.set_read_timeout(Some(IO_TIMEOUT)).ok()?;
+    stream.set_write_timeout(Some(IO_TIMEOUT)).ok()?;
+    let mut wire = serde_json::to_string(&EthControlRequest::Status).ok()?;
+    wire.push('\n');
+    stream.write_all(wire.as_bytes()).ok()?;
+    stream.flush().ok()?;
+    let mut reader = BufReader::new(stream).take(65_536);
+    let mut line = String::new();
+    reader.read_line(&mut line).ok()?;
+    match serde_json::from_str::<EthControlResponse>(line.trim()).ok()? {
+        EthControlResponse::Status(s) => Some(s),
+        EthControlResponse::Error { .. } => None,
     }
 }

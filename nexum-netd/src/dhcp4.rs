@@ -3,7 +3,7 @@
 //! Runs inside the zero-capability, Landlock-empty, Seccomp-strict `nexum-netd --worker`,
 //! and its `validate_lease_v4()` invariants are ALSO re-checked by the `CAP_NET_ADMIN` supervisor.
 
-use crate::ipc::ValidatedLeaseV4;
+use crate::ipc::{ValidatedLeaseV4, sanitize_captive_portal_url};
 use anyhow::{Result, bail};
 use nexum_dnsd::config::normalize_dns_suffix;
 use dhcproto::v4::{DhcpOption, Message, MessageType, Opcode, OptionCode};
@@ -115,6 +115,7 @@ fn build_base_client_msg(our_mac: [u8; 6], xid: u32, broadcast_flag: bool) -> Me
         OptionCode::AddressLeaseTime,
         OptionCode::Renewal,
         OptionCode::Rebinding,
+        OptionCode::Unknown(114), // RFC 8910 Captive Portal API URI
     ]));
     msg
 }
@@ -316,6 +317,8 @@ pub fn parse_dhcpv4_ethernet(
         _ => ((lease_secs as u64 * 7) / 8) as u32,
     };
 
+    let captive_portal_url = extract_dhcp4_option_114(dhcp_bytes);
+
     let lease = ValidatedLeaseV4 {
         iface: iface.to_string(),
         address,
@@ -328,6 +331,7 @@ pub fn parse_dhcpv4_ethernet(
         lease_secs,
         t1_secs,
         t2_secs,
+        captive_portal_url,
     };
     validate_lease_v4(&lease).ok()?;
 
@@ -336,6 +340,37 @@ pub fn parse_dhcpv4_ethernet(
         MessageType::Ack => Some(ParsedDhcp4Reply::Ack(lease)),
         _ => None,
     }
+}
+
+/// Extract RFC 8910 DHCPv4 Option 114 (Captive Portal URI) directly from raw BOOTP/DHCP bytes.
+fn extract_dhcp4_option_114(dhcp_bytes: &[u8]) -> Option<String> {
+    if dhcp_bytes.len() < 240 || dhcp_bytes[236..240] != [99, 130, 83, 99] {
+        return None;
+    }
+    let mut pos = 240;
+    while pos < dhcp_bytes.len() {
+        let code = dhcp_bytes[pos];
+        if code == 255 {
+            break;
+        }
+        if code == 0 {
+            pos += 1;
+            continue;
+        }
+        if pos + 2 > dhcp_bytes.len() {
+            break;
+        }
+        let olen = dhcp_bytes[pos + 1] as usize;
+        if pos + 2 + olen > dhcp_bytes.len() {
+            break;
+        }
+        if code == 114 {
+            let raw = std::str::from_utf8(&dhcp_bytes[pos + 2..pos + 2 + olen]).ok()?;
+            return sanitize_captive_portal_url(raw);
+        }
+        pos += 2 + olen;
+    }
+    None
 }
 
 /// Convert a contiguous IPv4 subnet mask (`255.255.255.0`) to a prefix length (`24`).
@@ -669,5 +704,18 @@ mod tests {
             "Home",
         );
         assert!(parse_dhcpv4_ethernet("wlan-rs0", mac, xid, &bad_class_e).is_none());
+
+        // 7. RFC 8910 Captive Portal URL sanitization (Option 114)
+        assert_eq!(
+            sanitize_captive_portal_url("https://portal.hotel.example/api/v1?id=42\0\0"),
+            Some("https://portal.hotel.example/api/v1?id=42".to_string())
+        );
+        assert_eq!(
+            sanitize_captive_portal_url("urn:ietf:params:capport:unrestricted"),
+            None
+        );
+        assert_eq!(sanitize_captive_portal_url("javascript:alert(1)"), None);
+        assert_eq!(sanitize_captive_portal_url("https://evil.test/$(id)"), None);
+        assert_eq!(sanitize_captive_portal_url("file:///etc/passwd"), None);
     }
 }

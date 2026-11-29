@@ -565,6 +565,7 @@ fn poll_ipv6(wi: &mut WorkerIface, secret: &[u8; 32], now: Instant) -> Option<Wo
                     dns_servers: Vec::new(),
                     search_domains: Vec::new(),
                     mtu: None,
+                    captive_portal_url: None,
                 });
                 for ip in dns {
                     if !lease.dns_servers.contains(&ip) && lease.dns_servers.len() < 4 {

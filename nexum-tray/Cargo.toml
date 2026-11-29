@@ -9,6 +9,7 @@ description = "egui control panel and StatusNotifierItem system tray for nexum-r
 anyhow = "1"
 nexum-bt = { path = "../nexum-bt" }
 nexum-dnsd = { path = "../nexum-dnsd" }
+nexum-eth = { path = "../nexum-eth" }
 nexum-netd = { path = "../nexum-netd" }
 nexum-wifi = { path = "../nexum-wifi" }
 clap = { version = "4", features = ["derive"] }

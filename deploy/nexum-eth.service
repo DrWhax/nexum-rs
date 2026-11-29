@@ -49,6 +49,4 @@ UMask=0077
 DevicePolicy=closed
 DeviceAllow=/dev/net/tun rw
 DeviceAllow=char-usb_device rw
-
-[Install]
-WantedBy=multi-user.target
+# Purely udev-activated via /etc/udev/rules.d/99-nexum-eth.rules (zero failed units on dongle-free boots!)

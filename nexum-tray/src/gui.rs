@@ -6,12 +6,13 @@ use crate::bluez::{
 };
 use crate::client::{
     BleUhidStatus, StackMode, detect_stack_mode, is_service_active, read_ble_status,
-    read_iface_ipv4, read_wifi_status, send_dnsd_request, send_netd_request, send_request,
-    send_wifi_request, set_wifi_service, switch_mode,
+    read_eth_status, read_iface_ipv4, read_wifi_status, send_dnsd_request, send_netd_request,
+    send_request, send_wifi_request, set_wifi_service, switch_mode,
 };
 use eframe::egui;
 use nexum_bt::control::{ControlRequest, DaemonStatus};
 use nexum_dnsd::control::{DnsControlRequest, DnsDaemonStatus};
+use nexum_eth::control::EthDaemonStatus;
 use nexum_netd::ipc::{NetControlRequest, NetDaemonStatus};
 use nexum_wifi::control::{WifiControlRequest, WifiDaemonStatus};
 use std::collections::BTreeMap;
@@ -67,6 +68,7 @@ struct ControlPanelApp {
     wifi_randomize_mac: bool,
     netd_status: Option<NetDaemonStatus>,
     dnsd_status: Option<DnsDaemonStatus>,
+    eth_status: Option<EthDaemonStatus>,
     mode: StackMode,
     bluez: Option<BluezClient>,
     adapter_path: Option<String>,
@@ -101,6 +103,7 @@ impl ControlPanelApp {
             wifi_randomize_mac: false,
             netd_status: None,
             dnsd_status: None,
+            eth_status: None,
             mode: StackMode::Stopped,
             bluez,
             adapter_path: None,
@@ -143,6 +146,7 @@ impl ControlPanelApp {
             .and_then(|w| read_iface_ipv4(&w.tap_iface));
         self.netd_status = send_netd_request(&NetControlRequest::Status).ok();
         self.dnsd_status = send_dnsd_request(&DnsControlRequest::Status).ok();
+        self.eth_status = read_eth_status();
 
         // Auto-stop scanning when the pairing window expires & locks
         if self.scan_bound_to_window
@@ -526,6 +530,35 @@ impl ControlPanelApp {
                     );
                 }
 
+                if d.blocklist_entries > 0 {
+                    let mut bl = d.blocklist_enabled;
+                    if ui
+                        .checkbox(
+                            &mut bl,
+                            format!("In-memory DNS blocklist ({} domains)", d.blocklist_entries),
+                        )
+                        .changed()
+                    {
+                        self.exec_dnsd_cmd(
+                            DnsControlRequest::SetBlocklist { enabled: bl },
+                            "Updated DNS blocklist state",
+                        );
+                    }
+                }
+
+                // Surface RFC 8910 Captive Portal banner if nexum-netd detected one!
+                if let Some(portal_url) = self.netd_status.as_ref().and_then(|n| {
+                    n.interfaces
+                        .iter()
+                        .find_map(|i| i.captive_portal_url.clone())
+                }) {
+                    ui.add_space(4.0);
+                    ui.colored_label(
+                        egui::Color32::from_rgb(250, 204, 21),
+                        format!("⚠ RFC 8910 Captive Portal detected: {portal_url}"),
+                    );
+                }
+
                 ui.add_enabled_ui(!busy, |ui| {
                     ui.horizontal(|ui| {
                         if d.captive_portal_remaining_secs > 0 {
@@ -553,12 +586,13 @@ impl ControlPanelApp {
                 ui.separator();
                 ui.label(
                     egui::RichText::new(format!(
-                        "Queries: {}  •  DoT: {}  •  DoH fallback: {}  •  Tailscale: {}  •  LAN: {}  •  Rebind blocked: {}",
+                        "Queries: {}  •  DoT: {}  •  DoH: {}  •  Tailscale: {}  •  LAN: {}  •  Blocked: {} (rebind: {})",
                         d.stats.queries_total,
                         d.stats.queries_encrypted_dot,
                         d.stats.queries_encrypted_doh,
                         d.stats.queries_tailscale,
                         d.stats.queries_lan_split,
+                        d.stats.blocked_domains,
                         d.stats.blocked_rebinding,
                     ))
                     .small()
@@ -566,6 +600,55 @@ impl ControlPanelApp {
                 );
             }
         });
+
+        // 1b. Pure-Rust USB-C Ethernet Card (nexum-eth, shown when dongle is attached)
+        if let Some(eth) = self.eth_status.clone() {
+            card(ui, |ui| {
+                let (title, color) = if eth.link_up {
+                    (
+                        format!(
+                            "USB ETHERNET — {} ACTIVE ({} Mbps)",
+                            eth.tap_iface, eth.speed_mbps
+                        ),
+                        egui::Color32::from_rgb(34, 197, 94),
+                    )
+                } else {
+                    (
+                        format!("USB ETHERNET — {} NO CARRIER", eth.tap_iface),
+                        egui::Color32::from_rgb(250, 204, 21),
+                    )
+                };
+                ui.label(egui::RichText::new(title).strong().size(15.0).color(color));
+                ui.add_space(4.0);
+                egui::Grid::new("nexum_eth_grid")
+                    .num_columns(2)
+                    .spacing([16.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label("Hardware:");
+                        ui.monospace(format!("{} ({}) on USB {}", eth.product, eth.vid_pid, eth.usb_port));
+                        ui.end_row();
+                        ui.label("MAC / Driver:");
+                        ui.monospace(format!("{} (pure-Rust CDC-ECM, zero r8152)", eth.mac_addr));
+                        ui.end_row();
+                        ui.label("Sandbox:");
+                        ui.monospace(format!(
+                            "CapEff=0 • Landlock v{} • Seccomp={}",
+                            eth.landlock_abi,
+                            if eth.seccomp_active { "ON" } else { "OFF" }
+                        ));
+                        ui.end_row();
+                        ui.label("Frames:");
+                        ui.monospace(format!(
+                            "RX {} ({} KB)  •  TX {} ({} KB)",
+                            eth.rx_frames,
+                            eth.rx_bytes / 1024,
+                            eth.tx_frames,
+                            eth.tx_bytes / 1024
+                        ));
+                        ui.end_row();
+                    });
+            });
+        }
 
         // 2. Managed Interfaces Card (nexum-netd)
         card(ui, |ui| {

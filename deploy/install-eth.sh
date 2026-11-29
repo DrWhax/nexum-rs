@@ -30,9 +30,10 @@ sudo install -m 0644 "$DEPLOY_DIR/nexum-eth-prep.service" /etc/systemd/system/ne
 sudo install -m 0644 "$DEPLOY_DIR/nexum-eth.service" /etc/systemd/system/nexum-eth.service
 sudo systemctl daemon-reload
 
-echo "[4/5] Starting nexum-eth-prep.service and nexum-eth.service..."
+echo "[4/5] Enabling nexum-eth-prep.service (nexum-eth.service is auto-started by udev on plug-in)..."
+sudo systemctl disable nexum-eth.service 2>/dev/null || true
 sudo systemctl enable --now nexum-eth-prep.service
-sudo systemctl start nexum-eth.service || true
+sudo udevadm trigger --action=add --subsystem-match=usb --attr-match=idVendor=0bda --attr-match=idProduct=8153 || true
 
 echo "[5/5] Security audit:"
 systemd-analyze security nexum-eth.service | grep -E 'Overall exposure' || true

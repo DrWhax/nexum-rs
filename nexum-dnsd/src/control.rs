@@ -26,6 +26,7 @@ pub enum DnsControlRequest {
     EnableCaptivePortal { secs: u64 },
     DisableCaptivePortal,
     SetRebindingProtection { enabled: bool },
+    SetBlocklist { enabled: bool },
     FlushCache,
     /// Sent by `nexum-netd` (`uid = nexum-net`) whenever an interface lease changes.
     SetDynamicDns {
@@ -63,6 +64,8 @@ pub struct DnsStatsSnapshot {
     pub queries_lan_split: u64,
     pub queries_captive_portal: u64,
     pub blocked_rebinding: u64,
+    #[serde(default)]
+    pub blocked_domains: u64,
     pub upstream_errors: u64,
 }
 
@@ -78,6 +81,10 @@ pub struct DnsDaemonStatus {
     pub dot_retry_in_secs: u64,
     pub dnssec_enabled: bool,
     pub block_dns_rebinding: bool,
+    #[serde(default)]
+    pub blocklist_enabled: bool,
+    #[serde(default)]
+    pub blocklist_entries: usize,
     pub captive_portal_remaining_secs: u64,
     pub dot_upstreams: Vec<String>,
     #[serde(default)]
@@ -247,6 +254,15 @@ async fn handle_request(
                 };
             }
             engine.set_rebinding_protection(enabled);
+            DnsControlResponse::Status(engine.status_snapshot().await)
+        }
+        DnsControlRequest::SetBlocklist { enabled } => {
+            if !is_root && !is_desktop {
+                return DnsControlResponse::Error {
+                    message: "Only desktop/root may toggle DNS blocklist".into(),
+                };
+            }
+            engine.set_blocklist_enabled(enabled);
             DnsControlResponse::Status(engine.status_snapshot().await)
         }
         DnsControlRequest::FlushCache => {

@@ -37,6 +37,9 @@ pub struct IfaceLeaseStatus {
     pub gateway6: Option<String>,
     pub dns_servers: Vec<String>,
     pub search_domains: Vec<String>,
+    /// RFC 8910 Captive Portal URI advertised by DHCPv4 Option 114 or IPv6 RA Option 37.
+    #[serde(default)]
+    pub captive_portal_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,6 +66,9 @@ pub struct ValidatedLeaseV4 {
     pub lease_secs: u32,
     pub t1_secs: u32,
     pub t2_secs: u32,
+    /// RFC 8910 DHCPv4 Option 114 Captive Portal URI (sanitized `http://`/`https://`).
+    #[serde(default)]
+    pub captive_portal_url: Option<String>,
 }
 
 /// Validated IPv6 SLAAC / DHCPv6 lease sent from the zero-cap worker to the supervisor.
@@ -75,6 +81,39 @@ pub struct ValidatedLeaseV6 {
     pub dns_servers: Vec<Ipv6Addr>,
     pub search_domains: Vec<String>,
     pub mtu: Option<u32>,
+    /// RFC 8910 IPv6 RA Option 37 Captive Portal URI (sanitized `http://`/`https://`).
+    #[serde(default)]
+    pub captive_portal_url: Option<String>,
+}
+
+/// Strictly validate and sanitize an untrusted RFC 8910 Captive Portal URI from DHCPv4 Option 114
+/// or IPv6 RA Option 37.
+///
+/// - Returns `None` for `"urn:ietf:params:capport:unrestricted"` (RFC 8910 §2: no captive portal).
+/// - Accepts ONLY `https://` or `http://` ASCII URIs up to 256 bytes containing no control,
+///   whitespace, or shell metacharacters.
+pub fn sanitize_captive_portal_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_end_matches('\0').trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("urn:ietf:params:capport:unrestricted") {
+        return None;
+    }
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return None;
+    }
+    if !trimmed.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'.' | b'_' | b'~' | b':' | b'/' | b'?' | b'#' | b'[' | b']' | b'@'
+                    | b'!' | b'&' | b'+' | b',' | b'=' | b'%'
+            )
+    }) {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 /// Initialization metadata sent once per managed interface along with its 3 pre-opened socket FDs

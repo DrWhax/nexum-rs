@@ -1,7 +1,7 @@
 //! Pure-Rust IPv6 Router Solicitation / Router Advertisement (RFC 4861 / 8106),
 //! RFC 7217 stable-privacy SLAAC address generation (zero MAC leakage!), and DHCPv6 (`dhcproto::v6`).
 
-use crate::ipc::ValidatedLeaseV6;
+use crate::ipc::{ValidatedLeaseV6, sanitize_captive_portal_url};
 use anyhow::{Result, bail};
 use nexum_dnsd::config::normalize_dns_suffix;
 use dhcproto::v6::{DhcpOption, Message, MessageType, OptionCode};
@@ -104,6 +104,7 @@ pub fn parse_router_advertisement(
     let mut dns_servers = Vec::new();
     let mut search_domains = Vec::new();
     let mut mtu = None;
+    let mut captive_portal_url: Option<String> = None;
 
     let mut pos = 16usize;
     while pos + 2 <= packet.len() {
@@ -178,6 +179,12 @@ pub fn parse_router_advertisement(
                     }
                 }
             }
+            // Option 37: RFC 8910 Captive Portal URI (padded with trailing NULs to 8-octet boundary)
+            37 if opt.len() >= 8 => {
+                if let Ok(raw) = std::str::from_utf8(&opt[2..]) {
+                    captive_portal_url = sanitize_captive_portal_url(raw);
+                }
+            }
             _ => {}
         }
         pos += opt_bytes;
@@ -195,6 +202,7 @@ pub fn parse_router_advertisement(
         dns_servers,
         search_domains,
         mtu,
+        captive_portal_url,
     };
     validate_lease_v6(&lease).ok()?;
     Some(ParsedRa {

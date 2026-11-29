@@ -80,6 +80,10 @@ pub struct DnsConfig {
     pub dnssec: bool,
     #[serde(default = "default_true")]
     pub block_dns_rebinding: bool,
+    #[serde(default = "default_true")]
+    pub blocklist_enabled: bool,
+    #[serde(default)]
+    pub blocklist_files: Vec<PathBuf>,
     #[serde(default = "default_captive_max_secs")]
     pub captive_portal_max_secs: u64,
     #[serde(default = "default_dot_upstreams")]
@@ -154,6 +158,8 @@ impl Default for DnsConfig {
             netd_uid: None,
             dnssec: true,
             block_dns_rebinding: true,
+            blocklist_enabled: true,
+            blocklist_files: vec![PathBuf::from("/etc/nexum-dnsd/blocklist.txt")],
             captive_portal_max_secs: 900,
             dot_upstreams: default_dot_upstreams(),
             doh_upstreams: default_doh_upstreams(),

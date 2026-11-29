@@ -1,0 +1,29 @@
+# Hardened 100% NTS-authenticated pure-Rust `ntpd-rs` configuration (`/etc/ntpd-rs/ntp.toml`).
+# Replaces unauthenticated `systemd-timesyncd` so DNSSEC signature validation (`nexum-dnsd`)
+# relies strictly on TLS-authenticated Network Time Security (RFC 8915) sources.
+
+[observability]
+log-level = "info"
+observation-path = "/var/run/ntpd-rs/observe"
+
+# Diverse, independent NTS (RFC 8915) authorities — zero unauthenticated UDP/123 sources!
+[[source]]
+mode = "nts"
+address = "time.cloudflare.com"
+
+[[source]]
+mode = "nts"
+address = "nts.netnod.se"
+
+[[source]]
+mode = "nts"
+address = "ptbtime1.ptb.de"
+
+[[source]]
+mode = "nts"
+address = "ptbtime2.ptb.de"
+
+[synchronization]
+minimum-agreeing-sources = 2
+single-step-panic-threshold = 1800
+startup-step-panic-threshold = { forward = "inf", backward = 86400 }

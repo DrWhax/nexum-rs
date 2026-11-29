@@ -6,6 +6,8 @@ control_uid = 1000
 netd_user = "nexum-net"
 dnssec = true
 block_dns_rebinding = true
+blocklist_enabled = true
+blocklist_files = ["/etc/nexum-dnsd/blocklist.txt"]
 captive_portal_max_secs = 900
 
 [[dot_upstreams]]

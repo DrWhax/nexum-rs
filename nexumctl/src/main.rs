@@ -120,6 +120,10 @@ enum DnsCmd {
         /// Enable (`on`) or disable (`off`) DNS rebinding protection
         state: String,
     },
+    Blocklist {
+        /// Enable (`on`) or disable (`off`) in-memory DNS domain blocklist
+        state: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -274,8 +278,13 @@ fn print_net(n: &NetDaemonStatus) {
         } else {
             iface.ipv6_addrs.join(", ")
         };
+        let portal = iface
+            .captive_portal_url
+            .as_deref()
+            .map(|u| format!("  captive_portal={u}"))
+            .unwrap_or_default();
         println!(
-            "              {:<10} carrier={}  profile={}  metric={}  v4={}  v6={}",
+            "              {:<10} carrier={}  profile={}  metric={}  v4={}  v6={}{portal}",
             iface.name,
             if iface.carrier_up { "UP" } else { "DOWN" },
             iface.active_profile,
@@ -288,20 +297,23 @@ fn print_net(n: &NetDaemonStatus) {
 
 fn print_dns(d: &DnsDaemonStatus) {
     println!(
-        "Encrypted DNS: {}  listen={}  rebinding_guard={}  sandbox=Landlock v{} / Seccomp={}",
+        "Encrypted DNS: {}  listen={}  rebinding={}  blocklist={} ({})  sandbox=Landlock v{} / Seccomp={}",
         d.mode,
         d.listen,
         if d.block_dns_rebinding { "ON" } else { "OFF" },
+        if d.blocklist_enabled { "ON" } else { "OFF" },
+        d.blocklist_entries,
         d.landlock_abi,
         if d.seccomp_active { "ON" } else { "OFF" }
     );
     println!(
-        "              queries={}  dot={}  doh_fallback={}  tailscale={}  lan={}  rebind_blocked={}",
+        "              queries={}  dot={}  doh={}  tailscale={}  lan={}  blocked={}  rebind_blocked={}",
         d.stats.queries_total,
         d.stats.queries_encrypted_dot,
         d.stats.queries_encrypted_doh,
         d.stats.queries_tailscale,
         d.stats.queries_lan_split,
+        d.stats.blocked_domains,
         d.stats.blocked_rebinding,
     );
 }
@@ -515,6 +527,19 @@ fn main() -> Result<()> {
                     other => bail!("Invalid state '{other}'; expected 'on' or 'off'"),
                 };
                 let st = dns_call(&DnsControlRequest::SetRebindingProtection { enabled })?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    print_dns(&st);
+                }
+            }
+            DnsCmd::Blocklist { state } => {
+                let enabled = match state.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" | "enable" => true,
+                    "off" | "false" | "0" | "disable" => false,
+                    other => bail!("Invalid state '{other}'; expected 'on' or 'off'"),
+                };
+                let st = dns_call(&DnsControlRequest::SetBlocklist { enabled })?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&st)?);
                 } else {

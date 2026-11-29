@@ -115,6 +115,15 @@ impl ManagedIfaceState {
                 .map(|g| g.to_string()),
             dns_servers,
             search_domains,
+            captive_portal_url: self
+                .ipv4_lease
+                .as_ref()
+                .and_then(|(l, _)| l.captive_portal_url.clone())
+                .or_else(|| {
+                    self.ipv6_lease
+                        .as_ref()
+                        .and_then(|v| v.captive_portal_url.clone())
+                }),
         }
     }
 

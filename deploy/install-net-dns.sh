@@ -37,6 +37,9 @@ echo "[3/7] Installing /etc/nexum-netd, /etc/nexum-dnsd, sysctl, Polkit & system
 sudo install -d -m 0755 /etc/nexum-netd /etc/nexum-dnsd
 sudo install -m 0644 "$DEPLOY_DIR/nexum-netd.toml" /etc/nexum-netd/config.toml
 sudo install -m 0644 "$DEPLOY_DIR/nexum-dnsd.toml" /etc/nexum-dnsd/config.toml
+if [[ ! -f /etc/nexum-dnsd/blocklist.txt ]]; then
+  sudo install -m 0644 "$DEPLOY_DIR/nexum-dnsd-blocklist.txt" /etc/nexum-dnsd/blocklist.txt
+fi
 sudo install -m 0644 "$DEPLOY_DIR/99-nexum-netd-sysctl.conf" /etc/sysctl.d/99-nexum-netd.conf
 sudo sysctl --quiet --load /etc/sysctl.d/99-nexum-netd.conf 2>/dev/null || true
 

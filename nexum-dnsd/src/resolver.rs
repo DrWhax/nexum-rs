@@ -19,7 +19,7 @@ use hickory_resolver::config::{
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::proto::op::{Message, MessageType, Metadata, OpCode, ResponseCode};
 use hickory_resolver::proto::rr::{RData, Record};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -36,6 +36,86 @@ const MAX_DYNAMIC_IFACES: usize = 16;
 const DOT_FALLBACK_INITIAL_SECS: u64 = 60;
 const DOT_FALLBACK_MAX_SECS: u64 = 300;
 const DOT_PROBE_TIMEOUT_SECS: u64 = 3;
+const MAX_BLOCKLIST_ENTRIES: usize = 500_000;
+
+/// Parse a local DNS blocklist file supporting plain domains, hosts format (`0.0.0.0 domain`),
+/// and AdGuard/ABP rules (`||domain^`). Loaded into memory BEFORE Landlock locks out the FS!
+pub fn parse_blocklist_str(text: &str, out: &mut HashSet<String>) {
+    for raw_line in text.lines() {
+        if out.len() >= MAX_BLOCKLIST_ENTRIES {
+            break;
+        }
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty()
+            || line.starts_with('!')
+            || line.starts_with('[')
+            || line.starts_with("@@")
+        {
+            continue;
+        }
+        let candidate = if let Some(rest) = line.strip_prefix("||") {
+            // AdGuard / ABP syntax: `||tracker.example.com^` (ignore regex/path/option filters)
+            let dom = rest.split('^').next().unwrap_or("");
+            if dom.contains('/') || dom.contains('*') || dom.contains('$') {
+                continue;
+            }
+            dom
+        } else {
+            let mut parts = line.split_whitespace();
+            let first = parts.next().unwrap_or("");
+            match parts.next() {
+                // Hosts format (`0.0.0.0 ads.example.com` or `127.0.0.1 ads.example.com`)
+                Some(second) if first == "0.0.0.0" || first == "127.0.0.1" || first == "::" || first == "::1" => {
+                    second
+                }
+                None => first,
+                _ => continue,
+            }
+        };
+        let norm = normalize_dns_suffix(candidate);
+        if norm.is_empty()
+            || !norm.contains('.')
+            || matches!(
+                norm.as_str(),
+                "localhost."
+                    | "localhost.localdomain."
+                    | "local."
+                    | "broadcasthost."
+                    | "ip6-localhost."
+                    | "ip6-loopback."
+            )
+        {
+            continue;
+        }
+        // Require at least 2 labels (`a.b.`) so nobody accidentally blocks an entire TLD like `com.`
+        if norm.matches('.').count() < 2 {
+            continue;
+        }
+        out.insert(norm);
+    }
+}
+
+/// O(label-depth) subdomain match: blocking `doubleclick.net.` blocks `ad.doubleclick.net.` too.
+pub fn is_domain_blocked(qname_lower: &str, blocked: &HashSet<String>) -> bool {
+    if blocked.is_empty() || qname_lower.is_empty() {
+        return false;
+    }
+    let mut cur = qname_lower;
+    loop {
+        if blocked.contains(cur) {
+            return true;
+        }
+        match cur.find('.') {
+            Some(dot) if dot + 1 < cur.len() => {
+                cur = &cur[dot + 1..];
+                if cur.matches('.').count() < 2 {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
 
 /// 3-state circuit breaker governing DoT (port 853) -> DoH (port 443) failover and recovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,6 +288,8 @@ pub struct DnsEngine {
     dynamic_dns: RwLock<BTreeMap<String, DynamicIfaceDns>>,
     captive_until: RwLock<Option<Instant>>,
     block_rebinding: AtomicBool,
+    blocklist_enabled: AtomicBool,
+    blocklist: HashSet<String>,
     landlock_abi: AtomicU32,
     seccomp_active: AtomicBool,
     queries_total: AtomicU64,
@@ -217,6 +299,7 @@ pub struct DnsEngine {
     queries_lan_split: AtomicU64,
     queries_captive_portal: AtomicU64,
     blocked_rebinding: AtomicU64,
+    blocked_domains: AtomicU64,
     upstream_errors: AtomicU64,
 }
 
@@ -357,8 +440,32 @@ impl DnsEngine {
             })
             .collect();
 
+        let mut blocklist = HashSet::new();
+        for path in &cfg.blocklist_files {
+            match std::fs::read_to_string(path) {
+                Ok(text) => {
+                    let before = blocklist.len();
+                    parse_blocklist_str(&text, &mut blocklist);
+                    info!(
+                        path = %path.display(),
+                        added = blocklist.len().saturating_sub(before),
+                        total = blocklist.len(),
+                        "Loaded in-memory DNS blocklist before Landlock confinement"
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    debug!(path = %path.display(), "Optional DNS blocklist file not found; skipping");
+                }
+                Err(e) => {
+                    warn!(path = %path.display(), err = %e, "Failed reading DNS blocklist file");
+                }
+            }
+        }
+
         Self {
             block_rebinding: AtomicBool::new(cfg.block_dns_rebinding),
+            blocklist_enabled: AtomicBool::new(cfg.blocklist_enabled),
+            blocklist,
             cfg,
             dot_resolver,
             doh_resolver,
@@ -375,6 +482,7 @@ impl DnsEngine {
             queries_lan_split: AtomicU64::new(0),
             queries_captive_portal: AtomicU64::new(0),
             blocked_rebinding: AtomicU64::new(0),
+            blocked_domains: AtomicU64::new(0),
             upstream_errors: AtomicU64::new(0),
         }
     }
@@ -402,6 +510,11 @@ impl DnsEngine {
     pub fn set_rebinding_protection(&self, enabled: bool) {
         self.block_rebinding.store(enabled, Ordering::Relaxed);
         info!(enabled, "Updated DNS rebinding protection");
+    }
+
+    pub fn set_blocklist_enabled(&self, enabled: bool) {
+        self.blocklist_enabled.store(enabled, Ordering::Relaxed);
+        info!(enabled, entries = self.blocklist.len(), "Updated DNS blocklist state");
     }
 
     pub async fn flush_caches(&self) {
@@ -603,6 +716,8 @@ impl DnsEngine {
             dot_retry_in_secs: if captive_rem > 0 { 0 } else { dot_retry_in_secs },
             dnssec_enabled: self.cfg.dnssec,
             block_dns_rebinding: self.block_rebinding.load(Ordering::Relaxed),
+            blocklist_enabled: self.blocklist_enabled.load(Ordering::Relaxed),
+            blocklist_entries: self.blocklist.len(),
             captive_portal_remaining_secs: captive_rem,
             dot_upstreams: self
                 .cfg
@@ -629,6 +744,7 @@ impl DnsEngine {
                 queries_lan_split: self.queries_lan_split.load(Ordering::Relaxed),
                 queries_captive_portal: self.queries_captive_portal.load(Ordering::Relaxed),
                 blocked_rebinding: self.blocked_rebinding.load(Ordering::Relaxed),
+                blocked_domains: self.blocked_domains.load(Ordering::Relaxed),
                 upstream_errors: self.upstream_errors.load(Ordering::Relaxed),
             },
         }
@@ -705,10 +821,20 @@ impl DnsEngine {
             }
         }
 
-        // 3. Default: encrypted DNS-over-TLS + DNSSEC
+        // 3. Default: encrypted DNS-over-TLS/DoH + DNSSEC (check in-memory blocklist first!)
         let (route_kind, allow_private, resolver) = chosen.unwrap_or_else(|| {
             (RouteKind::EncryptedDot, false, self.dot_resolver.clone())
         });
+
+        if route_kind == RouteKind::EncryptedDot
+            && self.blocklist_enabled.load(Ordering::Relaxed)
+            && is_domain_blocked(&qname_lower, &self.blocklist)
+        {
+            self.blocked_domains.fetch_add(1, Ordering::Relaxed);
+            debug!(qname = %qname_lower, ?qtype, "Blocked domain via in-memory blocklist (NXDOMAIN)");
+            resp.metadata.response_code = ResponseCode::NXDomain;
+            return resp.to_vec().ok();
+        }
 
         match route_kind {
             RouteKind::TailscaleSplit => {
@@ -1069,5 +1195,29 @@ mod tests {
         assert!(cb.on_network_changed());
         assert_eq!(cb.snapshot(t721), ("dot", 0));
         assert!(!cb.on_network_changed());
+    }
+
+    #[test]
+    fn blocklist_parses_hosts_adguard_plain_and_matches_subdomains_without_blocking_tlds() {
+        let sample = "\
+# Comment line
+! AdGuard comment
+0.0.0.0 doubleclick.net
+127.0.0.1 localhost
+||telemetry.example.org^
+@@||allowed.example.org^
+ads.tracker.test # inline comment
+com
+";
+        let mut set = HashSet::new();
+        parse_blocklist_str(sample, &mut set);
+        assert_eq!(set.len(), 3);
+        assert!(is_domain_blocked("doubleclick.net.", &set));
+        assert!(is_domain_blocked("stats.g.doubleclick.net.", &set));
+        assert!(is_domain_blocked("sub.telemetry.example.org.", &set));
+        assert!(is_domain_blocked("ads.tracker.test.", &set));
+        assert!(!is_domain_blocked("notdoubleclick.net.", &set));
+        assert!(!is_domain_blocked("localhost.", &set));
+        assert!(!is_domain_blocked("example.com.", &set));
     }
 }
