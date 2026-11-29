@@ -1,0 +1,12 @@
+[Unit]
+Description=Prepare Persistent TAP eth-rs0 for Unprivileged nexum-eth (USB CDC-ECM Gigabit Ethernet)
+After=systemd-udev-settle.service
+Before=nexum-eth.service nexum-netd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/nexum-eth-prep.sh eth-rs0 00:e0:4c:33:69:b8
+
+[Install]
+WantedBy=multi-user.target

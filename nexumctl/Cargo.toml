@@ -10,6 +10,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 nexum-bt = { path = "../nexum-bt" }
 nexum-dnsd = { path = "../nexum-dnsd" }
+nexum-eth = { path = "../nexum-eth" }
 nexum-netd = { path = "../nexum-netd" }
 nexum-wifi = { path = "../nexum-wifi" }
 serde = { version = "1", features = ["derive"] }

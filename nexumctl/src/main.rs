@@ -8,6 +8,9 @@ use clap::{Parser, Subcommand};
 use nexum_bt::control::{ControlRequest, ControlResponse, DEFAULT_CONTROL_SOCKET, DaemonStatus};
 use nexum_dnsd::config::DEFAULT_DNS_CONTROL_SOCKET;
 use nexum_dnsd::control::{DnsControlRequest, DnsControlResponse, DnsDaemonStatus};
+use nexum_eth::control::{
+    DEFAULT_ETH_CONTROL_SOCKET, EthControlRequest, EthControlResponse, EthDaemonStatus,
+};
 use nexum_netd::config::DEFAULT_NET_CONTROL_SOCKET;
 use nexum_netd::ipc::{NetControlRequest, NetControlResponse, NetDaemonStatus};
 use nexum_wifi::control::{
@@ -44,6 +47,11 @@ enum TopCmd {
     Wifi {
         #[command(subcommand)]
         cmd: WifiCmd,
+    },
+    /// Inspect pure-Rust USB CDC-ECM Gigabit Ethernet (`nexum-eth`)
+    Eth {
+        #[command(subcommand)]
+        cmd: EthCmd,
     },
     /// Manage pure-Rust L3 Network Manager (`nexum-netd`)
     Net {
@@ -85,6 +93,11 @@ enum WifiCmd {
     Forget {
         ssid: String,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum EthCmd {
+    Status,
 }
 
 #[derive(Subcommand, Debug)]
@@ -156,6 +169,13 @@ fn wifi_call(req: &WifiControlRequest) -> Result<WifiDaemonStatus> {
     Ok(resp.status)
 }
 
+fn eth_call(req: &EthControlRequest) -> Result<EthDaemonStatus> {
+    match ipc_call::<_, EthControlResponse>(DEFAULT_ETH_CONTROL_SOCKET, req)? {
+        EthControlResponse::Status(s) => Ok(s),
+        EthControlResponse::Error { message } => bail!("{message}"),
+    }
+}
+
 fn net_call(req: &NetControlRequest) -> Result<NetDaemonStatus> {
     match ipc_call::<_, NetControlResponse>(DEFAULT_NET_CONTROL_SOCKET, req)? {
         NetControlResponse::Status(s) => Ok(s),
@@ -214,6 +234,29 @@ fn print_wifi(w: &WifiDaemonStatus) {
             w.state, w.tap_iface, w.mac_addr, w.iommu_group
         );
     }
+}
+
+fn print_eth(e: &EthDaemonStatus) {
+    let link = if e.link_up {
+        if e.speed_mbps > 0 {
+            format!("LINK UP ({} Mbps)", e.speed_mbps)
+        } else {
+            "LINK UP".into()
+        }
+    } else {
+        "NO CARRIER".into()
+    };
+    println!(
+        "USB Ethernet: {link}  tap={}  mac={}  usb={} ({})  rx={}  tx={}  sandbox=Landlock v{} / Seccomp={}",
+        e.tap_iface,
+        e.mac_addr,
+        e.usb_port,
+        e.vid_pid,
+        e.rx_frames,
+        e.tx_frames,
+        e.landlock_abi,
+        if e.seccomp_active { "ON" } else { "OFF" }
+    );
 }
 
 fn print_net(n: &NetDaemonStatus) {
@@ -285,6 +328,7 @@ fn main() -> Result<()> {
     match cli.command {
         TopCmd::Status => {
             let wifi = wifi_call(&WifiControlRequest::Status).ok();
+            let eth = eth_call(&EthControlRequest::Status).ok();
             let bt = bt_call(&ControlRequest::Status).ok();
             let net = net_call(&NetControlRequest::Status).ok();
             let dns = dns_call(&DnsControlRequest::Status).ok();
@@ -292,6 +336,7 @@ fn main() -> Result<()> {
             if cli.json {
                 let summary = serde_json::json!({
                     "wifi": wifi,
+                    "usb_ethernet": eth,
                     "bluetooth": bt,
                     "network": net,
                     "dns": dns,
@@ -301,6 +346,9 @@ fn main() -> Result<()> {
                 match &wifi {
                     Some(w) => print_wifi(w),
                     None => println!("Wi-Fi (VFIO): OFFLINE"),
+                }
+                if let Some(e) = &eth {
+                    print_eth(e);
                 }
                 match &bt {
                     Some(b) => print_bt(b),
@@ -316,6 +364,16 @@ fn main() -> Result<()> {
                 }
             }
         }
+        TopCmd::Eth { cmd } => match cmd {
+            EthCmd::Status => {
+                let st = eth_call(&EthControlRequest::Status)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    print_eth(&st);
+                }
+            }
+        },
         TopCmd::Wifi { cmd } => match cmd {
             WifiCmd::Status => {
                 let st = wifi_call(&WifiControlRequest::Status)?;

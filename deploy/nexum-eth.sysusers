@@ -1,0 +1,4 @@
+# Dedicated unprivileged system account for `nexum-eth` (USB CDC-ECM Gigabit Ethernet driver).
+# Isolated from `nexum-wifi`, `nexum-bt`, `nexum-net`, and `nexum-dns`.
+# Install to: /etc/sysusers.d/nexum-eth.conf
+u nexum-eth - "Pure-Rust nexum-eth USB CDC-ECM Ethernet Driver" /nonexistent /usr/bin/nologin

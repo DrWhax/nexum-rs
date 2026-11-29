@@ -1,0 +1,54 @@
+[Unit]
+Description=Hardened 100% Pure-Rust Userspace USB CDC-ECM Gigabit Ethernet Driver (nexum-eth — zero r8152/cdc_ether)
+After=nexum-eth-prep.service systemd-udev-settle.service usbguard-rs-desktop.service
+Requires=nexum-eth-prep.service
+Wants=nexum-netd.service
+
+[Service]
+Type=simple
+User=nexum-eth
+Group=nexum-eth
+RuntimeDirectory=nexum-eth
+RuntimeDirectoryMode=0755
+
+# Zero root hooks, zero Linux capabilities! Dedicated `nexum-eth` UID isolated from Wi-Fi, BT, L3 net, DNS.
+# Drives RTL8153 (0bda:8153) over USB 3.2 CDC-ECM -> persistent TAP `eth-rs0` with in-process Landlock + Seccomp-BPF.
+ExecStart=/usr/local/bin/nexum-eth --vid 0x0bda --pid 0x8153 --tap eth-rs0 --control-socket /run/nexum-eth/control.sock --control-uid 1000
+Restart=on-failure
+RestartSec=3
+
+LimitCORE=0
+MemoryMax=64M
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateIPC=yes
+ProtectProc=invisible
+ProcSubset=pid
+InaccessiblePaths=-/var/lib/nexum-wifi -/run/nexum-wifi -/var/lib/nexum-bt -/run/nexum-bt -/var/lib/nexum-ble -/run/nexum-ble -/run/nexum-netd -/run/nexum-dnsd
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallArchitectures=native
+UMask=0077
+
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
+DeviceAllow=char-usb_device rw
+
+[Install]
+WantedBy=multi-user.target

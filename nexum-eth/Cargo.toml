@@ -1,0 +1,18 @@
+[package]
+name = "nexum-eth"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Hardened 100% pure-Rust userspace USB CDC-ECM Gigabit Ethernet driver (nusb + TAP, zero r8152/cdc_ether)"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+nexum-sandbox = { path = "../nexum-sandbox" }
+nusb = { version = "0.2", features = ["tokio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "macros", "net", "sync", "time", "signal", "io-util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

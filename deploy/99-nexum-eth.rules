@@ -1,0 +1,4 @@
+# Grant unprivileged `nexum-eth` group access to Realtek RTL8153 (`0bda:8153`) USB-C Gigabit Ethernet
+# and automatically start `nexum-eth.service` on hotplug!
+# Install to: /etc/udev/rules.d/99-nexum-eth.rules
+SUBSYSTEM=="usb", ATTR{idVendor}=="0bda", ATTR{idProduct}=="8153", GROUP="nexum-eth", MODE="0660", TAG+="systemd", ENV{SYSTEMD_WANTS}="nexum-eth.service"

@@ -6,6 +6,17 @@ control_uid = 1000
 dnsd_socket = "/run/nexum-dnsd/control.sock"
 
 [[interfaces]]
+name = "eth-rs0"
+metric = 90
+dhcp4 = true
+ipv6_slaac = true
+dhcp6 = true
+
+  [interfaces.static_profiles.switch-static]
+  ipv4 = "10.0.0.1/24"
+  ipv6_slaac = true
+
+[[interfaces]]
 name = "enp0s31f6"
 metric = 100
 dhcp4 = true

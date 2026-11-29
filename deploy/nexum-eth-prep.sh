@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Root oneshot preparation helper for unprivileged `nexum-eth.service`.
+# Pre-creates persistent TAP `eth-rs0` owned by dedicated `nexum-eth:nexum-eth` with
+# hardware MAC pinning and `accept_ra=0` so `nexum-eth` runs with ZERO capabilities.
+
+TAP_IF="${1:-eth-rs0}"
+HW_MAC="${2:-00:e0:4c:33:69:b8}"
+SVC_USER="nexum-eth"
+SVC_GROUP="nexum-eth"
+
+modprobe tun
+modprobe -r r8152 cdc_ether cdc_ncm 2>/dev/null || true
+
+ETH_UID=$(id -u "$SVC_USER")
+
+mkdir -p /etc/systemd/network
+cat > "/etc/systemd/network/10-${TAP_IF}.link" <<EOF
+[Match]
+OriginalName=${TAP_IF}
+
+[Link]
+MACAddress=${HW_MAC}
+EOF
+
+if ip link show "$TAP_IF" >/dev/null 2>&1; then
+  CUR_OWNER=$(cat "/sys/class/net/$TAP_IF/owner" 2>/dev/null || echo "")
+  if [[ "$CUR_OWNER" != "$ETH_UID" ]]; then
+    ip link delete dev "$TAP_IF" 2>/dev/null || true
+  fi
+fi
+if ! ip link show "$TAP_IF" >/dev/null 2>&1; then
+  ip tuntap add dev "$TAP_IF" mode tap user "$SVC_USER" group "$SVC_GROUP"
+fi
+ip link set dev "$TAP_IF" address "$HW_MAC"
+ip link set dev "$TAP_IF" up
+sysctl -qw "net.ipv6.conf.${TAP_IF}.accept_ra=0" 2>/dev/null || true
+
+echo "Prepared persistent TAP $TAP_IF ($HW_MAC) for isolated $SVC_USER."

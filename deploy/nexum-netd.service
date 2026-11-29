@@ -1,6 +1,6 @@
 [Unit]
 Description=Hardened Privilege-Separated Pure-Rust L3 Network Manager (nexum-netd — DHCPv4/DHCPv6/SLAAC + Landlock/Seccomp)
-After=nexum-wifi-prep.service nexum-dnsd.socket nexum-dnsd.service
+After=nexum-wifi-prep.service nexum-eth-prep.service nexum-dnsd.socket nexum-dnsd.service
 Wants=nexum-dnsd.service network.target
 Before=network.target
 

@@ -17,6 +17,7 @@
 | Hardware | Wi-Fi PCI ID | Wi-Fi Firmware | Bluetooth USB ID | Status |
 | :--- | :--- | :--- | :--- | :--- |
 | **Intel Wi-Fi 6 AX201 (CNVi, Gen2 `QuZ` / `22000` family)** | `8086:a0f0` | `iwlwifi-QuZ-a0-hr-b0-77.ucode(.zst)` | `8087:0026` (`ibt-19-0-4.sfi` / `.ddc`) | **Supported & live-verified** |
+| **USB-C Gigabit Ethernet (Realtek RTL8153 / standard USB CDC-ECM 1.10)** | — | None (USB CDC-ECM) | `0bda:8153` (or any CDC-ECM `02:06`) | **Supported & live-verified (`nexum-eth`)** |
 
 > Only **1 wireless card** (Intel AX201 CNVi) is currently supported for the userspace L2 Wi-Fi/BT drivers. `nexum-wifi` explicitly verifies PCI vendor `0x8086`, device `0xa0f0`, class `0x028000`, and sole IOMMU group membership before binding. `nexum-netd` and `nexum-dnsd` are hardware-agnostic and manage any configured Linux Ethernet/TAP interfaces (e.g., `enp0s31f6`, `wlan-rs0`).
 
@@ -87,6 +88,10 @@
 - `nexum-tray` runs as a desktop user service (`nexum-tray.service`), showing live Wi-Fi & Bluetooth status in a StatusNotifierItem tray icon and providing a three-tab `egui` control panel (**Bluetooth**, **Wi-Fi (VFIO)**, and **Network & DNS**).
 - `nexumctl` provides a fast CLI (`nexumctl status`, `nexumctl wifi scan|connect --random-mac`, `nexumctl net profile ...`, `nexumctl dns flush|captive`, `nexumctl bt pair|travel|full`) over the same `SO_PEERCRED`-authenticated Unix domain sockets (plus `--json` output for scripting).
 - [`nexum-sandbox`](nexum-sandbox/) provides the shared pure-Rust Linux Landlock LSM + x86_64 Seccomp-BPF confinement used by all 5 system daemons.
+
+### 7. [`nexum-eth`](nexum-eth/) — Userspace USB CDC-ECM Gigabit Ethernet Driver
+- Replaces kernel `r8152`, `cdc_ether`, and `cdc_ncm` by driving USB 3.x CDC-ECM Gigabit Ethernet adapters (e.g. Realtek RTL8153 `0bda:8153`) directly from unprivileged userspace (`nusb` SuperSpeed pipelined bulk IN/OUT + Interrupt IN carrier/speed notifications + ZLP framing) into persistent TAP `eth-rs0` (managed at L3 by `nexum-netd`).
+- Runs as dedicated isolated user `nexum-eth` with **`CapEff=0`**, udev hotplug activation (`99-nexum-eth.rules`), in-process Landlock LSM, and strict `EthUsb` Seccomp-BPF.
 
 ---
 

@@ -45,6 +45,10 @@ pub enum SeccompProfile {
     /// Zero sockets allowed: kills `socket`, `connect`, `bind`, `listen`, `accept`, `accept4`,
     /// plus `execve`, `execveat`, `fork`, `vfork`, `ptrace`, `mount`, `bpf`, `io_uring_setup`.
     BleHost,
+    /// `nexum-eth` (USB CDC-ECM Gigabit Ethernet driver after opening USB device, TAP `eth-rs0`,
+    /// and `/run/nexum-eth/control.sock`). Allows usbfs/TAP `ioctl`, Unix control socket, and
+    /// Landlock-confined writes in `/run/nexum-eth`. Kills `execve`, `fork`, `ptrace`, `bpf`, etc.
+    EthUsb,
 }
 
 /// Disable core dumps and ptrace attachment (`PR_SET_DUMPABLE = 0`).
@@ -694,6 +698,37 @@ pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
                 435, // clone3
             ]);
         }
+        SeccompProfile::EthUsb => {
+            // Pure-Rust USB CDC-ECM Ethernet driver AFTER opening usbfs FD, TAP eth-rs0, and control.sock:
+            // Landlock restricts filesystem ops strictly to /run/nexum-eth.
+            allow_nrs.extend_from_slice(&[
+                8,   // lseek
+                16,  // ioctl (USBDEVFS_* on pre-opened usbfs FD + TUNSETCARRIER + FIONBIO)
+                41,  // socket (AF_UNIX only; systemd RestrictAddressFamilies=AF_UNIX)
+                42,  // connect
+                43,  // accept
+                49,  // bind
+                50,  // listen
+                53,  // socketpair
+                56,  // clone (nusb / async worker)
+                82,  // rename
+                87,  // unlink
+                90,  // chmod
+                91,  // fchmod
+                218, // set_tid_address
+                257, // openat (confined by Landlock to /run/nexum-eth)
+                262, // newfstatat
+                263, // unlinkat
+                264, // renameat
+                268, // fchmodat
+                273, // set_robust_list
+                288, // accept4
+                293, // pipe2
+                316, // renameat2
+                332, // statx
+                435, // clone3
+            ]);
+        }
     }
 
     kill_nrs.sort_unstable();
@@ -907,8 +942,12 @@ mod tests {
             "socket() under BleHost must be killed with SIGSYS (status={status4})"
         );
 
-        // Test 5: WifiVfio and BtVhci both install cleanly & kill execve with SIGSYS
-        for prof in [SeccompProfile::WifiVfio, SeccompProfile::BtVhci] {
+        // Test 5: WifiVfio, BtVhci, and EthUsb all install cleanly & kill execve with SIGSYS
+        for prof in [
+            SeccompProfile::WifiVfio,
+            SeccompProfile::BtVhci,
+            SeccompProfile::EthUsb,
+        ] {
             let pid5 = unsafe { libc::fork() };
             assert!(pid5 >= 0);
             if pid5 == 0 {
