@@ -9,7 +9,7 @@
 //! - Auto-expiring **Captive Portal mode** (temporarily routes all queries to active LAN DHCP DNS).
 
 use crate::config::{
-    DnsConfig, DotUpstream, is_safe_dynamic_lan_suffix, normalize_dns_suffix,
+    DnsConfig, DohUpstream, DotUpstream, is_safe_dynamic_lan_suffix, normalize_dns_suffix,
 };
 use crate::control::{DnsDaemonStatus, DnsStatsSnapshot, DynamicDnsInfo};
 use hickory_resolver::TokioResolver;
@@ -58,6 +58,7 @@ pub enum RouteKind {
 pub struct DnsEngine {
     cfg: DnsConfig,
     dot_resolver: TokioResolver,
+    doh_resolver: Option<TokioResolver>,
     static_splits: Vec<StaticSplitEntry>,
     dynamic_dns: RwLock<BTreeMap<String, DynamicIfaceDns>>,
     captive_until: RwLock<Option<Instant>>,
@@ -66,11 +67,42 @@ pub struct DnsEngine {
     seccomp_active: AtomicBool,
     queries_total: AtomicU64,
     queries_encrypted_dot: AtomicU64,
+    queries_encrypted_doh: AtomicU64,
     queries_tailscale: AtomicU64,
     queries_lan_split: AtomicU64,
     queries_captive_portal: AtomicU64,
     blocked_rebinding: AtomicU64,
     upstream_errors: AtomicU64,
+}
+
+fn build_doh_resolver(upstreams: &[DohUpstream], dnssec: bool) -> Option<TokioResolver> {
+    if upstreams.is_empty() {
+        return None;
+    }
+    let servers: Vec<NameServerConfig> = upstreams
+        .iter()
+        .map(|up| {
+            let mut conn = ConnectionConfig::https(
+                Arc::from(up.tls_dns_name.as_str()),
+                Some(Arc::from(up.http_endpoint.as_str())),
+            );
+            conn.port = up.port;
+            NameServerConfig::new(up.ip, true, vec![conn])
+        })
+        .collect();
+    let rcfg = ResolverConfig::from_name_servers(servers);
+    let mut opts = ResolverOpts::default();
+    opts.validate = dnssec;
+    opts.cache_size = 2048;
+    opts.use_hosts_file = ResolveHosts::Never;
+    opts.timeout = Duration::from_secs(4);
+    opts.attempts = 2;
+    opts.edns0 = true;
+
+    let mut builder =
+        TokioResolver::builder_with_config(rcfg, TokioRuntimeProvider::default());
+    *builder.options_mut() = opts;
+    Some(builder.build().expect("valid DoH resolver config"))
 }
 
 fn build_dot_resolver(upstreams: &[DotUpstream], dnssec: bool) -> TokioResolver {
@@ -168,6 +200,7 @@ pub fn domain_matches_suffix(qname: &str, suffix: &str) -> bool {
 impl DnsEngine {
     pub fn new(cfg: DnsConfig) -> Self {
         let dot_resolver = build_dot_resolver(&cfg.dot_upstreams, cfg.dnssec);
+        let doh_resolver = build_doh_resolver(&cfg.doh_upstreams, cfg.dnssec);
         let static_splits = cfg
             .split_dns
             .iter()
@@ -183,6 +216,7 @@ impl DnsEngine {
             block_rebinding: AtomicBool::new(cfg.block_dns_rebinding),
             cfg,
             dot_resolver,
+            doh_resolver,
             static_splits,
             dynamic_dns: RwLock::new(BTreeMap::new()),
             captive_until: RwLock::new(None),
@@ -190,6 +224,7 @@ impl DnsEngine {
             seccomp_active: AtomicBool::new(false),
             queries_total: AtomicU64::new(0),
             queries_encrypted_dot: AtomicU64::new(0),
+            queries_encrypted_doh: AtomicU64::new(0),
             queries_tailscale: AtomicU64::new(0),
             queries_lan_split: AtomicU64::new(0),
             queries_captive_portal: AtomicU64::new(0),
@@ -225,6 +260,9 @@ impl DnsEngine {
 
     pub async fn flush_caches(&self) {
         self.dot_resolver.clear_cache();
+        if let Some(doh) = &self.doh_resolver {
+            doh.clear_cache();
+        }
         for s in &self.static_splits {
             s.resolver.clear_cache();
         }
@@ -366,8 +404,12 @@ impl DnsEngine {
 
         let mode = if captive_rem > 0 {
             format!("Captive Portal ({captive_rem}s)")
+        } else if self.cfg.dnssec && self.doh_resolver.is_some() {
+            "Encrypted DoT/DoH + DNSSEC".into()
         } else if self.cfg.dnssec {
             "Encrypted DoT + DNSSEC".into()
+        } else if self.doh_resolver.is_some() {
+            "Encrypted DoT/DoH".into()
         } else {
             "Encrypted DoT".into()
         };
@@ -384,6 +426,12 @@ impl DnsEngine {
                 .iter()
                 .map(|u| format!("{} ({})", u.tls_dns_name, u.ip))
                 .collect(),
+            doh_upstreams: self
+                .cfg
+                .doh_upstreams
+                .iter()
+                .map(|u| format!("{} ({}{})", u.tls_dns_name, u.ip, u.http_endpoint))
+                .collect(),
             split_dns_domains,
             dynamic_interfaces,
             active_lan_iface,
@@ -392,6 +440,7 @@ impl DnsEngine {
             stats: DnsStatsSnapshot {
                 queries_total: self.queries_total.load(Ordering::Relaxed),
                 queries_encrypted_dot: self.queries_encrypted_dot.load(Ordering::Relaxed),
+                queries_encrypted_doh: self.queries_encrypted_doh.load(Ordering::Relaxed),
                 queries_tailscale: self.queries_tailscale.load(Ordering::Relaxed),
                 queries_lan_split: self.queries_lan_split.load(Ordering::Relaxed),
                 queries_captive_portal: self.queries_captive_portal.load(Ordering::Relaxed),
@@ -494,7 +543,26 @@ impl DnsEngine {
 
         debug!(qname = %qname_lower, ?qtype, ?route_kind, "Resolving DNS query");
 
-        match resolver.lookup(query.name().clone(), qtype).await {
+        let mut lookup_res = resolver.lookup(query.name().clone(), qtype).await;
+        if route_kind == RouteKind::EncryptedDot
+            && let Err(ref dot_err) = lookup_res
+            && !dot_err.is_nx_domain()
+            && !dot_err.is_no_records_found()
+            && let Some(doh) = &self.doh_resolver
+        {
+            debug!(
+                qname = %qname_lower,
+                err = %dot_err,
+                "DoT (port 853) failed; falling back to encrypted DoH (port 443)"
+            );
+            let doh_res = doh.lookup(query.name().clone(), qtype).await;
+            if doh_res.is_ok() {
+                self.queries_encrypted_doh.fetch_add(1, Ordering::Relaxed);
+            }
+            lookup_res = doh_res;
+        }
+
+        match lookup_res {
             Ok(lookup) => {
                 let enforce_rebind =
                     !allow_private && self.block_rebinding.load(Ordering::Relaxed);

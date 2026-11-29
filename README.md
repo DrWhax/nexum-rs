@@ -7,8 +7,8 @@
 - **Zero Ring-0 Wi-Fi kernel modules:** `iwlwifi`, `iwlmvm`, `mac80211`, and `cfg80211` are completely unloaded. The Intel AX201 NIC runs inside an Intel VT-d IOMMU domain via `/dev/vfio/*` and bridges L2 Ethernet frames to a persistent TAP interface (`wlan-rs0`).
 - **Zero Ring-0 USB Bluetooth driver (`btusb`):** Bluetooth firmware loading, HCI/L2CAP firewalling, and (in Travel Mode) the entire BLE GATT/SMP/HID host stack run in unprivileged userspace—optionally eliminating `bluetooth.ko` and `bluetoothd` altogether.
 - **Zero `NetworkManager` / zero C DHCP or kernel IPv6 RA parsers:** A privilege-separated pure-Rust L3 manager (`nexum-netd`) parses untrusted DHCPv4, DHCPv6, and ICMPv6 Router Advertisements inside a **zero-capability, empty-Landlock, Seccomp-BPF-jailed worker** (`CapEff=0`, `execve`/`fork`/`clone`/`ioctl`/`open*` killed with `SIGSYS`).
-- **Zero `systemd-resolved`:** A zero-capability pure-Rust stub resolver (`nexum-dnsd`, built on `hickory-resolver`) binds `127.0.0.53:53` via systemd socket activation, enforces DNS-over-TLS (Quad9 + Cloudflare) with DNSSEC validation, Tailscale MagicDNS split-DNS, DNS rebinding protection, and a time-boxed Captive Portal mode inside an empty Landlock ruleset + Seccomp-BPF allowlist.
-- **Four isolated Unix identities:** `nexum-wifi`, `nexum-bt`, `nexum-net`, and `nexum-dns` cannot access each other's secrets, sockets, or device nodes.
+- **Zero `systemd-resolved`:** A zero-capability pure-Rust stub resolver (`nexum-dnsd`, built on `hickory-resolver`) binds `127.0.0.53:53` via systemd socket activation, enforces DNS-over-TLS (port 853) with automatic **DNS-over-HTTPS (port 443) fallback** and DNSSEC validation, Tailscale MagicDNS split-DNS, DNS rebinding protection, and a time-boxed Captive Portal mode inside an empty Landlock ruleset + Seccomp-BPF allowlist.
+- **Four isolated Unix identities + unified in-process Landlock/Seccomp:** `nexum-wifi`, `nexum-bt`, `nexum-net`, and `nexum-dns` cannot access each other's secrets, sockets, or device nodes, and **all 5 system daemons** enforce in-process Landlock LSM + strict x86_64 Seccomp-BPF allowlists via `nexum-sandbox`.
 
 ---
 
@@ -83,9 +83,10 @@
 - Forwards general queries exclusively over **DNS-over-TLS (port 853)** to Quad9 (`9.9.9.9` / `2620:fe::9`) and Cloudflare (`1.1.1.1` / `2606:4700:4700::1111`) with **DNSSEC validation** (honoring RFC 4035 `AD` bit semantics), routes Tailscale MagicDNS zones (`*.ts.net.`) to `100.100.100.100:53`, blocks DNS rebinding (`RFC 1918` / loopback / link-local / ULA answers from public upstreams), and supports a time-boxed **Captive Portal mode** (max 15 min) triggered from the tray.
 - Confines itself post-init with an **empty Landlock ruleset** and **`DnsResolver` Seccomp-BPF** allowlist.
 
-### 6. [`nexum-tray`](nexum-tray/) — Desktop Tray & `egui` Control Panel
-- Runs as a normal desktop user service (`nexum-tray.service`), showing live Wi-Fi & Bluetooth status in a StatusNotifierItem tray icon and providing a three-tab `egui` control panel (**Bluetooth**, **Wi-Fi (VFIO)**, and **Network & DNS**).
-- Communicates with `nexum-wifi`, `nexum-bt`, `nexum-netd`, and `nexum-dnsd` strictly over `SO_PEERCRED`-authenticated Unix domain sockets, and manages units via scoped Polkit rules (`deploy/50-nexum-polkit.rules`) without root shells.
+### 6. [`nexum-tray`](nexum-tray/) & [`nexumctl`](nexumctl/) — Desktop Tray, `egui` Control Panel & CLI
+- `nexum-tray` runs as a desktop user service (`nexum-tray.service`), showing live Wi-Fi & Bluetooth status in a StatusNotifierItem tray icon and providing a three-tab `egui` control panel (**Bluetooth**, **Wi-Fi (VFIO)**, and **Network & DNS**).
+- `nexumctl` provides a fast CLI (`nexumctl status`, `nexumctl wifi scan|connect --random-mac`, `nexumctl net profile ...`, `nexumctl dns flush|captive`, `nexumctl bt pair|travel|full`) over the same `SO_PEERCRED`-authenticated Unix domain sockets (plus `--json` output for scripting).
+- [`nexum-sandbox`](nexum-sandbox/) provides the shared pure-Rust Linux Landlock LSM + x86_64 Seccomp-BPF confinement used by all 5 system daemons.
 
 ---
 

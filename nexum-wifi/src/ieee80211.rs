@@ -2076,5 +2076,267 @@ mod tests {
 
         // 10. BiDi override Unicode characters sanitized in SSID display
         assert_eq!(sanitize_ssid_display("Safe\u{202E}AP"), "Safe?AP");
+
+        // 11. Per-SSID locally-administered randomized MAC + L2/ARP/DHCPv4/NDP translator
+        let laa = generate_random_laa_mac();
+        assert_eq!(laa[0] & 0x03, 0x02, "must be unicast + locally administered");
+        let tap_mac = [0xf0, 0x57, 0xa6, 0xc5, 0xdf, 0x91];
+        let ota_mac = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
+
+        // ARP TX rewrites SHA; ARP RX rewrites THA + dst
+        let mut arp = vec![0u8; 28];
+        arp[0..2].copy_from_slice(&1u16.to_be_bytes());
+        arp[2..4].copy_from_slice(&0x0800u16.to_be_bytes());
+        arp[4] = 6;
+        arp[5] = 4;
+        arp[8..14].copy_from_slice(&tap_mac);
+        let arp_ota = translate_tx_mac_for_ota(0x0806, &arp, tap_mac, ota_mac);
+        assert_eq!(&arp_ota[8..14], &ota_mac);
+
+        let mut arp_reply = vec![0u8; 28];
+        arp_reply[4] = 6;
+        arp_reply[5] = 4;
+        arp_reply[18..24].copy_from_slice(&ota_mac);
+        let (rx_dst, arp_tap) = translate_rx_mac_for_tap(ota_mac, 0x0806, &arp_reply, tap_mac, ota_mac);
+        assert_eq!(rx_dst, tap_mac);
+        assert_eq!(&arp_tap[18..24], &tap_mac);
+
+        // DHCPv4 TX rewrites BOOTP chaddr + Option 61 client-id and clears UDP checksum
+        let mut dhcp_ip = vec![0u8; 20 + 8 + 252];
+        dhcp_ip[0] = 0x45;
+        dhcp_ip[9] = 17; // UDP
+        dhcp_ip[20..22].copy_from_slice(&68u16.to_be_bytes());
+        dhcp_ip[22..24].copy_from_slice(&67u16.to_be_bytes());
+        dhcp_ip[26..28].copy_from_slice(&0x1234u16.to_be_bytes()); // non-zero csum
+        let bo = 28;
+        dhcp_ip[bo + 28..bo + 34].copy_from_slice(&tap_mac);
+        dhcp_ip[bo + 236..bo + 240].copy_from_slice(&[99, 130, 83, 99]); // DHCP magic
+        dhcp_ip[bo + 240] = 61; // Client-ID
+        dhcp_ip[bo + 241] = 7;
+        dhcp_ip[bo + 242] = 1;
+        dhcp_ip[bo + 243..bo + 249].copy_from_slice(&tap_mac);
+        dhcp_ip[bo + 249] = 255;
+        let dhcp_ota = translate_tx_mac_for_ota(0x0800, &dhcp_ip, tap_mac, ota_mac);
+        assert_eq!(&dhcp_ota[bo + 28..bo + 34], &ota_mac);
+        assert_eq!(&dhcp_ota[bo + 243..bo + 249], &ota_mac);
+        assert_eq!(&dhcp_ota[26..28], &[0, 0]);
     }
+}
+
+/// Generate a cryptographically random locally-administered unicast MAC address (RFC 7042 / IEEE 802).
+pub fn generate_random_laa_mac() -> [u8; 6] {
+    use rand::RngCore;
+    let mut mac = [0u8; 6];
+    loop {
+        rand::rngs::OsRng.fill_bytes(&mut mac);
+        mac[0] = (mac[0] & 0xfe) | 0x02; // unicast (bit 0 = 0), locally administered (bit 1 = 1)
+        if mac != [0x02, 0, 0, 0, 0, 0] {
+            return mac;
+        }
+    }
+}
+
+/// Parse a `xx:xx:xx:xx:xx:xx` MAC string into 6 bytes.
+pub fn parse_mac_str(s: &str) -> Option<[u8; 6]> {
+    let mut out = [0u8; 6];
+    let parts: Vec<&str> = s.trim().split(':').collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    for (i, p) in parts.iter().enumerate() {
+        if p.len() != 2 {
+            return None;
+        }
+        out[i] = u8::from_str_radix(p, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn icmpv6_checksum(src: &[u8], dst: &[u8], icmp: &[u8]) -> u16 {
+    fn sum_words(bytes: &[u8]) -> u32 {
+        let mut s = 0u32;
+        let mut i = 0;
+        while i + 1 < bytes.len() {
+            s += u16::from_be_bytes([bytes[i], bytes[i + 1]]) as u32;
+            i += 2;
+        }
+        if i < bytes.len() {
+            s += (bytes[i] as u32) << 8;
+        }
+        s
+    }
+    let len = icmp.len() as u32;
+    let mut sum = sum_words(src)
+        + sum_words(dst)
+        + ((len >> 16) & 0xffff)
+        + (len & 0xffff)
+        + 58u32
+        + sum_words(icmp);
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn rewrite_ndp_lladdr(ip6: &mut [u8], from_mac: [u8; 6], to_mac: [u8; 6]) {
+    if ip6.len() < 48 || (ip6[0] >> 4) != 6 || ip6[6] != 58 {
+        return;
+    }
+    let icmp_type = ip6[40];
+    let opt_start = match icmp_type {
+        133 => 48, // Router Solicitation (8-byte header)
+        135 | 136 => 64, // Neighbor Solicitation / Advertisement (24-byte header)
+        _ => return,
+    };
+    if ip6.len() < opt_start {
+        return;
+    }
+    let mut changed = false;
+    let mut off = opt_start;
+    while off + 2 <= ip6.len() {
+        let opt_type = ip6[off];
+        let opt_units = ip6[off + 1] as usize;
+        if opt_units == 0 {
+            break;
+        }
+        let opt_len = opt_units * 8;
+        if off + opt_len > ip6.len() {
+            break;
+        }
+        if (opt_type == 1 || opt_type == 2) && opt_len >= 8 && ip6[off + 2..off + 8] == from_mac {
+            ip6[off + 2..off + 8].copy_from_slice(&to_mac);
+            changed = true;
+        }
+        off += opt_len;
+    }
+    if changed {
+        ip6[42] = 0;
+        ip6[43] = 0;
+        let csum = icmpv6_checksum(&ip6[8..24], &ip6[24..40], &ip6[40..]);
+        ip6[42..44].copy_from_slice(&csum.to_be_bytes());
+    }
+}
+
+/// Rewrite embedded L2 hardware addresses inside ARP, DHCPv4, and IPv6 NDP payloads on TAP -> OTA TX
+/// when per-SSID MAC randomization is active (`tap_mac != ota_mac`), keeping `nexum-wifi` zero-cap!
+pub fn translate_tx_mac_for_ota(
+    ethertype: u16,
+    payload: &[u8],
+    tap_mac: [u8; 6],
+    ota_mac: [u8; 6],
+) -> Vec<u8> {
+    let mut out = payload.to_vec();
+    if tap_mac == ota_mac {
+        return out;
+    }
+    match ethertype {
+        0x0806 => {
+            // ARP: hlen=6, plen=4, SHA at 8..14
+            if out.len() >= 28 && out[4] == 6 && out[5] == 4 && out[8..14] == tap_mac {
+                out[8..14].copy_from_slice(&ota_mac);
+            }
+        }
+        0x0800 => {
+            // IPv4 UDP 68 -> 67 (DHCPv4): rewrite BOOTP chaddr + Option 61 client-id
+            if out.len() >= 28 && (out[0] >> 4) == 4 && out[9] == 17 {
+                let ihl = ((out[0] & 0x0f) as usize) * 4;
+                if ihl >= 20 && out.len() >= ihl + 8 + 240 {
+                    let sport = u16::from_be_bytes([out[ihl], out[ihl + 1]]);
+                    let dport = u16::from_be_bytes([out[ihl + 2], out[ihl + 3]]);
+                    if sport == 68 && dport == 67 {
+                        let bo = ihl + 8;
+                        let mut changed = false;
+                        if out[bo + 28..bo + 34] == tap_mac {
+                            out[bo + 28..bo + 34].copy_from_slice(&ota_mac);
+                            changed = true;
+                        }
+                        if out[bo + 236..bo + 240] == [99, 130, 83, 99] {
+                            let mut pos = bo + 240;
+                            while pos < out.len() {
+                                let code = out[pos];
+                                if code == 255 {
+                                    break;
+                                }
+                                if code == 0 {
+                                    pos += 1;
+                                    continue;
+                                }
+                                if pos + 2 > out.len() {
+                                    break;
+                                }
+                                let olen = out[pos + 1] as usize;
+                                if pos + 2 + olen > out.len() {
+                                    break;
+                                }
+                                if code == 61
+                                    && olen == 7
+                                    && out[pos + 2] == 1
+                                    && out[pos + 3..pos + 9] == tap_mac
+                                {
+                                    out[pos + 3..pos + 9].copy_from_slice(&ota_mac);
+                                    changed = true;
+                                }
+                                pos += 2 + olen;
+                            }
+                        }
+                        if changed {
+                            // IPv4 UDP checksum 0 = disabled (RFC 768)
+                            out[ihl + 6] = 0;
+                            out[ihl + 7] = 0;
+                        }
+                    }
+                }
+            }
+        }
+        0x86dd => {
+            rewrite_ndp_lladdr(&mut out, tap_mac, ota_mac);
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Reverse-translate destination MAC and embedded ARP/DHCPv4/NDP addresses on OTA -> TAP RX
+/// when per-SSID MAC randomization is active (`tap_mac != ota_mac`).
+pub fn translate_rx_mac_for_tap(
+    dst: [u8; 6],
+    ethertype: u16,
+    payload: &[u8],
+    tap_mac: [u8; 6],
+    ota_mac: [u8; 6],
+) -> ([u8; 6], Vec<u8>) {
+    if tap_mac == ota_mac {
+        return (dst, payload.to_vec());
+    }
+    let rx_dst = if dst == ota_mac { tap_mac } else { dst };
+    let mut out = payload.to_vec();
+    match ethertype {
+        0x0806 => {
+            if out.len() >= 28 && out[4] == 6 && out[5] == 4 && out[18..24] == ota_mac {
+                out[18..24].copy_from_slice(&tap_mac);
+            }
+        }
+        0x0800 => {
+            if out.len() >= 28 && (out[0] >> 4) == 4 && out[9] == 17 {
+                let ihl = ((out[0] & 0x0f) as usize) * 4;
+                if ihl >= 20 && out.len() >= ihl + 8 + 34 {
+                    let sport = u16::from_be_bytes([out[ihl], out[ihl + 1]]);
+                    let dport = u16::from_be_bytes([out[ihl + 2], out[ihl + 3]]);
+                    if sport == 67 && dport == 68 {
+                        let bo = ihl + 8;
+                        if out[bo + 28..bo + 34] == ota_mac {
+                            out[bo + 28..bo + 34].copy_from_slice(&tap_mac);
+                            out[ihl + 6] = 0;
+                            out[ihl + 7] = 0;
+                        }
+                    }
+                }
+            }
+        }
+        0x86dd => {
+            rewrite_ndp_lladdr(&mut out, ota_mac, tap_mac);
+        }
+        _ => {}
+    }
+    (rx_dst, out)
 }

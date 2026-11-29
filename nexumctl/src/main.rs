@@ -1,0 +1,522 @@
+//! `nexumctl` — command-line control utility for `nexum-rs`.
+//!
+//! Talks directly to `nexum-wifi`, `nexum-bt`, `nexum-netd`, and `nexum-dnsd` over their
+//! `SO_PEERCRED`-authenticated Unix domain sockets (zero root required for authorized desktop UID).
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use nexum_bt::control::{ControlRequest, ControlResponse, DEFAULT_CONTROL_SOCKET, DaemonStatus};
+use nexum_dnsd::config::DEFAULT_DNS_CONTROL_SOCKET;
+use nexum_dnsd::control::{DnsControlRequest, DnsControlResponse, DnsDaemonStatus};
+use nexum_netd::config::DEFAULT_NET_CONTROL_SOCKET;
+use nexum_netd::ipc::{NetControlRequest, NetControlResponse, NetDaemonStatus};
+use nexum_wifi::control::{
+    DEFAULT_WIFI_CONTROL_SOCKET, WifiControlRequest, WifiControlResponse, WifiDaemonStatus,
+};
+use serde::{Serialize, de::DeserializeOwned};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+const IO_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "nexumctl",
+    about = "Control CLI for nexum-rs (pure-Rust Wi-Fi, Bluetooth, L3 network, and encrypted DNS)"
+)]
+struct Cli {
+    /// Emit raw JSON responses for scripting
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    command: TopCmd,
+}
+
+#[derive(Subcommand, Debug)]
+enum TopCmd {
+    /// Show unified status across Wi-Fi, Bluetooth, L3 Network, and Encrypted DNS
+    Status,
+    /// Manage pure-Rust VFIO Wi-Fi (`nexum-wifi`)
+    Wifi {
+        #[command(subcommand)]
+        cmd: WifiCmd,
+    },
+    /// Manage pure-Rust L3 Network Manager (`nexum-netd`)
+    Net {
+        #[command(subcommand)]
+        cmd: NetCmd,
+    },
+    /// Manage pure-Rust Encrypted DNS Stub (`nexum-dnsd`)
+    Dns {
+        #[command(subcommand)]
+        cmd: DnsCmd,
+    },
+    /// Manage pure-Rust Bluetooth Firewall / Travel Mode (`nexum-bt` / `nexum-ble`)
+    Bt {
+        #[command(subcommand)]
+        cmd: BtCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum WifiCmd {
+    Status,
+    Scan,
+    Connect {
+        ssid: String,
+        #[arg(long)]
+        password: Option<String>,
+        #[arg(long, default_value = "auto")]
+        band: String,
+        #[arg(long)]
+        min_security: Option<String>,
+        /// Use a stable per-SSID locally-administered randomized MAC over the air
+        #[arg(long)]
+        random_mac: bool,
+        /// Explicitly force hardware OTP MAC (overrides saved randomized setting)
+        #[arg(long)]
+        hardware_mac: bool,
+    },
+    Disconnect,
+    Forget {
+        ssid: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum NetCmd {
+    Status,
+    Renew { iface: String },
+    Profile { iface: String, profile: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum DnsCmd {
+    Status,
+    Flush,
+    Captive {
+        #[arg(default_value_t = 300)]
+        secs: u64,
+    },
+    CaptiveOff,
+    Rebinding {
+        /// Enable (`on`) or disable (`off`) DNS rebinding protection
+        state: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum BtCmd {
+    Status,
+    Pair {
+        #[arg(default_value_t = 60)]
+        secs: u64,
+    },
+    Lock,
+    Allow { mac: String },
+    Remove { mac: String },
+    /// Switch to Travel Mode (`nexum-ble`, zero bluetooth.ko / zero bluetoothd)
+    Travel,
+    /// Switch to Full Mode (`nexum-bt` + `bluetooth.service`)
+    Full,
+}
+
+fn ipc_call<Req: Serialize, Resp: DeserializeOwned>(sock: &str, req: &Req) -> Result<Resp> {
+    let mut stream = UnixStream::connect(Path::new(sock))
+        .with_context(|| format!("Cannot connect to {sock}"))?;
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+
+    let mut wire = serde_json::to_string(req)?;
+    wire.push('\n');
+    let write_res = stream.write_all(wire.as_bytes()).and_then(|_| stream.flush());
+    unsafe {
+        for b in wire.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    write_res?;
+
+    let mut reader = BufReader::new(stream).take(65_536);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    serde_json::from_str(line.trim())
+        .with_context(|| format!("Invalid response from {sock}: '{}'", line.trim()))
+}
+
+fn wifi_call(req: &WifiControlRequest) -> Result<WifiDaemonStatus> {
+    let resp: WifiControlResponse = ipc_call(DEFAULT_WIFI_CONTROL_SOCKET, req)?;
+    if !resp.ok {
+        bail!("{}", resp.error.unwrap_or_else(|| "Wi-Fi command failed".into()));
+    }
+    Ok(resp.status)
+}
+
+fn net_call(req: &NetControlRequest) -> Result<NetDaemonStatus> {
+    match ipc_call::<_, NetControlResponse>(DEFAULT_NET_CONTROL_SOCKET, req)? {
+        NetControlResponse::Status(s) => Ok(s),
+        NetControlResponse::Error { message } => bail!("{message}"),
+    }
+}
+
+fn dns_call(req: &DnsControlRequest) -> Result<DnsDaemonStatus> {
+    match ipc_call::<_, DnsControlResponse>(DEFAULT_DNS_CONTROL_SOCKET, req)? {
+        DnsControlResponse::Status(s) => Ok(s),
+        DnsControlResponse::Error { message } => bail!("{message}"),
+    }
+}
+
+fn bt_call(req: &ControlRequest) -> Result<DaemonStatus> {
+    match ipc_call::<_, ControlResponse>(DEFAULT_CONTROL_SOCKET, req)? {
+        ControlResponse::Status(s) => Ok(s),
+        ControlResponse::Error { message } => bail!("{message}"),
+    }
+}
+
+fn run_systemctl(args: &[&str]) -> Result<()> {
+    let out = Command::new("systemctl")
+        .args(args)
+        .output()
+        .with_context(|| format!("Failed executing systemctl {:?}", args))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        bail!("systemctl {} failed: {stderr}", args.join(" "));
+    }
+    Ok(())
+}
+
+fn print_wifi(w: &WifiDaemonStatus) {
+    let mac_tag = if w.mac_randomized { " (random)" } else { "" };
+    if w.connected {
+        println!(
+            "Wi-Fi (VFIO): CONNECTED  ssid={}  bssid={}  ch={} ({})  rssi={} dBm  sec={}  mac={}{mac_tag}",
+            w.ssid.as_deref().unwrap_or("?"),
+            w.bssid.as_deref().unwrap_or("?"),
+            w.channel.unwrap_or(0),
+            w.band.as_deref().unwrap_or("?"),
+            w.rssi_dbm.unwrap_or(0),
+            w.security.as_deref().unwrap_or("?"),
+            w.mac_addr,
+        );
+        if let Some(phy) = &w.phy_mode {
+            println!(
+                "              phy={phy}  rx_ba={}  rx={:.2} Mbps  tx={:.2} Mbps  up={}s",
+                w.rx_ba_active, w.rx_mbps, w.tx_mbps, w.uptime_secs
+            );
+        }
+    } else {
+        println!(
+            "Wi-Fi (VFIO): {}  tap={}  mac={}{mac_tag}  iommu_group={}",
+            w.state, w.tap_iface, w.mac_addr, w.iommu_group
+        );
+    }
+}
+
+fn print_net(n: &NetDaemonStatus) {
+    println!(
+        "Network L3:   ACTIVE  default={}  worker_pid={}  sandbox=Landlock v{} / Seccomp={}",
+        n.default_route_iface.as_deref().unwrap_or("none"),
+        n.worker_pid,
+        n.landlock_abi,
+        if n.seccomp_active { "ON" } else { "OFF" }
+    );
+    for iface in &n.interfaces {
+        let v4 = iface.ipv4.as_deref().unwrap_or("none");
+        let v6 = if iface.ipv6_addrs.is_empty() {
+            "none".to_string()
+        } else {
+            iface.ipv6_addrs.join(", ")
+        };
+        println!(
+            "              {:<10} carrier={}  profile={}  metric={}  v4={}  v6={}",
+            iface.name,
+            if iface.carrier_up { "UP" } else { "DOWN" },
+            iface.active_profile,
+            iface.metric,
+            v4,
+            v6
+        );
+    }
+}
+
+fn print_dns(d: &DnsDaemonStatus) {
+    println!(
+        "Encrypted DNS: {}  listen={}  rebinding_guard={}  sandbox=Landlock v{} / Seccomp={}",
+        d.mode,
+        d.listen,
+        if d.block_dns_rebinding { "ON" } else { "OFF" },
+        d.landlock_abi,
+        if d.seccomp_active { "ON" } else { "OFF" }
+    );
+    println!(
+        "              queries={}  dot={}  doh_fallback={}  tailscale={}  lan={}  rebind_blocked={}",
+        d.stats.queries_total,
+        d.stats.queries_encrypted_dot,
+        d.stats.queries_encrypted_doh,
+        d.stats.queries_tailscale,
+        d.stats.queries_lan_split,
+        d.stats.blocked_rebinding,
+    );
+}
+
+fn print_bt(b: &DaemonStatus) {
+    let pairing = if b.pairing_remaining_secs > 0 {
+        format!("PAIRING OPEN ({}s)", b.pairing_remaining_secs)
+    } else {
+        "LOCKED".into()
+    };
+    println!(
+        "Bluetooth:    hci{}  usb={}  fw={}  pairing={pairing}  allowlist={}  blocked={}",
+        b.hci_id,
+        b.usb_port,
+        b.firmware,
+        b.allowlist.len(),
+        b.stats.dropped_unallowlisted + b.stats.dropped_a2mp
+    );
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    match cli.command {
+        TopCmd::Status => {
+            let wifi = wifi_call(&WifiControlRequest::Status).ok();
+            let bt = bt_call(&ControlRequest::Status).ok();
+            let net = net_call(&NetControlRequest::Status).ok();
+            let dns = dns_call(&DnsControlRequest::Status).ok();
+
+            if cli.json {
+                let summary = serde_json::json!({
+                    "wifi": wifi,
+                    "bluetooth": bt,
+                    "network": net,
+                    "dns": dns,
+                });
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                match &wifi {
+                    Some(w) => print_wifi(w),
+                    None => println!("Wi-Fi (VFIO): OFFLINE"),
+                }
+                match &bt {
+                    Some(b) => print_bt(b),
+                    None => println!("Bluetooth:    OFFLINE (or Travel Mode)"),
+                }
+                match &net {
+                    Some(n) => print_net(n),
+                    None => println!("Network L3:   OFFLINE"),
+                }
+                match &dns {
+                    Some(d) => print_dns(d),
+                    None => println!("Encrypted DNS: OFFLINE"),
+                }
+            }
+        }
+        TopCmd::Wifi { cmd } => match cmd {
+            WifiCmd::Status => {
+                let st = wifi_call(&WifiControlRequest::Status)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    print_wifi(&st);
+                }
+            }
+            WifiCmd::Scan => {
+                let st = wifi_call(&WifiControlRequest::Scan)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!("Scan requested (showing {} cached APs):", st.scan_results.len());
+                    for ap in &st.scan_results {
+                        let band = if ap.is_5ghz { "5G" } else { "2.4G" };
+                        let star = if ap.saved { "*" } else { " " };
+                        println!(
+                            "  {star} {:<32}  {}  {:>4} dBm  {:>4} CH {:<3}  {}",
+                            ap.ssid, ap.bssid, ap.rssi_dbm, band, ap.channel, ap.security
+                        );
+                    }
+                }
+            }
+            WifiCmd::Connect {
+                ssid,
+                password,
+                band,
+                min_security,
+                random_mac,
+                hardware_mac,
+            } => {
+                let randomize_mac = if random_mac {
+                    Some(true)
+                } else if hardware_mac {
+                    Some(false)
+                } else {
+                    None
+                };
+                let st = wifi_call(&WifiControlRequest::Connect {
+                    ssid,
+                    passphrase: password,
+                    band: Some(band),
+                    min_security,
+                    randomize_mac,
+                })?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!("{}", st.state);
+                }
+            }
+            WifiCmd::Disconnect => {
+                let st = wifi_call(&WifiControlRequest::Disconnect)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!("{}", st.state);
+                }
+            }
+            WifiCmd::Forget { ssid } => {
+                let st = wifi_call(&WifiControlRequest::Forget { ssid: ssid.clone() })?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!("Forgot Wi-Fi profile '{ssid}'");
+                }
+            }
+        },
+        TopCmd::Net { cmd } => match cmd {
+            NetCmd::Status => {
+                let st = net_call(&NetControlRequest::Status)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    print_net(&st);
+                }
+            }
+            NetCmd::Renew { iface } => {
+                let st = net_call(&NetControlRequest::Renew { iface: iface.clone() })?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!("Triggered DHCP/IPv6 renewal on {iface}");
+                    print_net(&st);
+                }
+            }
+            NetCmd::Profile { iface, profile } => {
+                let st = net_call(&NetControlRequest::SetProfile {
+                    iface: iface.clone(),
+                    profile: profile.clone(),
+                })?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!("Switched {iface} to profile '{profile}'");
+                    print_net(&st);
+                }
+            }
+        },
+        TopCmd::Dns { cmd } => match cmd {
+            DnsCmd::Status => {
+                let st = dns_call(&DnsControlRequest::Status)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    print_dns(&st);
+                }
+            }
+            DnsCmd::Flush => {
+                let st = dns_call(&DnsControlRequest::FlushCache)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!("Flushed nexum-dnsd caches");
+                }
+            }
+            DnsCmd::Captive { secs } => {
+                let st = dns_call(&DnsControlRequest::EnableCaptivePortal { secs })?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    print_dns(&st);
+                }
+            }
+            DnsCmd::CaptiveOff => {
+                let st = dns_call(&DnsControlRequest::DisableCaptivePortal)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    print_dns(&st);
+                }
+            }
+            DnsCmd::Rebinding { state } => {
+                let enabled = match state.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" | "enable" => true,
+                    "off" | "false" | "0" | "disable" => false,
+                    other => bail!("Invalid state '{other}'; expected 'on' or 'off'"),
+                };
+                let st = dns_call(&DnsControlRequest::SetRebindingProtection { enabled })?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    print_dns(&st);
+                }
+            }
+        },
+        TopCmd::Bt { cmd } => match cmd {
+            BtCmd::Status => {
+                let st = bt_call(&ControlRequest::Status)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    print_bt(&st);
+                }
+            }
+            BtCmd::Pair { secs } => {
+                let st = bt_call(&ControlRequest::OpenPairing { secs })?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    print_bt(&st);
+                }
+            }
+            BtCmd::Lock => {
+                let st = bt_call(&ControlRequest::ClosePairing)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    print_bt(&st);
+                }
+            }
+            BtCmd::Allow { mac } => {
+                let st = bt_call(&ControlRequest::AllowAdd { addr: mac })?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    print_bt(&st);
+                }
+            }
+            BtCmd::Remove { mac } => {
+                let st = bt_call(&ControlRequest::AllowRemove { addr: mac })?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    print_bt(&st);
+                }
+            }
+            BtCmd::Travel => {
+                let _ = run_systemctl(&["stop", "bluetooth.service", "nexum-bt.service"]);
+                run_systemctl(&["start", "nexum-ble.service"])?;
+                println!("Switched Bluetooth to Travel Mode (nexum-ble — zero bluetooth.ko)");
+            }
+            BtCmd::Full => {
+                let _ = run_systemctl(&["stop", "nexum-ble.service"]);
+                run_systemctl(&["start", "nexum-bt.service", "bluetooth.service"])?;
+                println!("Switched Bluetooth to Full Mode (nexum-bt + BlueZ)");
+            }
+        },
+    }
+
+    Ok(())
+}

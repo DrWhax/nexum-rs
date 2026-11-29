@@ -45,6 +45,8 @@ pub struct WifiDaemonStatus {
     pub security: Option<String>,
     pub tap_iface: String,
     pub mac_addr: String,
+    #[serde(default)]
+    pub mac_randomized: bool,
     pub iommu_group: u32,
     pub rx_frames: u64,
     pub tx_frames: u64,
@@ -77,6 +79,9 @@ pub enum WifiControlRequest {
         /// Optional minimum security policy (`"wpa3"` or `"wpa2"`) to prevent first-connect downgrade.
         #[serde(default)]
         min_security: Option<String>,
+        /// Optional per-SSID locally-administered randomized OTA MAC mode (default: false = hardware OTP MAC).
+        #[serde(default)]
+        randomize_mac: Option<bool>,
     },
     Disconnect,
     Forget {
@@ -94,12 +99,14 @@ impl fmt::Debug for WifiControlRequest {
                 passphrase,
                 band,
                 min_security,
+                randomize_mac,
             } => f
                 .debug_struct("Connect")
                 .field("ssid", ssid)
                 .field("passphrase", &passphrase.as_ref().map(|_| "[REDACTED]"))
                 .field("band", band)
                 .field("min_security", min_security)
+                .field("randomize_mac", randomize_mac)
                 .finish(),
             Self::Disconnect => f.write_str("Disconnect"),
             Self::Forget { ssid } => f.debug_struct("Forget").field("ssid", ssid).finish(),
@@ -127,6 +134,12 @@ pub struct SavedWifiProfile {
     /// to block evil-twin downgrades to `Open` or `WPA2-PSK`.
     #[serde(default)]
     pub min_security: Option<String>,
+    /// When true, use a stable per-SSID locally-administered randomized MAC over the air.
+    #[serde(default)]
+    pub randomize_mac: bool,
+    /// Stable per-SSID locally-administered MAC (`xx:xx:xx:xx:xx:xx`) generated once when `randomize_mac=true`.
+    #[serde(default)]
+    pub random_mac: Option<String>,
 }
 
 impl fmt::Debug for SavedWifiProfile {
@@ -137,6 +150,8 @@ impl fmt::Debug for SavedWifiProfile {
             .field("band", &self.band)
             .field("auto_connect", &self.auto_connect)
             .field("min_security", &self.min_security)
+            .field("randomize_mac", &self.randomize_mac)
+            .field("random_mac", &self.random_mac)
             .finish()
     }
 }
@@ -267,6 +282,7 @@ mod tests {
             passphrase: Some("supersecret".into()),
             band: Some("5g".into()),
             min_security: Some("wpa3".into()),
+            randomize_mac: Some(true),
         };
         let dbg = format!("{req:?}");
         assert!(!dbg.contains("supersecret"), "Debug impl must redact passphrase!");

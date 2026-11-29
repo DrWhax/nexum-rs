@@ -57,6 +57,8 @@ pub struct DynamicDnsInfo {
 pub struct DnsStatsSnapshot {
     pub queries_total: u64,
     pub queries_encrypted_dot: u64,
+    #[serde(default)]
+    pub queries_encrypted_doh: u64,
     pub queries_tailscale: u64,
     pub queries_lan_split: u64,
     pub queries_captive_portal: u64,
@@ -72,6 +74,8 @@ pub struct DnsDaemonStatus {
     pub block_dns_rebinding: bool,
     pub captive_portal_remaining_secs: u64,
     pub dot_upstreams: Vec<String>,
+    #[serde(default)]
+    pub doh_upstreams: Vec<String>,
     pub split_dns_domains: Vec<String>,
     pub dynamic_interfaces: Vec<DynamicDnsInfo>,
     pub active_lan_iface: Option<String>,

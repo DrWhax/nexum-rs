@@ -12,6 +12,7 @@ clap = { version = "4", features = ["derive"] }
 cmac = "0.7"
 hmac = "0.12"
 libc = "0.2"
+nexum-sandbox = { path = "../nexum-sandbox" }
 p256 = { version = "0.13", features = ["arithmetic"] }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 rand = "0.8"

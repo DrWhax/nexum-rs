@@ -22,16 +22,29 @@ pub enum LandlockAccess {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeccompProfile {
     /// Strictest profile: `nexum-netd --worker` (single-threaded untrusted DHCP/IPv6 parser).
-    /// Blocks `execve`, `execveat`, `fork`, `vfork`, `clone`, `clone3`, `open`, `openat`,
-    /// `openat2`, `socket`, `connect`, `bind`, `accept*`, `ptrace`, `mount`, `bpf`, etc.
+    /// Kills `execve`, `execveat`, `fork`, `vfork`, `clone`, `clone3`, `open`, `openat`,
+    /// `openat2`, `ioctl`, `socket`, `connect`, `bind`, `accept*`, `ptrace`, `mount`, `bpf`, etc.
     NetWorkerStrict,
-    /// `nexum-dnsd` (encrypted DoT stub resolver after config, CAs, and control socket are ready).
-    /// Blocks `execve`, `execveat`, `fork`, `vfork`, `ptrace`, `open`, `openat`, `openat2`,
-    /// `unlink`, `rename`, `chmod`, `chown`, `mount`, `bpf`, `io_uring_setup`, etc.
+    /// `nexum-dnsd` (encrypted DoT/DoH stub resolver after config, CAs, and control socket are ready).
+    /// Kills `execve`, `execveat`, `fork`, `vfork`, `clone`, `clone3`, `ptrace`, `open`, `openat`,
+    /// `openat2`, `unlink`, `rename`, `chmod`, `chown`, `mount`, `bpf`, `io_uring_setup`, etc.
     DnsResolver,
     /// `nexum-netd` supervisor (holds `CAP_NET_ADMIN` only after spawning worker & dropping `CAP_NET_RAW`).
-    /// Blocks `execve`, `execveat`, `fork`, `vfork`, `ptrace`, `mount`, `bpf`, `io_uring_setup`, etc.
+    /// Kills `execve`, `execveat`, `fork`, `vfork`, `clone`, `clone3`, `ptrace`, `mount`, `bpf`, etc.
     NetSupervisor,
+    /// `nexum-wifi` (VT-d VFIO AX201 userspace Wi-Fi driver after opening VFIO/TAP/firmware/socket).
+    /// Allows VFIO/TAP `ioctl`, Unix control socket, and atomic writes confined by Landlock to
+    /// `/run/nexum-wifi` & `/var/lib/nexum-wifi`. Kills `execve`, `execveat`, `fork`, `vfork`,
+    /// `ptrace`, `mount`, `bpf`, `io_uring_setup`, `setuid`/`setgid`/`capset`, etc.
+    WifiVfio,
+    /// `nexum-bt` (USB Bluetooth driver + HCI/L2CAP firewall after opening USB/vhci/firmware/socket).
+    /// Allows usbfs/vhci `ioctl`, Unix control socket, and atomic allowlist writes confined by
+    /// Landlock to `/run/nexum-bt` & `/var/lib/nexum-bt`. Kills `execve`, `fork`, `ptrace`, etc.
+    BtVhci,
+    /// `nexum-ble` (Travel Mode kernel-free BLE HID host after opening USB/uhid/firmware/bonds).
+    /// Zero sockets allowed: kills `socket`, `connect`, `bind`, `listen`, `accept`, `accept4`,
+    /// plus `execve`, `execveat`, `fork`, `vfork`, `ptrace`, `mount`, `bpf`, `io_uring_setup`.
+    BleHost,
 }
 
 /// Disable core dumps and ptrace attachment (`PR_SET_DUMPABLE = 0`).
@@ -64,13 +77,10 @@ pub fn drop_all_capabilities() -> Result<()> {
     const PR_CAP_AMBIENT_CLEAR_ALL: libc::c_ulong = 4;
 
     unsafe {
-        // Clear ambient capabilities first
         let _ = libc::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
-        // Drop every capability from the bounding set (0..=63)
         for cap in 0..64 {
             let _ = libc::prctl(PR_CAPBSET_DROP, cap, 0, 0, 0);
         }
-        // Clear effective, permitted, inheritable sets
         let hdr = CapHeader {
             version: LINUX_CAPABILITY_VERSION_3,
             pid: 0,
@@ -301,6 +311,9 @@ pub fn apply_landlock(allowed_paths: &[(&Path, LandlockAccess)]) -> Result<u32> 
                         | FS_MAKE_SOCK
                         | FS_MAKE_REG
                         | FS_REMOVE_FILE;
+                    if abi >= 2 {
+                        m |= FS_REFER;
+                    }
                     if abi >= 3 {
                         m |= FS_TRUNCATE;
                     }
@@ -418,6 +431,7 @@ pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
         114, // setregid
         117, // setresuid
         119, // setresgid
+        126, // capset
         155, // pivot_root
         161, // chroot
         165, // mount
@@ -524,7 +538,7 @@ pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
             ]);
         }
         SeccompProfile::DnsResolver => {
-            // Single-threaded Tokio resolver: needs outbound sockets (DoT/Split-DNS) & accept4
+            // Single-threaded Tokio resolver: needs outbound sockets (DoT/DoH/Split-DNS) & accept4
             // (control.sock). KILL filesystem open/unlink/rename/chmod/chown AND clone/clone3!
             kill_nrs.extend_from_slice(&[
                 2,   // open
@@ -579,6 +593,105 @@ pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
                 288, // accept4
                 293, // pipe2
                 332, // statx
+            ]);
+        }
+        SeccompProfile::WifiVfio => {
+            // VT-d VFIO Wi-Fi daemon AFTER opening /dev/vfio/*, /dev/net/tun, firmware, and control.sock:
+            // Landlock restricts filesystem ops strictly to /run/nexum-wifi & /var/lib/nexum-wifi.
+            allow_nrs.extend_from_slice(&[
+                8,   // lseek
+                16,  // ioctl (VFIO DMA/IRQ/reset & TAP)
+                17,  // pread64 (PCI config space on VFIO device fd)
+                18,  // pwrite64 (PCI config space on VFIO device fd)
+                41,  // socket (AF_UNIX only; systemd RestrictAddressFamilies=AF_UNIX)
+                42,  // connect
+                43,  // accept
+                49,  // bind
+                50,  // listen
+                53,  // socketpair
+                56,  // clone (control socket handler thread)
+                74,  // fsync (atomic profiles.json durability)
+                82,  // rename (atomic status.json & profiles.json)
+                87,  // unlink
+                90,  // chmod (0600 profiles.json / 0666 control.sock)
+                91,  // fchmod
+                218, // set_tid_address
+                257, // openat (confined by Landlock)
+                262, // newfstatat
+                263, // unlinkat
+                264, // renameat
+                268, // fchmodat
+                273, // set_robust_list
+                288, // accept4
+                293, // pipe2
+                316, // renameat2
+                332, // statx
+                435, // clone3 (std::thread::spawn on glibc 2.34+)
+            ]);
+        }
+        SeccompProfile::BtVhci => {
+            // USB Bluetooth + HCI/L2CAP firewall AFTER opening USB device, /dev/vhci, firmware, control.sock:
+            // Landlock restricts filesystem ops strictly to /run/nexum-bt & /var/lib/nexum-bt.
+            allow_nrs.extend_from_slice(&[
+                8,   // lseek
+                16,  // ioctl (USBDEVFS_* on pre-opened usbfs FD + FIONBIO)
+                41,  // socket (AF_UNIX only; systemd RestrictAddressFamilies=AF_UNIX)
+                42,  // connect
+                43,  // accept
+                49,  // bind
+                50,  // listen
+                53,  // socketpair
+                56,  // clone (SCO isochronous worker thread)
+                74,  // fsync
+                82,  // rename (atomic allowlist.txt)
+                87,  // unlink
+                90,  // chmod
+                91,  // fchmod
+                218, // set_tid_address
+                257, // openat (confined by Landlock)
+                262, // newfstatat
+                263, // unlinkat
+                264, // renameat
+                268, // fchmodat
+                273, // set_robust_list
+                288, // accept4
+                293, // pipe2
+                316, // renameat2
+                332, // statx
+                435, // clone3
+            ]);
+        }
+        SeccompProfile::BleHost => {
+            // Travel Mode kernel-free BLE HID host AFTER opening USB device, /dev/uhid, firmware, bonds:
+            // ZERO sockets of any kind (matches systemd RestrictAddressFamilies=none)!
+            kill_nrs.extend_from_slice(&[
+                41,  // socket
+                42,  // connect
+                43,  // accept
+                49,  // bind
+                50,  // listen
+                288, // accept4
+            ]);
+            allow_nrs.extend_from_slice(&[
+                8,   // lseek
+                16,  // ioctl (USBDEVFS_* on pre-opened usbfs FD)
+                56,  // clone (nusb / async worker)
+                74,  // fsync
+                82,  // rename (atomic status.json & bonds.json)
+                87,  // unlink
+                90,  // chmod
+                91,  // fchmod
+                218, // set_tid_address
+                257, // openat (confined by Landlock to /run/nexum-ble & /var/lib/nexum-ble)
+                262, // newfstatat
+                263, // unlinkat
+                264, // renameat
+                268, // fchmodat
+                273, // set_robust_list
+                293, // pipe2
+                316, // renameat2
+                332, // statx
+                435, // clone3
             ]);
         }
     }
@@ -729,7 +842,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn landlock_empty_ruleset_and_seccomp_block_open_and_kill_execve() {
+    fn landlock_and_seccomp_profiles_enforce_fs_execve_x32_and_ble_socket_kills() {
         // Test 1: Fork child, apply empty Landlock, verify open("/etc/passwd") -> EACCES
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0);
@@ -746,7 +859,7 @@ mod tests {
         unsafe { libc::waitpid(pid, &mut status, 0) };
         assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
 
-        // Test 2: Fork child, apply NetWorkerStrict seccomp, verify execve kills process with SIGSYS!
+        // Test 2: NetWorkerStrict kills execve with SIGSYS
         let pid2 = unsafe { libc::fork() };
         assert!(pid2 >= 0);
         if pid2 == 0 {
@@ -761,15 +874,15 @@ mod tests {
         unsafe { libc::waitpid(pid2, &mut status2, 0) };
         assert!(
             libc::WIFSIGNALED(status2) && libc::WTERMSIG(status2) == libc::SIGSYS,
-            "execve under SeccompProfile::NetWorkerStrict must be killed with SIGSYS (status={status2})"
+            "execve under NetWorkerStrict must be killed with SIGSYS (status={status2})"
         );
 
-        // Test 3: Verify x32 ABI syscall (nr | 0x40000000) is ALSO killed with SIGSYS!
+        // Test 3: DnsResolver kills x32 ABI syscall (nr | 0x40000000) with SIGSYS
         let pid3 = unsafe { libc::fork() };
         assert!(pid3 >= 0);
         if pid3 == 0 {
             let _ = apply_seccomp(SeccompProfile::DnsResolver);
-            unsafe { libc::syscall(0x4000_0000 | 39) }; // x32 getpid -> must KILL!
+            unsafe { libc::syscall(0x4000_0000 | 39) };
             unsafe { libc::_exit(99) };
         }
         let mut status3 = 0;
@@ -778,5 +891,40 @@ mod tests {
             libc::WIFSIGNALED(status3) && libc::WTERMSIG(status3) == libc::SIGSYS,
             "x32 syscall bit must be killed with SIGSYS (status={status3})"
         );
+
+        // Test 4: BleHost kills socket() with SIGSYS (zero networking)
+        let pid4 = unsafe { libc::fork() };
+        assert!(pid4 >= 0);
+        if pid4 == 0 {
+            let _ = apply_seccomp(SeccompProfile::BleHost);
+            unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+            unsafe { libc::_exit(99) };
+        }
+        let mut status4 = 0;
+        unsafe { libc::waitpid(pid4, &mut status4, 0) };
+        assert!(
+            libc::WIFSIGNALED(status4) && libc::WTERMSIG(status4) == libc::SIGSYS,
+            "socket() under BleHost must be killed with SIGSYS (status={status4})"
+        );
+
+        // Test 5: WifiVfio and BtVhci both install cleanly & kill execve with SIGSYS
+        for prof in [SeccompProfile::WifiVfio, SeccompProfile::BtVhci] {
+            let pid5 = unsafe { libc::fork() };
+            assert!(pid5 >= 0);
+            if pid5 == 0 {
+                apply_seccomp(prof).expect("seccomp install");
+                let prog = std::ffi::CString::new("/bin/true").unwrap();
+                let argv = [prog.as_ptr(), std::ptr::null()];
+                let envp = [std::ptr::null()];
+                unsafe { libc::execve(prog.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+                unsafe { libc::_exit(99) };
+            }
+            let mut status5 = 0;
+            unsafe { libc::waitpid(pid5, &mut status5, 0) };
+            assert!(
+                libc::WIFSIGNALED(status5) && libc::WTERMSIG(status5) == libc::SIGSYS,
+                "execve under {prof:?} must be killed with SIGSYS (status={status5})"
+            );
+        }
     }
 }

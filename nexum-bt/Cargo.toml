@@ -9,6 +9,7 @@ description = "Pure-Rust userspace USB Bluetooth driver for Intel AX201 bridged 
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
+nexum-sandbox = { path = "../nexum-sandbox" }
 nusb = { version = "0.2", features = ["tokio"] }
 ruzstd = "0.8"
 serde = { version = "1", features = ["derive"] }

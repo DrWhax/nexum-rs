@@ -1,5 +1,5 @@
 [workspace]
-members = ["nexum-bt", "nexum-ble", "nexum-tray", "nexum-wifi", "nexum-netd", "nexum-dnsd"]
+members = ["nexum-sandbox", "nexum-bt", "nexum-ble", "nexum-tray", "nexum-wifi", "nexum-netd", "nexum-dnsd", "nexumctl"]
 resolver = "2"
 
 [workspace.package]

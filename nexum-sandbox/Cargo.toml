@@ -1,0 +1,11 @@
+[package]
+name = "nexum-sandbox"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Shared pure-Rust Linux in-process Landlock LSM and strict x86_64 Seccomp-BPF sandboxing for nexum-rs daemons"
+
+[dependencies]
+anyhow = "1"
+libc = "0.2"
+tracing = "0.1"

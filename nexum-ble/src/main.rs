@@ -10,6 +10,7 @@ use nexum_bt::usb::{DEFAULT_PID, DEFAULT_VID, UsbBtTransport};
 use clap::Parser;
 use embassy_futures::join::join;
 use hid_guard::{report_map_sha256, validate_report_map};
+use nexum_sandbox::{LandlockAccess, SeccompProfile, apply_landlock, apply_seccomp};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
@@ -464,7 +465,7 @@ fn save_bond_store(path: &Path, store: &BondStore) -> Result<()> {
     Ok(())
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     unsafe {
@@ -568,6 +569,28 @@ async fn main() -> Result<()> {
     status.state = "scanning".into();
     write_status_file(args.status_file.as_deref(), &status);
     info!(port = usb.port_id(), "Bound Intel AX201 USB device");
+
+    // USB device and firmware are loaded: confine filesystem via Landlock (status dir, bond dir,
+    // /dev/uhid only) and install zero-socket BleHost Seccomp-BPF allowlist!
+    {
+        let mut ll_paths: Vec<(&Path, LandlockAccess)> =
+            vec![(Path::new("/dev/uhid"), LandlockAccess::ReadWrite)];
+        if let Some(p) = args.status_file.as_deref().and_then(|p| p.parent()) {
+            ll_paths.push((p, LandlockAccess::ReadWrite));
+        }
+        if let Some(p) = args.bond_file.parent()
+            && !p.as_os_str().is_empty()
+        {
+            ll_paths.push((p, LandlockAccess::ReadWrite));
+        }
+        let ll_abi = apply_landlock(&ll_paths)?;
+        apply_seccomp(SeccompProfile::BleHost)?;
+        info!(
+            landlock_abi = ll_abi,
+            seccomp = true,
+            "nexum-ble confined with in-process Landlock + zero-socket Seccomp-BPF"
+        );
+    }
 
     // Drain any stale ACL frames buffered before controller takeover
     while rx.acl.try_recv().is_ok() {}

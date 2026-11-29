@@ -15,10 +15,11 @@ use hci::{
     HCI_VENDOR_PKT, ScoLinkTracker,
 };
 use intel::{InitOutcome, initialize_intel_bt};
+use nexum_sandbox::{LandlockAccess, SeccompProfile, apply_landlock, apply_seccomp};
 use sco_usb::ScoIsoTransport;
 use std::collections::HashSet;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -140,7 +141,7 @@ async fn write_vhci_checked(vhci: &VhciDevice, pkt_type: u8, payload: &[u8]) -> 
     }
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     unsafe {
@@ -244,6 +245,25 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+
+    // Hardware USB/SCO/VHCI FDs, firmware, and control.sock are now open:
+    // lock down filesystem via Landlock LSM and install strict x86_64 Seccomp-BPF allowlist!
+    {
+        let mut ll_paths: Vec<(&Path, LandlockAccess)> = Vec::new();
+        if let Some(p) = args.control_socket.as_deref().and_then(|p| p.parent()) {
+            ll_paths.push((p, LandlockAccess::ReadWrite));
+        }
+        if let Some(p) = args.allow_file.as_deref().and_then(|p| p.parent()) {
+            ll_paths.push((p, LandlockAccess::ReadWrite));
+        }
+        let ll_abi = apply_landlock(&ll_paths)?;
+        apply_seccomp(SeccompProfile::BtVhci)?;
+        info!(
+            landlock_abi = ll_abi,
+            seccomp = true,
+            "nexum-bt confined with in-process Landlock + Seccomp-BPF"
+        );
+    }
 
     #[cfg(unix)]
     let usr1_task = {

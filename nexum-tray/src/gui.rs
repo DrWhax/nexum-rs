@@ -64,6 +64,7 @@ struct ControlPanelApp {
     wifi_ip: Option<String>,
     wifi_selected_ssid: Option<String>,
     wifi_passphrase_input: String,
+    wifi_randomize_mac: bool,
     netd_status: Option<NetDaemonStatus>,
     dnsd_status: Option<DnsDaemonStatus>,
     mode: StackMode,
@@ -97,6 +98,7 @@ impl ControlPanelApp {
             wifi_ip: None,
             wifi_selected_ssid: None,
             wifi_passphrase_input: String::new(),
+            wifi_randomize_mac: false,
             netd_status: None,
             dnsd_status: None,
             mode: StackMode::Stopped,
@@ -551,9 +553,10 @@ impl ControlPanelApp {
                 ui.separator();
                 ui.label(
                     egui::RichText::new(format!(
-                        "Queries: {}  •  DoT: {}  •  Tailscale: {}  •  LAN: {}  •  Rebind blocked: {}",
+                        "Queries: {}  •  DoT: {}  •  DoH fallback: {}  •  Tailscale: {}  •  LAN: {}  •  Rebind blocked: {}",
                         d.stats.queries_total,
                         d.stats.queries_encrypted_dot,
+                        d.stats.queries_encrypted_doh,
                         d.stats.queries_tailscale,
                         d.stats.queries_lan_split,
                         d.stats.blocked_rebinding,
@@ -834,6 +837,7 @@ impl ControlPanelApp {
                     );
                     if ui.button("Connect").clicked() && !self.wifi_passphrase_input.is_empty() {
                         let pass = std::mem::take(&mut self.wifi_passphrase_input);
+                        let rand_mac = self.wifi_randomize_mac;
                         self.wifi_selected_ssid = None;
                         self.exec_wifi_cmd(
                             WifiControlRequest::Connect {
@@ -841,6 +845,7 @@ impl ControlPanelApp {
                                 passphrase: Some(pass),
                                 band: Some("auto".into()),
                                 min_security: None,
+                                randomize_mac: Some(rand_mac),
                             },
                             &format!("Connecting to {target_ssid}…"),
                         );
@@ -850,6 +855,10 @@ impl ControlPanelApp {
                         self.wifi_selected_ssid = None;
                     }
                 });
+                ui.checkbox(
+                    &mut self.wifi_randomize_mac,
+                    "Use randomized per-SSID MAC address (anti-tracking on public Wi-Fi)",
+                );
             });
         }
 
@@ -918,6 +927,7 @@ impl ControlPanelApp {
                                                     passphrase: None,
                                                     band: Some("auto".into()),
                                                     min_security: None,
+                                                    randomize_mac: None,
                                                 },
                                                 &format!("Connecting to {}…", ap.ssid),
                                             );

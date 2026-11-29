@@ -21,6 +21,9 @@ sudo install -m 0755 "$REPO_DIR/target/release/nexum-dnsd" /usr/local/bin/nexum-
 if [[ -x "$REPO_DIR/target/release/nexum-tray" ]]; then
   sudo install -m 0755 "$REPO_DIR/target/release/nexum-tray" /usr/local/bin/nexum-tray
 fi
+if [[ -x "$REPO_DIR/target/release/nexumctl" ]]; then
+  sudo install -m 0755 "$REPO_DIR/target/release/nexumctl" /usr/local/bin/nexumctl
+fi
 sudo install -d -m 0755 /usr/local/libexec
 sudo install -m 0755 "$DEPLOY_DIR/nexum-net-rollback.sh" /usr/local/libexec/nexum-net-rollback.sh
 sudo install -m 0755 "$DEPLOY_DIR/nexum-wifi-prep.sh" /usr/local/libexec/nexum-wifi-prep.sh

@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use nexum_sandbox::{LandlockAccess, SeccompProfile, apply_landlock, apply_seccomp};
 use nexum_wifi::control::{
     DEFAULT_WIFI_CONTROL_SOCKET, DEFAULT_WIFI_PROFILES_FILE, DEFAULT_WIFI_STATUS_FILE,
     SavedWifiProfile, WifiApInfo, WifiControlRequest, WifiControlResponse, WifiDaemonStatus,
@@ -13,8 +14,9 @@ use nexum_wifi::ieee80211::{
     CcmpReplayFilter, RxFrame, ScannedAp, WifiSecurity, build_addba_request, build_addba_response,
     build_assoc_request, build_auth_request, build_data_frame, build_deauth_frame,
     build_qos_data_frame, build_qos_null_frame, build_sa_query_request, build_sa_query_response,
-    build_sae_auth_frame, mark_mgmt_protected, parse_ethernet_frame, parse_rx_mpdu_frame,
-    parse_rx_mpdu_frames_checked, sanitize_ssid_display, to_ethernet_frame,
+    build_sae_auth_frame, generate_random_laa_mac, mark_mgmt_protected, parse_ethernet_frame,
+    parse_mac_str, parse_rx_mpdu_frame, parse_rx_mpdu_frames_checked, sanitize_ssid_display,
+    to_ethernet_frame, translate_rx_mac_for_tap, translate_tx_mac_for_ota,
 };
 use nexum_wifi::mvm::{
     BA_NOTIF, DATA_PATH_GROUP, LEGACY_GROUP, MISSED_BEACONS_NOTIFICATION, MvmClient, NvmInfo,
@@ -142,6 +144,7 @@ enum DaemonCmd {
         passphrase: Option<Zeroizing<String>>,
         band: String,
         min_security: Option<String>,
+        randomize_mac: Option<bool>,
     },
     Disconnect,
     Forget {
@@ -154,6 +157,8 @@ struct DesiredTarget {
     passphrase: Option<Zeroizing<String>>,
     band: String,
     min_security: Option<String>,
+    randomize_mac: bool,
+    random_mac: Option<[u8; 6]>,
     /// True when initiated by an explicit `Connect` request (persisted only AFTER connection succeeds!).
     persist_on_connect: bool,
 }
@@ -399,6 +404,24 @@ enum BridgeExit {
     Shutdown,
     Command(DaemonCmd),
     Disconnected(String),
+    RoamNeeded { current_bssid: [u8; 6], current_rssi: i8 },
+}
+
+/// Hysteresis guard for mesh BSSID roaming: avoids flapping on normal signal variance.
+fn should_trigger_mesh_roam(
+    current_rssi_dbm: i8,
+    has_peer_bssid: bool,
+    low_rssi_secs: u64,
+    connected_secs: u64,
+) -> bool {
+    if connected_secs < 30 {
+        return false;
+    }
+    if has_peer_bssid {
+        current_rssi_dbm <= -76 && low_rssi_secs >= 12
+    } else {
+        current_rssi_dbm <= -82 && low_rssi_secs >= 20
+    }
 }
 
 fn connect_and_bridge(
@@ -407,6 +430,7 @@ fn connect_and_bridge(
     nvm: &NvmInfo,
     tap: &mut TapDevice,
     ap: &ScannedAp,
+    tap_mac: [u8; 6],
     our_mac: [u8; 6],
     passphrase: Option<&str>,
     min_security: Option<&str>,
@@ -1015,6 +1039,8 @@ fn connect_and_bridge(
         s.rx_ba_active = false;
         s.rssi_dbm = Some(ap.rssi_dbm);
         s.security = Some(sec_label);
+        s.mac_addr = format_mac(our_mac);
+        s.mac_randomized = our_mac != tap_mac;
         s.rx_frames = 0;
         s.tx_frames = 0;
         s.rx_bytes = 0;
@@ -1054,6 +1080,7 @@ fn connect_and_bridge(
     let mut pending_sa_query: Option<([u8; 2], Instant)> = None;
     let mut last_sa_query_tx: Option<Instant> = None;
     let mut tx_full_since: Option<Instant> = None;
+    let mut low_rssi_since: Option<Instant> = None;
     let mut next_tx_ba_try = if use_qos && ht_or_vht {
         Some(Instant::now())
     } else {
@@ -1362,7 +1389,14 @@ fn connect_and_bridge(
                                 continue;
                             }
                             last_rx_activity = Instant::now();
-                            let eth = to_ethernet_frame(dst, src, ethertype, &payload);
+                            let (rx_dst, rx_payload) = translate_rx_mac_for_tap(
+                                dst,
+                                ethertype,
+                                &payload,
+                                tap_mac,
+                                our_mac,
+                            );
+                            let eth = to_ethernet_frame(rx_dst, src, ethertype, &rx_payload);
                             rx_bytes += eth.len() as u64;
                             let _ = tap.write_frame(&eth);
                             rx_frames += 1;
@@ -1650,22 +1684,28 @@ fn connect_and_bridge(
                             parse_ethernet_frame(&tap_buf[..n])
                         {
                             // Block local raw-socket EAPOL injection, 802.3 length frames (< 0x0600), and TX MAC spoofing
-                            if ethertype == ETHERTYPE_EAPOL || ethertype < 0x0600 || src != our_mac {
+                            if ethertype == ETHERTYPE_EAPOL || ethertype < 0x0600 || src != tap_mac {
                                 debug!(
                                     ethertype = format_args!("0x{ethertype:04x}"),
                                     "Dropped unauthorized TAP TX frame (EAPOL, < 0x0600, or mismatched source MAC)"
                                 );
                                 continue;
                             }
+                            let tx_payload = translate_tx_mac_for_ota(
+                                ethertype,
+                                payload,
+                                tap_mac,
+                                our_mac,
+                            );
                             if use_qos {
                                 let tid_seq = qos_tid0_seq;
                                 qos_tid0_seq = (qos_tid0_seq + 1) & 0x0fff;
                                 let frame = build_qos_data_frame(
                                     ap.bssid,
-                                    src,
+                                    our_mac,
                                     dst,
                                     ethertype,
-                                    payload,
+                                    &tx_payload,
                                     tid_seq,
                                     IWL_DATA_TID_BE,
                                     encrypted,
@@ -1681,10 +1721,10 @@ fn connect_and_bridge(
                             } else {
                                 let frame = build_data_frame(
                                     ap.bssid,
-                                    src,
+                                    our_mac,
                                     dst,
                                     ethertype,
-                                    payload,
+                                    &tx_payload,
                                     next_seq(),
                                     encrypted,
                                 );
@@ -1721,18 +1761,60 @@ fn connect_and_bridge(
             prev_tx_bytes = tx_bytes;
 
             if let Some(st) = shared_status {
-                let mut s = st.lock().unwrap();
-                s.rx_frames = rx_frames;
-                s.tx_frames = tx_frames;
-                s.rx_bytes = rx_bytes;
-                s.tx_bytes = tx_bytes;
-                s.rx_mbps = (rx_mbps * 100.0).round() / 100.0;
-                s.tx_mbps = (tx_mbps * 100.0).round() / 100.0;
-                s.rx_ba_active = rx_ba_active;
-                s.rssi_dbm = Some(current_rssi_dbm);
-                s.uptime_secs = connected_at.elapsed().as_secs();
-                if let Some(sf) = status_file {
-                    write_status_file(sf, &s);
+                let has_peer_bssid = {
+                    let mut s = st.lock().unwrap();
+                    s.rx_frames = rx_frames;
+                    s.tx_frames = tx_frames;
+                    s.rx_bytes = rx_bytes;
+                    s.tx_bytes = tx_bytes;
+                    s.rx_mbps = (rx_mbps * 100.0).round() / 100.0;
+                    s.tx_mbps = (tx_mbps * 100.0).round() / 100.0;
+                    s.rx_ba_active = rx_ba_active;
+                    s.rssi_dbm = Some(current_rssi_dbm);
+                    s.uptime_secs = connected_at.elapsed().as_secs();
+                    if let Some(sf) = status_file {
+                        write_status_file(sf, &s);
+                    }
+                    let cur_bssid = ap.bssid_string();
+                    s.scan_results
+                        .iter()
+                        .any(|r| r.ssid == ap.ssid && r.bssid != cur_bssid)
+                };
+                if current_rssi_dbm <= -76 {
+                    let since = *low_rssi_since.get_or_insert_with(Instant::now);
+                    if should_trigger_mesh_roam(
+                        current_rssi_dbm,
+                        has_peer_bssid,
+                        since.elapsed().as_secs(),
+                        connected_at.elapsed().as_secs(),
+                    ) {
+                        info!(
+                            ssid = %safe_ssid,
+                            bssid = %ap.bssid_string(),
+                            rssi = current_rssi_dbm,
+                            has_peer_bssid,
+                            "Sustained weak RSSI detected; initiating mesh BSSID roam scan"
+                        );
+                        let mut deauth = build_deauth_frame(ap.bssid, our_mac, 3, next_seq());
+                        if pmf_protect {
+                            mark_mgmt_protected(&mut deauth);
+                        }
+                        let _ = mgmt_txq.send_80211_frame(
+                            mvm.regs(),
+                            &deauth,
+                            24,
+                            pmf_protect,
+                            true,
+                            Some(basic_rate),
+                        );
+                        let _ = tap.set_carrier(false);
+                        return Ok(BridgeExit::RoamNeeded {
+                            current_bssid: ap.bssid,
+                            current_rssi: current_rssi_dbm,
+                        });
+                    }
+                } else {
+                    low_rssi_since = None;
                 }
             } else {
                 debug!(
@@ -1927,6 +2009,7 @@ fn spawn_control_server(
                         passphrase,
                         band,
                         min_security,
+                        randomize_mac,
                     }) => {
                         let norm_band = band.unwrap_or_else(|| "auto".into());
                         let valid_min_sec = matches!(
@@ -1975,6 +2058,7 @@ fn spawn_control_server(
                                     passphrase: passphrase.map(Zeroizing::new),
                                     band: norm_band,
                                     min_security,
+                                    randomize_mac,
                                 })
                                 .is_err()
                             {
@@ -2054,6 +2138,34 @@ fn run_daemon(
     }));
     write_status_file(&args.status_file, &shared_status.lock().unwrap());
 
+    // VFIO PCI/DMA/MSIX, TAP wlan-rs0, and firmware are now open in memory:
+    // confine filesystem via Landlock strictly to our runtime & state directories and
+    // install the WifiVfio x86_64 Seccomp-BPF allowlist BEFORE spawning control threads!
+    {
+        let mut ll_paths: Vec<(&Path, LandlockAccess)> = Vec::new();
+        for candidate in [
+            args.control_socket.parent(),
+            args.status_file.parent(),
+            args.profiles_file.parent(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !candidate.as_os_str().is_empty()
+                && !ll_paths.iter().any(|(existing, _)| *existing == candidate)
+            {
+                ll_paths.push((candidate, LandlockAccess::ReadWrite));
+            }
+        }
+        let ll_abi = apply_landlock(&ll_paths)?;
+        apply_seccomp(SeccompProfile::WifiVfio)?;
+        info!(
+            landlock_abi = ll_abi,
+            seccomp = true,
+            "nexum-wifi confined with in-process Landlock + Seccomp-BPF"
+        );
+    }
+
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<DaemonCmd>(16);
     spawn_control_server(
         args.control_socket.clone(),
@@ -2072,6 +2184,8 @@ fn run_daemon(
             passphrase: p.passphrase.clone().map(Zeroizing::new),
             band: p.band.clone(),
             min_security: p.min_security.clone(),
+            randomize_mac: p.randomize_mac,
+            random_mac: p.random_mac.as_deref().and_then(parse_mac_str),
             persist_on_connect: false,
         });
 
@@ -2151,6 +2265,7 @@ fn run_daemon(
                     passphrase,
                     band,
                     min_security,
+                    randomize_mac,
                 } => {
                     let existing = profiles.profiles.get(&ssid);
                     let effective_pass: Option<Zeroizing<String>> = passphrase.or_else(|| {
@@ -2165,6 +2280,18 @@ fn run_daemon(
                         (Some("wpa2"), _) | (_, Some("wpa2")) => Some("wpa2".to_string()),
                         _ => None,
                     };
+                    let effective_rand = randomize_mac
+                        .unwrap_or_else(|| existing.map(|p| p.randomize_mac).unwrap_or(false));
+                    let effective_rand_mac = if effective_rand {
+                        Some(
+                            existing
+                                .and_then(|p| p.random_mac.as_deref())
+                                .and_then(parse_mac_str)
+                                .unwrap_or_else(generate_random_laa_mac),
+                        )
+                    } else {
+                        None
+                    };
                     // Do NOT persist profile to disk until connection + authentication SUCCEED (anti-poisoning)
                     {
                         let mut s = shared_status.lock().unwrap();
@@ -2176,6 +2303,8 @@ fn run_daemon(
                         passphrase: effective_pass,
                         band,
                         min_security: effective_min_sec,
+                        randomize_mac: effective_rand,
+                        random_mac: effective_rand_mac,
                         persist_on_connect: true,
                     });
                 }
@@ -2229,6 +2358,8 @@ fn run_daemon(
                             passphrase: p.passphrase.clone().map(Zeroizing::new),
                             band: p.band.clone(),
                             min_security: p.min_security.clone(),
+                            randomize_mac: p.randomize_mac,
+                            random_mac: p.random_mac.as_deref().and_then(parse_mac_str),
                             persist_on_connect: false,
                         });
                         break;
@@ -2268,6 +2399,11 @@ fn run_daemon(
                         mvm = new_mvm;
                         let _ = new_nvm;
                     }
+                    let effective_ota_mac = if target.randomize_mac {
+                        target.random_mac.unwrap_or_else(generate_random_laa_mac)
+                    } else {
+                        our_mac
+                    };
                     let mut on_connected = |verified_pin: &str| {
                         let existing_pin = profiles
                             .profiles
@@ -2294,6 +2430,12 @@ fn run_daemon(
                                     band: band.clone(),
                                     auto_connect: true,
                                     min_security: new_pin,
+                                    randomize_mac: target.randomize_mac,
+                                    random_mac: if target.randomize_mac {
+                                        Some(format_mac(effective_ota_mac))
+                                    } else {
+                                        None
+                                    },
                                 },
                             );
                             if let Err(e) = profiles.save(&args.profiles_file) {
@@ -2311,6 +2453,7 @@ fn run_daemon(
                         &mut tap,
                         ap,
                         our_mac,
+                        effective_ota_mac,
                         pass.as_deref().map(|s| s.as_str()),
                         min_sec.as_deref(),
                         Some(&shared_status),
@@ -2320,6 +2463,18 @@ fn run_daemon(
                     ) {
                         Ok(BridgeExit::Shutdown) => return Ok(None),
                         Ok(BridgeExit::Command(cmd)) => return Ok(Some(cmd)),
+                        Ok(BridgeExit::RoamNeeded { current_bssid, current_rssi }) => {
+                            info!(
+                                from_bssid = %format_mac(current_bssid),
+                                current_rssi,
+                                "Roaming: triggering fresh scan to select strongest BSSID"
+                            );
+                            let mut s = shared_status.lock().unwrap();
+                            s.state = "Roaming…".into();
+                            s.connected = false;
+                            write_status_file(&args.status_file, &s);
+                            return Ok(None);
+                        }
                         Ok(BridgeExit::Disconnected(reason)) => {
                             let mut s = shared_status.lock().unwrap();
                             s.state = "Reconnecting…".into();
@@ -2567,6 +2722,7 @@ async fn main() -> Result<()> {
                     &mut tap,
                     ap,
                     mac,
+                    mac,
                     passphrase.as_deref(),
                     min_sec,
                     None,
@@ -2653,5 +2809,19 @@ mod tests {
         assert_eq!(cands.len(), 2);
         assert_eq!(cands[0].security, WifiSecurity::Wpa3Sae);
         assert_eq!(cands[1].security, WifiSecurity::Wpa2Psk);
+    }
+
+    #[test]
+    fn mesh_roam_hysteresis_prevents_flapping_and_triggers_on_sustained_weak_rssi() {
+        // Never roam within first 30s of association
+        assert!(!should_trigger_mesh_roam(-85, true, 20, 15));
+        // Healthy signal (-65 dBm) never roams
+        assert!(!should_trigger_mesh_roam(-65, true, 60, 120));
+        // Peer BSSID present: -76 dBm sustained >= 12s triggers roam
+        assert!(!should_trigger_mesh_roam(-76, true, 5, 120));
+        assert!(should_trigger_mesh_roam(-76, true, 12, 120));
+        // No peer BSSID known yet: requires <= -82 dBm for >= 20s
+        assert!(!should_trigger_mesh_roam(-78, false, 30, 120));
+        assert!(should_trigger_mesh_roam(-82, false, 20, 120));
     }
 }

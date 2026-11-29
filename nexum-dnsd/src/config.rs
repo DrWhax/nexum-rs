@@ -23,6 +23,24 @@ fn default_dot_port() -> u16 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DohUpstream {
+    pub ip: IpAddr,
+    #[serde(default = "default_doh_port")]
+    pub port: u16,
+    pub tls_dns_name: String,
+    #[serde(default = "default_doh_path")]
+    pub http_endpoint: String,
+}
+
+fn default_doh_port() -> u16 {
+    443
+}
+
+fn default_doh_path() -> String {
+    "/dns-query".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SplitDnsRule {
     pub domains: Vec<String>,
     pub servers: Vec<SocketAddr>,
@@ -66,8 +84,39 @@ pub struct DnsConfig {
     pub captive_portal_max_secs: u64,
     #[serde(default = "default_dot_upstreams")]
     pub dot_upstreams: Vec<DotUpstream>,
+    #[serde(default = "default_doh_upstreams")]
+    pub doh_upstreams: Vec<DohUpstream>,
     #[serde(default)]
     pub split_dns: Vec<SplitDnsRule>,
+}
+
+pub fn default_doh_upstreams() -> Vec<DohUpstream> {
+    vec![
+        DohUpstream {
+            ip: IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)),
+            port: 443,
+            tls_dns_name: "dns.quad9.net".into(),
+            http_endpoint: "/dns-query".into(),
+        },
+        DohUpstream {
+            ip: IpAddr::V6(Ipv6Addr::new(0x2620, 0x00fe, 0, 0, 0, 0, 0, 9)),
+            port: 443,
+            tls_dns_name: "dns.quad9.net".into(),
+            http_endpoint: "/dns-query".into(),
+        },
+        DohUpstream {
+            ip: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            port: 443,
+            tls_dns_name: "cloudflare-dns.com".into(),
+            http_endpoint: "/dns-query".into(),
+        },
+        DohUpstream {
+            ip: IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111)),
+            port: 443,
+            tls_dns_name: "cloudflare-dns.com".into(),
+            http_endpoint: "/dns-query".into(),
+        },
+    ]
 }
 
 pub fn default_dot_upstreams() -> Vec<DotUpstream> {
@@ -107,6 +156,7 @@ impl Default for DnsConfig {
             block_dns_rebinding: true,
             captive_portal_max_secs: 900,
             dot_upstreams: default_dot_upstreams(),
+            doh_upstreams: default_doh_upstreams(),
             split_dns: vec![SplitDnsRule {
                 domains: vec!["ts.net.".into()],
                 servers: vec![SocketAddr::new(
@@ -139,6 +189,17 @@ impl DnsConfig {
             }
             if up.port == 0 {
                 bail!("DoT upstream {} has invalid port 0", up.ip);
+            }
+        }
+        for up in &self.doh_upstreams {
+            if up.tls_dns_name.trim().is_empty() {
+                bail!("DoH upstream {} missing tls_dns_name", up.ip);
+            }
+            if up.port == 0 {
+                bail!("DoH upstream {} has invalid port 0", up.ip);
+            }
+            if !up.http_endpoint.starts_with('/') {
+                bail!("DoH upstream {} http_endpoint must start with '/'", up.ip);
             }
         }
         for rule in &mut self.split_dns {
