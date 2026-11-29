@@ -834,6 +834,9 @@ fn connect_and_bridge(
         aid,
         use_qos,
     )?;
+    if let Err(e) = mvm.set_mcast_filter_pass_all(ap.bssid) {
+        warn!(err = %e, "MCAST_FILTER_CMD returned warning (IPv6 multicast RA may be filtered)");
+    }
     mvm.set_ap_station(
         true,
         AP_STA_ID,

@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly Hardened DNS Blocklist Update Timer for nexum-dnsd
+
+[Timer]
+OnCalendar=weekly
+Persistent=true
+RandomizedDelaySec=1h
+
+[Install]
+WantedBy=timers.target

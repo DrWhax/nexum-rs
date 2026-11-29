@@ -1,0 +1,36 @@
+[Unit]
+Description=Hardened DNS Blocklist Updater for nexum-dnsd (HaGeZi Light)
+After=network-online.target nexum-dnsd.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/nexum-dnsd-blocklist-update.sh
+Environment=BLOCKLIST_URL=https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/light-onlydomains.txt
+
+# Strict systemd hardening (nexum-dnsd itself remains zero-FS-access behind Landlock!)
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/nexum-dnsd
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @module @raw-io @reboot @swap @clock @cpu-emulation @obsolete
+MemoryMax=128M
+TimeoutStartSec=60s

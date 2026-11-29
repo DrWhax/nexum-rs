@@ -2,15 +2,30 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use nexum_dnsd::config::{DEFAULT_DNS_CONFIG_PATH, DnsConfig};
 use nexum_dnsd::control::{bind_control_socket, spawn_control_server};
-use nexum_dnsd::resolver::{DnsEngine, serve_tcp, serve_udp};
+use nexum_dnsd::resolver::{DnsEngine, parse_blocklist_str, serve_tcp, serve_udp};
 use nexum_dnsd::sandbox::{
     SeccompProfile, apply_landlock, apply_seccomp, harden_process_dumpable,
 };
+use std::collections::HashSet;
+use std::io::Write;
 use std::os::fd::FromRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::net::{TcpListener, UdpSocket};
 use tracing::{info, warn};
+
+const PROTECTED_INFRA_DOMAINS: &[&str] = &[
+    "dns.quad9.net.",
+    "cloudflare-dns.com.",
+    "time.cloudflare.com.",
+    "nts.netnod.se.",
+    "ntppool1.time.nl.",
+    "ptbtime1.ptb.de.",
+    "github.com.",
+    "raw.githubusercontent.com.",
+    "archlinux.org.",
+    "tailscale.com.",
+];
 
 #[derive(Parser, Debug)]
 #[command(
@@ -22,6 +37,18 @@ struct Args {
     #[arg(long, default_value = DEFAULT_DNS_CONFIG_PATH)]
     config: PathBuf,
 
+    /// Offline blocklist validator/sanitizer mode: parse & validate raw downloaded list and exit
+    #[arg(long)]
+    validate_blocklist: Option<PathBuf>,
+
+    /// Output path for atomically written sanitized blocklist (used with --validate-blocklist)
+    #[arg(long)]
+    write_sanitized: Option<PathBuf>,
+
+    /// Minimum valid domain count required by --validate-blocklist (guards against truncated fetches)
+    #[arg(long, default_value_t = 100)]
+    min_entries: usize,
+
     /// Skip Landlock/Seccomp (only for debugging; never use in production)
     #[arg(long)]
     no_sandbox: bool,
@@ -29,6 +56,59 @@ struct Args {
     /// Verbose logging
     #[arg(short, long, action = clap::ArgAction::Count)]
     verbose: u8,
+}
+
+fn run_validate_blocklist(input: &Path, output: Option<&Path>, min_entries: usize) -> Result<()> {
+    let raw = std::fs::read_to_string(input)
+        .with_context(|| format!("Failed reading blocklist input {}", input.display()))?;
+    let mut set = HashSet::new();
+    parse_blocklist_str(&raw, &mut set);
+    for protected in PROTECTED_INFRA_DOMAINS {
+        set.remove(*protected);
+    }
+    if set.len() < min_entries {
+        bail!(
+            "Sanitized blocklist has only {} valid domains (minimum required: {min_entries}); aborting update",
+            set.len()
+        );
+    }
+    let mut sorted: Vec<String> = set
+        .into_iter()
+        .map(|d| d.trim_end_matches('.').to_string())
+        .collect();
+    sorted.sort_unstable();
+
+    if let Some(out_path) = output {
+        let tmp_path = out_path.with_extension(format!("tmp.{}", std::process::id()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o644).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = opts
+            .open(&tmp_path)
+            .with_context(|| format!("Failed creating temp blocklist {}", tmp_path.display()))?;
+        writeln!(f, "# Sanitized by nexum-dnsd --validate-blocklist ({} domains)", sorted.len())?;
+        for dom in &sorted {
+            writeln!(f, "{dom}")?;
+        }
+        f.sync_all()?;
+        drop(f);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o644));
+        }
+        std::fs::rename(&tmp_path, out_path).with_context(|| {
+            format!("Failed atomically swapping blocklist {}", out_path.display())
+        })?;
+        println!("Wrote {} validated domains to {}", sorted.len(), out_path.display());
+    } else {
+        println!("Validated {} domains from {}", sorted.len(), input.display());
+    }
+    Ok(())
 }
 
 /// Adopt systemd socket-activated UDP + TCP FDs (`LISTEN_FDS` starting at FD 3)
@@ -85,6 +165,10 @@ fn adopt_systemd_sockets() -> Result<(Option<std::net::UdpSocket>, Option<std::n
 fn main() -> Result<()> {
     harden_process_dumpable();
     let args = Args::parse();
+
+    if let Some(input) = &args.validate_blocklist {
+        return run_validate_blocklist(input, args.write_sanitized.as_deref(), args.min_entries);
+    }
 
     let default_level = match args.verbose {
         0 => "info",

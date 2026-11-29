@@ -72,6 +72,7 @@ pub const MISSED_BEACONS_NOTIFICATION: u8 = 0xa2;
 const SCAN_ITERATION_COMPLETE_UMAC: u8 = 0xb5;
 pub const BA_NOTIF: u8 = 0xc5;
 const MCC_UPDATE_CMD: u8 = 0xc8;
+const MCAST_FILTER_CMD: u8 = 0xd0;
 
 // Context management constants (`fw/api/context.h`)
 const FW_CTXT_ACTION_ADD: u32 = 1;
@@ -525,6 +526,18 @@ struct IwlMacCtxCmd {
     ac: [IwlAcQos; 5],
     sta: IwlMacDataSta,
     union_pad: u32,
+}
+
+/// `struct iwl_mcast_filter_cmd` (`MCAST_FILTER_CMD = 0xd0`, 12 bytes packed)
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct IwlMcastFilterCmd {
+    filter_own: u8,
+    port_id: u8,
+    count: u8,
+    pass_all: u8,
+    bssid: [u8; 6],
+    reserved: [u8; 2],
 }
 
 /// `struct iwl_binding_cmd` (API v2, 28 bytes packed)
@@ -1270,6 +1283,22 @@ impl<'a> MvmClient<'a> {
         Ok(())
     }
 
+    /// Configure AX201 firmware multicast RX filter (`MCAST_FILTER_CMD`, `0xd0`) to pass all
+    /// multicast groups (IPv6 RA `33:33:00:00:00:01`, NDP `33:33:ff:*`, mDNS) while filtering our own reflections.
+    pub fn set_mcast_filter_pass_all(&mut self, bssid: [u8; 6]) -> Result<()> {
+        let cmd = IwlMcastFilterCmd {
+            filter_own: 1,
+            port_id: 0,
+            count: 0,
+            pass_all: 1,
+            bssid,
+            reserved: [0; 2],
+        };
+        self.send_cmd_sync(LONG_GROUP, MCAST_FILTER_CMD, 0, as_bytes(&cmd), Duration::from_secs(3))?;
+        info!("Enabled AX201 multicast RX filter (MCAST_FILTER_CMD pass_all=1 for IPv6 RA/NDP)");
+        Ok(())
+    }
+
     /// Bind MAC 0 to PHY 0 on Binding 0 (`BINDING_CONTEXT_CMD` v2, matching CDB `lmac_id`).
     pub fn add_binding_context(&mut self, is_5ghz: bool) -> Result<()> {
         let lmac_id: u32 = if is_5ghz { 0 } else { 1 };
@@ -1787,6 +1816,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<IwlAcQos>(), 8);
         assert_eq!(std::mem::size_of::<IwlMacDataSta>(), 44);
         assert_eq!(std::mem::size_of::<IwlMacCtxCmd>(), 148);
+        assert_eq!(std::mem::size_of::<IwlMcastFilterCmd>(), 12);
         assert_eq!(std::mem::size_of::<IwlBindingCmdV2>(), 28);
         assert_eq!(std::mem::size_of::<IwlTimeQuotaDataV2>(), 16);
         assert_eq!(std::mem::size_of::<IwlTimeQuotaCmdV2>(), 64);

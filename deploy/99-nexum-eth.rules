@@ -1,4 +1,7 @@
-# Grant unprivileged `nexum-eth` group access to Realtek RTL8153 (`0bda:8153`) USB-C Gigabit Ethernet
+# Grant unprivileged `nexum-eth` group access to USB CDC-NCM / CDC-ECM Ethernet adapters
+# (e.g. Realtek RTL8153 0bda:8153, RTL8156B 0bda:8156, or any standard USB CDC-NCM/ECM dongle)
 # and automatically start `nexum-eth.service` on hotplug!
 # Install to: /etc/udev/rules.d/99-nexum-eth.rules
 SUBSYSTEM=="usb", ATTR{idVendor}=="0bda", ATTR{idProduct}=="8153", GROUP="nexum-eth", MODE="0660", TAG+="systemd", ENV{SYSTEMD_WANTS}="nexum-eth.service"
+SUBSYSTEM=="usb", ATTR{idVendor}=="0bda", ATTR{idProduct}=="8156", GROUP="nexum-eth", MODE="0660", TAG+="systemd", ENV{SYSTEMD_WANTS}="nexum-eth.service"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{bDeviceClass}=="02", GROUP="nexum-eth", MODE="0660", TAG+="systemd", ENV{SYSTEMD_WANTS}="nexum-eth.service"

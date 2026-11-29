@@ -1,9 +1,9 @@
-//! `nexum-eth` — Hardened 100% pure-Rust userspace USB CDC-ECM Gigabit Ethernet driver.
+//! `nexum-eth` — Hardened 100% pure-Rust userspace USB CDC-NCM / CDC-ECM Ethernet driver.
 //!
-//! Drives Realtek RTL8153 (`0bda:8153`) and any standard USB CDC-ECM Ethernet adapter directly
-//! over Linux `usbfs` (`nusb`) -> persistent TAP (`eth-rs0`) with ZERO `r8152`/`cdc_ether`/`usbnet`
-//! kernel modules, ZERO Linux capabilities (`CapEff=0`), in-process Landlock LSM, and strict
-//! x86_64 Seccomp-BPF (`EthUsb`).
+//! Drives Realtek RTL8153 / RTL8156B and any standard USB CDC-NCM 1.0 or CDC-ECM Ethernet adapter
+//! directly over Linux `usbfs` (`nusb`) -> persistent TAP (`eth-rs0`) with ZERO
+//! `r8152`/`cdc_ether`/`cdc_ncm`/`usbnet` kernel modules, ZERO Linux capabilities (`CapEff=0`),
+//! in-process Landlock LSM, and strict x86_64 Seccomp-BPF (`EthUsb`).
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -12,6 +12,10 @@ use nexum_eth::cdc_ecm::{
     CDC_SUBCLASS_ECM, CdcNotification, EcmFuncInfo, apply_cdc_cs_descriptor,
     compute_bulk_rx_buf_len, format_mac, needs_tx_zlp, parse_cdc_notification,
     parse_ecm_mac_string,
+};
+use nexum_eth::cdc_ncm::{
+    CDC_REQ_GET_NTB_PARAMETERS, CDC_REQ_SET_NTB_INPUT_SIZE, CDC_SUBCLASS_NCM, NtbParameters,
+    pack_ntb16, unpack_ntb16,
 };
 use nexum_eth::control::{
     DEFAULT_ETH_CONTROL_SOCKET, EthRuntimeMetrics, bind_control_socket, spawn_control_server,
@@ -23,7 +27,8 @@ use nexum_sandbox::{
 use nusb::descriptors::TransferType;
 use nusb::descriptors::language_id::US_ENGLISH;
 use nusb::transfer::{
-    Buffer, Bulk, ControlOut, ControlType, Direction, In, Interrupt, Out, Recipient, TransferError,
+    Buffer, Bulk, ControlIn, ControlOut, ControlType, Direction, In, Interrupt, Out, Recipient,
+    TransferError,
 };
 use nusb::{Device, DeviceInfo, Endpoint};
 use std::io;
@@ -98,7 +103,23 @@ fn format_usb_port(dev: &DeviceInfo) -> String {
     }
 }
 
-struct EcmConfigLayout {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EthProtocol {
+    Ncm,
+    Ecm,
+}
+
+impl EthProtocol {
+    fn as_str(self) -> &'static str {
+        match self {
+            EthProtocol::Ncm => "CDC-NCM",
+            EthProtocol::Ecm => "CDC-ECM",
+        }
+    }
+}
+
+struct CdcConfigLayout {
+    protocol: EthProtocol,
     config_value: u8,
     comm_iface: u8,
     data_iface: u8,
@@ -109,18 +130,36 @@ struct EcmConfigLayout {
     func_info: EcmFuncInfo,
 }
 
-/// Inspect all USB configurations of `device` and locate a standard CDC-ECM configuration
-/// (`Interface Class 0x02 / SubClass 0x06` + `CDC Data 0x0A` alternate setting with Bulk IN+OUT).
-fn find_cdc_ecm_layout(device: &Device) -> Option<EcmConfigLayout> {
+/// Inspect all USB configurations of `device` and locate a standard CDC-NCM (`0x02/0x0D`) or
+/// CDC-ECM (`0x02/0x06`) Ethernet configuration + `CDC Data 0x0A` alternate setting with Bulk IN+OUT.
+/// Prefers CDC-NCM (NTB16 multi-frame aggregation) when both are offered.
+fn find_cdc_layout(device: &Device) -> Option<CdcConfigLayout> {
+    let mut fallback_ecm: Option<CdcConfigLayout> = None;
+
     for cfg in device.configurations() {
         let mut comm_iface: Option<u8> = None;
+        let mut protocol: Option<EthProtocol> = None;
         let mut ep_intr_in: Option<u8> = None;
         let mut func_info = EcmFuncInfo::default();
 
         for iface in cfg.interfaces() {
             for alt in iface.alt_settings() {
-                if alt.class() == CDC_CLASS_COMM && alt.subclass() == CDC_SUBCLASS_ECM {
+                if alt.class() == CDC_CLASS_COMM
+                    && (alt.subclass() == CDC_SUBCLASS_NCM || alt.subclass() == CDC_SUBCLASS_ECM)
+                {
+                    let proto = if alt.subclass() == CDC_SUBCLASS_NCM {
+                        EthProtocol::Ncm
+                    } else {
+                        EthProtocol::Ecm
+                    };
+                    // Prefer NCM if multiple comm interfaces exist in the same configuration
+                    if protocol == Some(EthProtocol::Ncm) && proto == EthProtocol::Ecm {
+                        continue;
+                    }
+                    protocol = Some(proto);
                     comm_iface = Some(alt.interface_number());
+                    func_info = EcmFuncInfo::default();
+                    ep_intr_in = None;
                     for desc in alt.descriptors() {
                         apply_cdc_cs_descriptor(desc.as_bytes(), &mut func_info);
                     }
@@ -135,7 +174,7 @@ fn find_cdc_ecm_layout(device: &Device) -> Option<EcmConfigLayout> {
             }
         }
 
-        let Some(master_if) = comm_iface else {
+        let (Some(proto), Some(master_if)) = (protocol, comm_iface) else {
             continue;
         };
 
@@ -175,7 +214,8 @@ fn find_cdc_ecm_layout(device: &Device) -> Option<EcmConfigLayout> {
         if let (Some(ep_intr), Some((data_if, data_alt, ep_in, ep_out))) =
             (ep_intr_in, found_data)
         {
-            return Some(EcmConfigLayout {
+            let layout = CdcConfigLayout {
+                protocol: proto,
                 config_value: cfg.configuration_value(),
                 comm_iface: master_if,
                 data_iface: data_if,
@@ -184,15 +224,21 @@ fn find_cdc_ecm_layout(device: &Device) -> Option<EcmConfigLayout> {
                 ep_bulk_in: ep_in,
                 ep_bulk_out: ep_out,
                 func_info,
-            });
+            };
+            if proto == EthProtocol::Ncm {
+                return Some(layout);
+            }
+            if fallback_ecm.is_none() {
+                fallback_ecm = Some(layout);
+            }
         }
     }
-    None
+    fallback_ecm
 }
 
-async fn find_and_open_ecm_device(
+async fn find_and_open_cdc_device(
     args: &Args,
-) -> Result<(DeviceInfo, Device, EcmConfigLayout)> {
+) -> Result<(DeviceInfo, Device, CdcConfigLayout)> {
     let devices: Vec<DeviceInfo> = nusb::list_devices()
         .await
         .context("Failed enumerating USB devices")?
@@ -214,25 +260,26 @@ async fn find_and_open_ecm_device(
         {
             continue;
         }
-        // Only try opening candidate devices matching VID/PID or Communications/Vendor class
-        let maybe_ecm = args.vid.is_some()
+        // Only try opening candidate devices matching VID/PID or Communications/Composite class
+        let maybe_cdc = args.vid.is_some()
             || info.class() == CDC_CLASS_COMM
             || info.class() == 0x00
             || info.interfaces().any(|i| {
-                i.class() == CDC_CLASS_COMM && i.subclass() == CDC_SUBCLASS_ECM
+                i.class() == CDC_CLASS_COMM
+                    && (i.subclass() == CDC_SUBCLASS_NCM || i.subclass() == CDC_SUBCLASS_ECM)
             });
-        if !maybe_ecm {
+        if !maybe_cdc {
             continue;
         }
         let Ok(dev) = info.open().await else {
             continue;
         };
-        if let Some(layout) = find_cdc_ecm_layout(&dev) {
+        if let Some(layout) = find_cdc_layout(&dev) {
             return Ok((info, dev, layout));
         }
     }
     bail!(
-        "No accessible USB CDC-ECM Ethernet adapter found (vid={:?}, pid={:?}, port={:?})",
+        "No accessible USB CDC-NCM/ECM Ethernet adapter found (vid={:?}, pid={:?}, port={:?})",
         args.vid.map(|v| format!("0x{v:04x}")),
         args.pid.map(|p| format!("0x{p:04x}")),
         args.usb_port
@@ -256,15 +303,17 @@ async fn main() -> Result<()> {
         .with_target(false)
         .init();
 
-    let (dev_info, device, layout) = find_and_open_ecm_device(&args).await?;
+    let (dev_info, device, layout) = find_and_open_cdc_device(&args).await?;
     let port_id = format_usb_port(&dev_info);
     let vid_pid = format!("{:04x}:{:04x}", dev_info.vendor_id(), dev_info.product_id());
+    let proto_name = layout.protocol.as_str();
     let product = dev_info
         .product_string()
-        .unwrap_or("USB CDC-ECM Ethernet")
+        .unwrap_or("USB CDC Ethernet")
         .to_string();
 
     info!(
+        protocol = proto_name,
         port = %port_id,
         vid_pid = %vid_pid,
         product = %product,
@@ -273,10 +322,10 @@ async fn main() -> Result<()> {
         data_if = layout.data_iface,
         data_alt = layout.data_alt,
         mss = layout.func_info.max_segment_size,
-        "Found USB CDC-ECM Gigabit Ethernet adapter"
+        "Found USB Ethernet adapter"
     );
 
-    // Select CDC-ECM configuration (e.g. Configuration 2 on Realtek RTL8153)
+    // Select CDC configuration (e.g. Configuration 2 on Realtek RTL8153 / RTL8156B)
     let active_cfg = device
         .active_configuration()
         .ok()
@@ -285,12 +334,13 @@ async fn main() -> Result<()> {
         info!(
             from = ?active_cfg,
             to = layout.config_value,
-            "Switching USB device to CDC-ECM configuration"
+            protocol = proto_name,
+            "Switching USB device to CDC Ethernet configuration"
         );
         device
             .set_configuration(layout.config_value)
             .await
-            .context("USB set_configuration(CDC-ECM) failed")?;
+            .context("USB set_configuration(CDC) failed")?;
     }
 
     // Read hardware MAC from CDC Ethernet Functional Descriptor `iMacAddress` string
@@ -298,10 +348,10 @@ async fn main() -> Result<()> {
         let s = device
             .get_string_descriptor(idx, US_ENGLISH, CTRL_TIMEOUT)
             .await
-            .with_context(|| format!("Failed reading CDC-ECM MAC string descriptor {idx}"))?;
+            .with_context(|| format!("Failed reading CDC MAC string descriptor {idx}"))?;
         parse_ecm_mac_string(&s)?
     } else {
-        bail!("CDC-ECM adapter missing iMacAddress descriptor");
+        bail!("CDC Ethernet adapter missing iMacAddress descriptor");
     };
     let mac_str = format_mac(mac);
 
@@ -313,12 +363,61 @@ async fn main() -> Result<()> {
         .detach_and_claim_interface(layout.data_iface)
         .await
         .with_context(|| format!("Failed claiming CDC Data interface {}", layout.data_iface))?;
+
+    // Negotiate CDC-NCM NTB16 parameters BEFORE enabling data alt setting (per USB NCM 1.0 §7.1)
+    let ntb_params = if layout.protocol == EthProtocol::Ncm {
+        let raw_params = comm_iface
+            .control_in(
+                ControlIn {
+                    control_type: ControlType::Class,
+                    recipient: Recipient::Interface,
+                    request: CDC_REQ_GET_NTB_PARAMETERS,
+                    value: 0,
+                    index: layout.comm_iface as u16,
+                    length: 28,
+                },
+                CTRL_TIMEOUT,
+            )
+            .await
+            .context("CDC-NCM GET_NTB_PARAMETERS failed")?;
+        let params = NtbParameters::parse(&raw_params)?;
+        info!(
+            ntb_in_max = params.ntb_in_max_size,
+            ntb_out_max = params.ntb_out_max_size,
+            out_max_datagrams = params.ntb_out_max_datagrams,
+            out_divisor = params.ndp_out_divisor,
+            out_rem = params.ndp_out_payload_remainder,
+            out_align = params.ndp_out_alignment,
+            "Negotiated USB CDC-NCM 1.0 NTB16 parameters"
+        );
+        let in_size_le = params.ntb_in_max_size.to_le_bytes();
+        if let Err(e) = comm_iface
+            .control_out(
+                ControlOut {
+                    control_type: ControlType::Class,
+                    recipient: Recipient::Interface,
+                    request: CDC_REQ_SET_NTB_INPUT_SIZE,
+                    value: 0,
+                    index: layout.comm_iface as u16,
+                    data: &in_size_le,
+                },
+                CTRL_TIMEOUT,
+            )
+            .await
+        {
+            warn!(err = %e, "CDC-NCM SET_NTB_INPUT_SIZE returned warning (continuing)");
+        }
+        Some(params)
+    } else {
+        None
+    };
+
     data_iface
         .set_alt_setting(layout.data_alt)
         .await
         .with_context(|| format!("Failed setting CDC Data alt setting {}", layout.data_alt))?;
 
-    // Enable Directed + Broadcast + All-Multicast RX filter (required by CDC-ECM spec for ARP/DHCP/IPv6 NDP)
+    // Enable Directed + Broadcast + All-Multicast RX filter (required for ARP/DHCP/IPv6 NDP)
     if let Err(e) = comm_iface
         .control_out(
             ControlOut {
@@ -349,7 +448,10 @@ async fn main() -> Result<()> {
     let intr_mps = intr_in.max_packet_size().max(16);
     let bulk_in_mps = bulk_in.max_packet_size().max(64);
     let bulk_out_mps = bulk_out.max_packet_size().max(64);
-    let rx_buf_len = compute_bulk_rx_buf_len(layout.func_info.max_segment_size, bulk_in_mps);
+    let rx_buf_len = match ntb_params {
+        Some(p) => (p.ntb_in_max_size as usize).max(bulk_in_mps),
+        None => compute_bulk_rx_buf_len(layout.func_info.max_segment_size, bulk_in_mps),
+    };
 
     let tap = TapDevice::open(&args.tap)?;
     let _ = tap.set_carrier(false);
@@ -366,6 +468,7 @@ async fn main() -> Result<()> {
         usb_port: port_id.clone(),
         vid_pid: vid_pid.clone(),
         product: product.clone(),
+        protocol: proto_name.to_string(),
         started_at: Instant::now(),
         link_up: AtomicBool::new(false),
         speed_mbps: std::sync::atomic::AtomicU32::new(0),
@@ -401,12 +504,13 @@ async fn main() -> Result<()> {
     let ctrl_task = spawn_control_server(std_ctrl, args.control_uid, Arc::clone(&metrics))?;
 
     info!(
+        protocol = proto_name,
         tap = tap_async.get_ref().name(),
         mac = %mac_str,
         bulk_in_mps,
         bulk_out_mps,
         rx_buf_len,
-        "nexum-eth ready (100% pure-Rust USB CDC-ECM Gigabit Ethernet — zero r8152/cdc_ether)"
+        "nexum-eth ready (100% pure-Rust USB Ethernet — zero r8152/cdc_ether/cdc_ncm)"
     );
 
     let (disconnect_tx, mut disconnect_rx) = tokio::sync::mpsc::channel::<&'static str>(4);
@@ -432,7 +536,7 @@ async fn main() -> Result<()> {
                                     info!(
                                         tap = intr_tap.get_ref().name(),
                                         carrier_up = connected,
-                                        "USB CDC-ECM link state changed"
+                                        "USB CDC Ethernet link state changed"
                                     );
                                 }
                                 if let Err(e) = intr_tap.get_ref().set_carrier(connected) {
@@ -446,7 +550,7 @@ async fn main() -> Result<()> {
                                     info!(
                                         dl_mbps = mbps,
                                         ul_mbps = ul_bps / 1_000_000,
-                                        "USB CDC-ECM negotiated link speed"
+                                        "USB CDC Ethernet negotiated link speed"
                                     );
                                 }
                             }
@@ -462,7 +566,7 @@ async fn main() -> Result<()> {
                 }
                 Err(TransferError::Cancelled) => return,
                 Err(e) => {
-                    debug!(err = ?e, "CDC-ECM Interrupt IN error; resubmitting");
+                    debug!(err = ?e, "CDC Interrupt IN error; resubmitting");
                     let mut buf = comp.buffer;
                     buf.clear();
                     intr_in.submit(buf);
@@ -471,10 +575,11 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Task 2: USB Bulk IN -> TAP eth-rs0 (16 pipelined SuperSpeed URBs)
+    // Task 2: USB Bulk IN -> TAP eth-rs0 (16 pipelined SuperSpeed URBs; single-frame ECM or multi-frame NTB16 NCM)
     let rx_tap = Arc::clone(&tap_async);
     let rx_metrics = Arc::clone(&metrics);
     let rx_disc = disconnect_tx.clone();
+    let rx_is_ncm = ntb_params.is_some();
     let rx_task = tokio::spawn(async move {
         for _ in 0..BULK_IN_QUEUE_DEPTH {
             let buf = bulk_in.allocate(rx_buf_len);
@@ -485,8 +590,22 @@ async fn main() -> Result<()> {
             match comp.status {
                 Ok(()) => {
                     let data = &comp.buffer[..];
-                    if (14..=1522).contains(&data.len()) {
-                        trace!(len = data.len(), "USB -> TAP Ethernet frame");
+                    if rx_is_ncm {
+                        let frames = unpack_ntb16(data);
+                        if !frames.is_empty() && !rx_metrics.link_up.swap(true, Ordering::Relaxed) {
+                            let _ = rx_tap.get_ref().set_carrier(true);
+                        }
+                        for frame in frames {
+                            trace!(len = frame.len(), "USB NCM NTB16 -> TAP Ethernet frame");
+                            if rx_tap.get_ref().write_frame(frame).is_ok() {
+                                rx_metrics.rx_frames.fetch_add(1, Ordering::Relaxed);
+                                rx_metrics
+                                    .rx_bytes
+                                    .fetch_add(frame.len() as u64, Ordering::Relaxed);
+                            }
+                        }
+                    } else if (14..=1522).contains(&data.len()) {
+                        trace!(len = data.len(), "USB ECM -> TAP Ethernet frame");
                         // If dongle delivered traffic before an interrupt notification arrived, ensure carrier UP
                         if !rx_metrics.link_up.swap(true, Ordering::Relaxed) {
                             let _ = rx_tap.get_ref().set_carrier(true);
@@ -508,7 +627,7 @@ async fn main() -> Result<()> {
                 }
                 Err(TransferError::Cancelled) => return,
                 Err(e) => {
-                    debug!(err = ?e, "CDC-ECM Bulk IN error; resubmitting");
+                    debug!(err = ?e, "CDC Bulk IN error; resubmitting");
                     let mut buf = comp.buffer;
                     buf.clear();
                     bulk_in.submit(buf);
@@ -517,15 +636,24 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Task 3: TAP eth-rs0 -> USB Bulk OUT (pipelined SuperSpeed URBs + ZLP framing)
+    // Task 3: TAP eth-rs0 -> USB Bulk OUT (pipelined SuperSpeed URBs + ZLP framing; NTB16 batching for NCM)
     let tx_tap = Arc::clone(&tap_async);
     let tx_metrics = Arc::clone(&metrics);
     let tx_disc = disconnect_tx.clone();
     let tx_task = tokio::spawn(async move {
         let mut frame_buf = [0u8; 2048];
+        let tx_buf_cap = ntb_params
+            .map(|p| (p.ntb_out_max_size as usize).max(2048))
+            .unwrap_or(2048);
         let mut free_bufs: Vec<Buffer> = (0..BULK_OUT_QUEUE_DEPTH)
-            .map(|_| Buffer::new(2048))
+            .map(|_| Buffer::new(tx_buf_cap))
             .collect();
+        let mut tx_seq: u16 = 0;
+        let mut batch: Vec<Vec<u8>> = Vec::with_capacity(
+            ntb_params
+                .map(|p| p.ntb_out_max_datagrams as usize)
+                .unwrap_or(1),
+        );
 
         loop {
             // Reap any completed TX URBs non-blockingly first
@@ -537,7 +665,7 @@ async fn main() -> Result<()> {
                             let _ = tx_disc.try_send("USB device disconnected (bulk OUT)");
                             return;
                         }
-                        if c.buffer.capacity() >= 2048 && free_bufs.len() < BULK_OUT_QUEUE_DEPTH {
+                        if c.buffer.capacity() >= tx_buf_cap && free_bufs.len() < BULK_OUT_QUEUE_DEPTH {
                             let mut b = c.buffer;
                             b.clear();
                             free_bufs.push(b);
@@ -554,7 +682,7 @@ async fn main() -> Result<()> {
                     let _ = tx_disc.try_send("USB device disconnected (bulk OUT)");
                     return;
                 }
-                if comp.buffer.capacity() >= 2048 && free_bufs.len() < BULK_OUT_QUEUE_DEPTH {
+                if comp.buffer.capacity() >= tx_buf_cap && free_bufs.len() < BULK_OUT_QUEUE_DEPTH {
                     let mut b = comp.buffer;
                     b.clear();
                     free_bufs.push(b);
@@ -567,35 +695,124 @@ async fn main() -> Result<()> {
                 Err(_) => return,
             };
 
-            loop {
-                if bulk_out.pending() >= BULK_OUT_QUEUE_DEPTH {
-                    break;
-                }
-                match tx_tap.get_ref().read_frame(&mut frame_buf) {
-                    Ok(n) if (14..=1522).contains(&n) => {
-                        let mut usb_buf = free_bufs
-                            .pop()
-                            .unwrap_or_else(|| Buffer::new(2048));
-                        usb_buf.clear();
-                        usb_buf.extend_from_slice(&frame_buf[..n]);
-                        bulk_out.submit(usb_buf);
-                        if needs_tx_zlp(n, bulk_out_mps) {
-                            bulk_out.submit(Buffer::new(0));
+            if let Some(params) = ntb_params {
+                // CDC-NCM multi-frame NTB16 TX batching loop
+                let max_dg = params.ntb_out_max_datagrams as usize;
+                let max_ntb = params.ntb_out_max_size as usize;
+                let align_slack = (params.ndp_out_divisor as usize).max(4);
+                let header_slack = 12 + (params.ndp_out_alignment as usize).max(4) + 12 + max_dg * 4;
+
+                loop {
+                    if bulk_out.pending() >= BULK_OUT_QUEUE_DEPTH {
+                        break;
+                    }
+                    batch.clear();
+                    let mut est_bytes = header_slack;
+                    let mut batch_payload_bytes: u64 = 0;
+                    let mut hit_would_block = false;
+
+                    while batch.len() < max_dg {
+                        match tx_tap.get_ref().read_frame(&mut frame_buf) {
+                            Ok(n) if (14..=1522).contains(&n) => {
+                                let frame_cost = n + align_slack;
+                                if !batch.is_empty() && est_bytes + frame_cost > max_ntb {
+                                    // Flush current NTB16 first, then start next batch with this frame
+                                    let slices: Vec<&[u8]> = batch.iter().map(|v| v.as_slice()).collect();
+                                    if let Ok(ntb) = pack_ntb16(&slices, tx_seq, &params) {
+                                        tx_seq = tx_seq.wrapping_add(1);
+                                        let mut usb_buf = free_bufs
+                                            .pop()
+                                            .unwrap_or_else(|| Buffer::new(tx_buf_cap));
+                                        usb_buf.clear();
+                                        usb_buf.extend_from_slice(&ntb);
+                                        let ntb_len = ntb.len();
+                                        bulk_out.submit(usb_buf);
+                                        if ntb_len < max_ntb && needs_tx_zlp(ntb_len, bulk_out_mps) {
+                                            bulk_out.submit(Buffer::new(0));
+                                        }
+                                        tx_metrics.tx_frames.fetch_add(batch.len() as u64, Ordering::Relaxed);
+                                        tx_metrics.tx_bytes.fetch_add(batch_payload_bytes, Ordering::Relaxed);
+                                    }
+                                    batch.clear();
+                                    est_bytes = header_slack;
+                                    batch_payload_bytes = 0;
+                                }
+                                batch.push(frame_buf[..n].to_vec());
+                                est_bytes += frame_cost;
+                                batch_payload_bytes += n as u64;
+                            }
+                            Ok(_) => {
+                                tx_metrics.tx_drops.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                guard.clear_ready();
+                                hit_would_block = true;
+                                break;
+                            }
+                            Err(e) => {
+                                warn!(err = %e, "TAP read error on eth-rs0");
+                                guard.clear_ready();
+                                hit_would_block = true;
+                                break;
+                            }
                         }
-                        tx_metrics.tx_frames.fetch_add(1, Ordering::Relaxed);
-                        tx_metrics.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
                     }
-                    Ok(_) => {
-                        tx_metrics.tx_drops.fetch_add(1, Ordering::Relaxed);
+
+                    if !batch.is_empty() {
+                        let slices: Vec<&[u8]> = batch.iter().map(|v| v.as_slice()).collect();
+                        if let Ok(ntb) = pack_ntb16(&slices, tx_seq, &params) {
+                            tx_seq = tx_seq.wrapping_add(1);
+                            let mut usb_buf = free_bufs
+                                .pop()
+                                .unwrap_or_else(|| Buffer::new(tx_buf_cap));
+                            usb_buf.clear();
+                            usb_buf.extend_from_slice(&ntb);
+                            let ntb_len = ntb.len();
+                            bulk_out.submit(usb_buf);
+                            if ntb_len < max_ntb && needs_tx_zlp(ntb_len, bulk_out_mps) {
+                                bulk_out.submit(Buffer::new(0));
+                            }
+                            tx_metrics.tx_frames.fetch_add(batch.len() as u64, Ordering::Relaxed);
+                            tx_metrics.tx_bytes.fetch_add(batch_payload_bytes, Ordering::Relaxed);
+                        }
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        guard.clear_ready();
+
+                    if hit_would_block {
                         break;
                     }
-                    Err(e) => {
-                        warn!(err = %e, "TAP read error on eth-rs0");
-                        guard.clear_ready();
+                }
+            } else {
+                // CDC-ECM single-frame TX path
+                loop {
+                    if bulk_out.pending() >= BULK_OUT_QUEUE_DEPTH {
                         break;
+                    }
+                    match tx_tap.get_ref().read_frame(&mut frame_buf) {
+                        Ok(n) if (14..=1522).contains(&n) => {
+                            let mut usb_buf = free_bufs
+                                .pop()
+                                .unwrap_or_else(|| Buffer::new(tx_buf_cap));
+                            usb_buf.clear();
+                            usb_buf.extend_from_slice(&frame_buf[..n]);
+                            bulk_out.submit(usb_buf);
+                            if needs_tx_zlp(n, bulk_out_mps) {
+                                bulk_out.submit(Buffer::new(0));
+                            }
+                            tx_metrics.tx_frames.fetch_add(1, Ordering::Relaxed);
+                            tx_metrics.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                        }
+                        Ok(_) => {
+                            tx_metrics.tx_drops.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            guard.clear_ready();
+                            break;
+                        }
+                        Err(e) => {
+                            warn!(err = %e, "TAP read error on eth-rs0");
+                            guard.clear_ready();
+                            break;
+                        }
                     }
                 }
             }

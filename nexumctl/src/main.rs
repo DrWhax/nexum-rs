@@ -4,6 +4,7 @@
 //! `SO_PEERCRED`-authenticated Unix domain sockets (zero root required for authorized desktop UID).
 
 mod init;
+mod top;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -45,6 +46,15 @@ struct Cli {
 enum TopCmd {
     /// Show unified status across Wi-Fi, Bluetooth, L3 Network, and Encrypted DNS
     Status,
+    /// Live real-time terminal dashboard (`ratatui`) for Wi-Fi, USB Ethernet, Bluetooth, L3, DNS & NTS
+    Top {
+        /// Refresh interval in milliseconds (default 1000ms)
+        #[arg(long, default_value_t = 1000)]
+        interval_ms: u64,
+        /// Render a single plain-text snapshot to stdout and exit (useful over non-TTY pipes)
+        #[arg(long)]
+        once: bool,
+    },
     /// Interactive setup wizard: auto-detect hardware & generate tailored configs/units for this machine
     Init {
         /// Output directory for generated host-specific configs, rules, and systemd units
@@ -264,8 +274,13 @@ fn print_eth(e: &EthDaemonStatus) {
     } else {
         "NO CARRIER".into()
     };
+    let proto = if e.protocol.is_empty() {
+        "CDC-ECM"
+    } else {
+        e.protocol.as_str()
+    };
     println!(
-        "USB Ethernet: {link}  tap={}  mac={}  usb={} ({})  rx={}  tx={}  sandbox=Landlock v{} / Seccomp={}",
+        "USB Ethernet: {link}  [{proto}]  tap={}  mac={}  usb={} ({})  rx={}  tx={}  sandbox=Landlock v{} / Seccomp={}",
         e.tap_iface,
         e.mac_addr,
         e.usb_port,
@@ -389,6 +404,9 @@ fn main() -> Result<()> {
                     None => println!("Encrypted DNS: OFFLINE"),
                 }
             }
+        }
+        TopCmd::Top { interval_ms, once } => {
+            top::run_top(interval_ms, once)?;
         }
         TopCmd::Init {
             output_dir,

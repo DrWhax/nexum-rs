@@ -27,6 +27,7 @@ fi
 sudo install -d -m 0755 /usr/local/libexec
 sudo install -m 0755 "$DEPLOY_DIR/nexum-net-rollback.sh" /usr/local/libexec/nexum-net-rollback.sh
 sudo install -m 0755 "$DEPLOY_DIR/nexum-wifi-prep.sh" /usr/local/libexec/nexum-wifi-prep.sh
+sudo install -m 0755 "$DEPLOY_DIR/nexum-dnsd-blocklist-update.sh" /usr/local/libexec/nexum-dnsd-blocklist-update.sh
 
 echo "[2/7] Creating isolated nexum-net & nexum-dns system accounts..."
 sudo install -m 0644 "$DEPLOY_DIR/nexum-net.sysusers" /etc/sysusers.d/nexum-net.conf
@@ -45,6 +46,8 @@ sudo sysctl --quiet --load /etc/sysctl.d/99-nexum-netd.conf 2>/dev/null || true
 
 sudo install -m 0644 "$DEPLOY_DIR/nexum-dnsd.socket" /etc/systemd/system/nexum-dnsd.socket
 sudo install -m 0644 "$DEPLOY_DIR/nexum-dnsd.service" /etc/systemd/system/nexum-dnsd.service
+sudo install -m 0644 "$DEPLOY_DIR/nexum-dnsd-blocklist-update.service" /etc/systemd/system/nexum-dnsd-blocklist-update.service
+sudo install -m 0644 "$DEPLOY_DIR/nexum-dnsd-blocklist-update.timer" /etc/systemd/system/nexum-dnsd-blocklist-update.timer
 sudo install -m 0644 "$DEPLOY_DIR/nexum-netd.service" /etc/systemd/system/nexum-netd.service
 sudo install -m 0644 "$DEPLOY_DIR/nexum-wifi-prep.service" /etc/systemd/system/nexum-wifi-prep.service
 sudo install -m 0644 "$DEPLOY_DIR/nexum-wifi.service" /etc/systemd/system/nexum-wifi.service
@@ -69,6 +72,7 @@ options edns0 trust-ad
 EOF
 sudo chmod 0644 /etc/resolv.conf
 sudo systemctl enable --now nexum-dnsd.socket nexum-dnsd.service
+sudo systemctl enable --now nexum-dnsd-blocklist-update.timer
 
 echo "[5/7] Switching L3 networking from NetworkManager to privilege-separated nexum-netd..."
 sudo systemctl disable --now NetworkManager.service NetworkManager-wait-online.service 2>/dev/null || true

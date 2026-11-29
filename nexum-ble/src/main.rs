@@ -25,8 +25,8 @@ use uhid::{UhidConfig, UhidDevice};
 use usb_hci::UsbHciTransport;
 use zeroize::Zeroize;
 
-const CONNECTIONS_MAX: usize = 1;
-const L2CAP_CHANNELS_MAX: usize = 3; // Signal + ATT + SMP
+const CONNECTIONS_MAX: usize = 4;
+const L2CAP_CHANNELS_MAX: usize = 12; // (Signal + ATT + SMP) * 4 concurrent BLE HID peripherals
 
 const UUID_HID_SERVICE: u16 = 0x1812;
 const UUID_DIS_SERVICE: u16 = 0x180A;
@@ -115,6 +115,33 @@ fn parse_u16(s: &str) -> Result<u16, String> {
     }
 }
 
+fn default_addr_type() -> String {
+    "random".to_string()
+}
+
+fn default_device_name() -> String {
+    "BLE HID Device (Rust BLE)".to_string()
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+struct BondedHidDevice {
+    /// Bonded peripheral BD_ADDR (`"AA:BB:CC:DD:EE:FF"`).
+    addr: String,
+    /// `"random"` or `"public"`.
+    #[serde(default = "default_addr_type")]
+    addr_type: String,
+    /// Human-readable name registered with Linux `/dev/uhid`.
+    #[serde(default = "default_device_name")]
+    device_name: String,
+    /// Per-device opt-in to allow Keyboard/Keypad/System Control HID usages.
+    /// Defaults to `false` (mouse-only anti-BadUSB enforcement).
+    #[serde(default)]
+    allow_keyboard: bool,
+    /// Per-device TOFU-pinned SHA-256 hex digest of HID Report Map (`0x2A4B`).
+    #[serde(default)]
+    report_map_sha256: Option<String>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct BondStore {
     /// When true, use the controller's native hardware Public BD_ADDR (for BlueZ-shared bonds).
@@ -122,22 +149,120 @@ struct BondStore {
     #[serde(default)]
     use_public_local_addr: bool,
     local_random_addr: [u8; 6],
-    /// Bonded peripheral BD_ADDR (`"AA:BB:CC:DD:EE:FF"`).
+    /// Legacy single-device fields (automatically migrated into `devices[0]` on load).
     #[serde(default)]
     target_addr: Option<String>,
-    /// `"random"` or `"public"`.
     #[serde(default)]
     target_addr_type: Option<String>,
-    /// Human-readable name of the bonded HID peripheral.
     #[serde(default)]
     device_name: Option<String>,
     bonds: Vec<BondInformation>,
-    /// TOFU-pinned SHA-256 hex digest of the peripheral's HID Report Map (`0x2A4B`).
+    /// Legacy single-device TOFU-pinned SHA-256 hex digest of HID Report Map (`0x2A4B`).
     #[serde(default)]
     report_map_sha256: Option<String>,
+    /// Multi-device Travel Mode inventory (up to `CONNECTIONS_MAX` concurrent BLE HID devices).
+    #[serde(default)]
+    devices: Vec<BondedHidDevice>,
 }
 
-/// Non-secret status telemetry written atomically for `nexum-tray`.
+impl BondStore {
+    /// Migrate legacy single-device top-level fields into `self.devices` if needed.
+    fn migrate_legacy(&mut self) {
+        if self.devices.is_empty()
+            && let Some(addr) = self.target_addr.clone()
+        {
+            self.devices.push(BondedHidDevice {
+                addr,
+                addr_type: self
+                    .target_addr_type
+                    .clone()
+                    .unwrap_or_else(default_addr_type),
+                device_name: sanitize_device_name(
+                    self.device_name
+                        .as_deref()
+                        .unwrap_or("ERGO M575 (Rust BLE)"),
+                ),
+                allow_keyboard: false,
+                report_map_sha256: self.report_map_sha256.clone(),
+            });
+        }
+    }
+
+    /// Upsert a peripheral into `self.devices` (preserving existing TOFU pin unless `reset_pin`).
+    fn upsert_device(&mut self, dev: BondedHidDevice, reset_pin: bool) -> Result<()> {
+        if let Some(existing) = self
+            .devices
+            .iter_mut()
+            .find(|d| d.addr.eq_ignore_ascii_case(&dev.addr))
+        {
+            existing.addr_type = dev.addr_type;
+            existing.device_name = dev.device_name;
+            existing.allow_keyboard = existing.allow_keyboard || dev.allow_keyboard;
+            if reset_pin {
+                existing.report_map_sha256 = None;
+            }
+        } else {
+            if self.devices.len() >= CONNECTIONS_MAX {
+                bail!(
+                    "Bond store already has {} devices (max {CONNECTIONS_MAX} concurrent BLE HID devices)",
+                    self.devices.len()
+                );
+            }
+            self.devices.push(dev);
+        }
+        // Keep legacy top-level fields synced to the primary device for backward compatibility
+        if let Some(first) = self.devices.first() {
+            self.target_addr = Some(first.addr.clone());
+            self.target_addr_type = Some(first.addr_type.clone());
+            self.device_name = Some(first.device_name.clone());
+            self.report_map_sha256 = first.report_map_sha256.clone();
+        }
+        Ok(())
+    }
+
+    fn device_pin(&self, addr: &str) -> Option<String> {
+        self.devices
+            .iter()
+            .find(|d| d.addr.eq_ignore_ascii_case(addr))
+            .and_then(|d| d.report_map_sha256.clone())
+    }
+
+    fn set_device_pin(&mut self, addr: &str, hash: String) {
+        if let Some(dev) = self
+            .devices
+            .iter_mut()
+            .find(|d| d.addr.eq_ignore_ascii_case(addr))
+        {
+            dev.report_map_sha256 = Some(hash.clone());
+        }
+        if let Some(first) = self.devices.first()
+            && first.addr.eq_ignore_ascii_case(addr)
+        {
+            self.report_map_sha256 = Some(hash);
+        }
+    }
+
+    fn requires_auth_for(&self, addr: Address) -> bool {
+        self.bonds.iter().any(|b| {
+            b.identity.addr == addr
+                && matches!(b.security_level, SecurityLevel::EncryptedAuthenticated)
+        })
+    }
+}
+
+/// Per-device non-secret status telemetry.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+struct BleDeviceStatus {
+    target_addr: String,
+    device_name: String,
+    mouse_only: bool,
+    state: String,
+    connected: bool,
+    report_map_sha256: Option<String>,
+    reports_forwarded: u64,
+}
+
+/// Non-secret status telemetry written atomically for `nexum-tray` and `nexumctl`.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 struct BleUhidStatus {
     state: String,
@@ -148,6 +273,42 @@ struct BleUhidStatus {
     report_map_sha256: Option<String>,
     connected: bool,
     reports_forwarded: u64,
+    #[serde(default)]
+    devices: Vec<BleDeviceStatus>,
+}
+
+impl BleUhidStatus {
+    fn recompute_summary(&mut self) {
+        let connected_devs: Vec<&BleDeviceStatus> =
+            self.devices.iter().filter(|d| d.connected).collect();
+        self.connected = !connected_devs.is_empty();
+        self.reports_forwarded = self.devices.iter().map(|d| d.reports_forwarded).sum();
+        self.mouse_only = self.devices.iter().all(|d| d.mouse_only);
+        if !connected_devs.is_empty() {
+            self.state = if self.devices.len() > 1 {
+                format!("connected ({}/{})", connected_devs.len(), self.devices.len())
+            } else {
+                "connected".into()
+            };
+            self.device_name = connected_devs
+                .iter()
+                .map(|d| d.device_name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.target_addr = connected_devs[0].target_addr.clone();
+            self.report_map_sha256 = connected_devs[0].report_map_sha256.clone();
+        } else if let Some(first) = self.devices.first() {
+            self.state = first.state.clone();
+            self.device_name = self
+                .devices
+                .iter()
+                .map(|d| d.device_name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.target_addr = first.target_addr.clone();
+            self.report_map_sha256 = first.report_map_sha256.clone();
+        }
+    }
 }
 
 fn write_status_file(path: Option<&Path>, status: &BleUhidStatus) {
@@ -347,6 +508,14 @@ fn import_bluez_bond_text(
         .map(|n| format!("{} (Rust BLE)", sanitize_device_name(&n)))
         .unwrap_or_else(|| "BLE HID Mouse (Rust BLE)".to_string());
 
+    let device_entry = BondedHidDevice {
+        addr: peer.to_string(),
+        addr_type: addr_type.clone(),
+        device_name: display_name.clone(),
+        allow_keyboard: false,
+        report_map_sha256: None,
+    };
+
     Ok(BondStore {
         use_public_local_addr: true,
         local_random_addr: [0u8; 6],
@@ -355,7 +524,42 @@ fn import_bluez_bond_text(
         device_name: Some(display_name),
         bonds: vec![bond],
         report_map_sha256: None,
+        devices: vec![device_entry],
     })
+}
+
+/// Merge a newly imported BlueZ single-device `BondStore` into an existing `BondStore`
+/// (supports Multi-Device Travel Mode: mouse + keyboard simultaneously!).
+fn merge_imported_bond(existing: Option<BondStore>, mut imported: BondStore, allow_keyboard: bool) -> Result<BondStore> {
+    imported.migrate_legacy();
+    for d in &mut imported.devices {
+        d.allow_keyboard = allow_keyboard;
+    }
+    let Some(mut store) = existing else {
+        return Ok(imported);
+    };
+    store.migrate_legacy();
+    // BlueZ bonds require hardware Public BD_ADDR
+    store.use_public_local_addr = true;
+    for bond in imported.bonds {
+        store.bonds.retain(|b| b.identity != bond.identity);
+        store.bonds.push(bond);
+    }
+    for dev in imported.devices {
+        store.upsert_device(dev, false)?;
+    }
+    Ok(store)
+}
+
+fn read_existing_bond_store(path: &Path) -> Result<BondStore> {
+    let mut txt = std::fs::read_to_string(path)
+        .with_context(|| format!("Failed reading bond store {}", path.display()))?;
+    let store_res: Result<BondStore> = serde_json::from_str(&txt)
+        .with_context(|| format!("Failed parsing bond store {}", path.display()));
+    txt.zeroize();
+    let mut store = store_res?;
+    store.migrate_legacy();
+    Ok(store)
 }
 
 fn load_or_create_bond_store(
@@ -364,6 +568,7 @@ fn load_or_create_bond_store(
     cli_target: Option<BdAddr>,
     cli_addr_type: Option<&str>,
     cli_name: Option<&str>,
+    cli_allow_keyboard: bool,
 ) -> Result<BondStore> {
     if !allow_new_pair {
         if !path.exists() {
@@ -374,23 +579,37 @@ fn load_or_create_bond_store(
                 path.display()
             );
         }
-        let mut txt = std::fs::read_to_string(path)
-            .with_context(|| format!("Failed reading bond store {}", path.display()))?;
-        let store_res: Result<BondStore> = serde_json::from_str(&txt)
-            .with_context(|| format!("Failed parsing bond store {}", path.display()));
-        txt.zeroize();
-        let store = store_res?;
+        let mut store = read_existing_bond_store(path)?;
         if store.bonds.is_empty() {
             bail!(
                 "Bond store {} contains no bonds; import a BlueZ bond or run once with `--pair`.",
                 path.display()
             );
         }
+        if store.devices.is_empty()
+            && let Some(t) = cli_target
+        {
+            store.upsert_device(
+                BondedHidDevice {
+                    addr: t.to_string(),
+                    addr_type: cli_addr_type.unwrap_or("random").to_string(),
+                    device_name: sanitize_device_name(
+                        cli_name.unwrap_or("ERGO M575 (Rust BLE)"),
+                    ),
+                    allow_keyboard: cli_allow_keyboard,
+                    report_map_sha256: store.report_map_sha256.clone(),
+                },
+                false,
+            )?;
+        }
+        if store.devices.is_empty() {
+            bail!("Bond store {} has no configured devices and no --target given", path.display());
+        }
         info!(
             path = %path.display(),
+            devices = store.devices.len(),
             bonds = store.bonds.len(),
             use_public_local_addr = store.use_public_local_addr,
-            pinned_report_map = store.report_map_sha256.is_some(),
             "Loaded BLE bond store"
         );
         return Ok(store);
@@ -399,24 +618,44 @@ fn load_or_create_bond_store(
     let target = cli_target.ok_or_else(|| {
         anyhow!("--pair requires --target AA:BB:CC:DD:EE:FF")
     })?;
-    // `--pair` mode: generate a fresh persistent static random address (top 2 bits = 11)
+    let new_dev = BondedHidDevice {
+        addr: target.to_string(),
+        addr_type: cli_addr_type.unwrap_or("random").to_string(),
+        device_name: sanitize_device_name(cli_name.unwrap_or("BLE HID Device (Rust BLE)")),
+        allow_keyboard: cli_allow_keyboard,
+        report_map_sha256: None,
+    };
+
+    // Preserve existing paired devices in --pair mode so users can pair multiple devices!
+    if path.exists()
+        && let Ok(mut existing) = read_existing_bond_store(path)
+        && !existing.use_public_local_addr
+    {
+        existing.upsert_device(new_dev, true)?;
+        info!(
+            devices = existing.devices.len(),
+            "--pair enabled: adding/re-pinning peripheral in existing multi-device bond store"
+        );
+        return Ok(existing);
+    }
+
+    // Fresh `--pair` store: generate a persistent static random address (top 2 bits = 11)
     let mut addr = [0u8; 6];
     rand::RngCore::fill_bytes(&mut OsRng, &mut addr);
     addr[5] |= 0xc0;
     info!("--pair enabled: creating fresh BLE bond state (will persist with 0600 permissions)");
-    Ok(BondStore {
+    let mut store = BondStore {
         use_public_local_addr: false,
         local_random_addr: addr,
-        target_addr: Some(target.to_string()),
-        target_addr_type: Some(cli_addr_type.unwrap_or("random").to_string()),
-        device_name: Some(
-            cli_name
-                .unwrap_or("ERGO M575 (Rust BLE)")
-                .to_string(),
-        ),
+        target_addr: Some(new_dev.addr.clone()),
+        target_addr_type: Some(new_dev.addr_type.clone()),
+        device_name: Some(new_dev.device_name.clone()),
         bonds: Vec::new(),
         report_map_sha256: None,
-    })
+        devices: Vec::new(),
+    };
+    store.upsert_device(new_dev, true)?;
+    Ok(store)
 }
 
 /// Atomically persist `BondStore` (containing BLE LTK/IRK) with strict `0600` permissions
@@ -487,7 +726,7 @@ async fn main() -> Result<()> {
         .with_target(false)
         .init();
 
-    // One-shot BlueZ bond importer (no USB hardware touched!)
+    // One-shot BlueZ bond importer (no USB hardware touched! Appends/merges into multi-device bond store)
     if let Some(bluez_path) = &args.import_bluez {
         let mut ini = std::fs::read_to_string(bluez_path)
             .with_context(|| format!("Failed reading BlueZ info file {}", bluez_path.display()))?;
@@ -498,75 +737,117 @@ async fn main() -> Result<()> {
                 .and_then(|n| n.to_str())
                 .and_then(|s| BdAddr::parse(s).ok())
         });
-        let store_res = import_bluez_bond_text(&ini, inferred_mac);
+        let imported_res = import_bluez_bond_text(&ini, inferred_mac);
         ini.zeroize();
-        let store = store_res?;
+        let imported = imported_res?;
+        let existing = if args.bond_file.exists() {
+            read_existing_bond_store(&args.bond_file).ok()
+        } else {
+            None
+        };
+        let store = merge_imported_bond(existing, imported, args.allow_keyboard)?;
         save_bond_store(&args.bond_file, &store)?;
         info!(
-            target = ?store.target_addr,
-            device = ?store.device_name,
+            devices = store.devices.len(),
+            allow_keyboard = args.allow_keyboard,
             bond_file = %args.bond_file.display(),
-            "Successfully imported BlueZ LE Secure Connections bond for Travel Mode!"
+            "Successfully imported BlueZ LE Secure Connections bond into Travel Mode store!"
         );
         return Ok(());
     }
 
     // Validate bond store policy up front before touching USB
-    let mut bond_store = load_or_create_bond_store(
+    let bond_store = load_or_create_bond_store(
         &args.bond_file,
         args.pair,
         args.target,
         args.addr_type.as_deref(),
         args.device_name.as_deref(),
+        args.allow_keyboard,
     )?;
 
-    let target = match args.target {
-        Some(t) => t,
-        None => match &bond_store.target_addr {
-            Some(s) => BdAddr::parse(s).map_err(|e| anyhow!("{e}"))?,
-            None => bail!("No --target specified and bond store has no target_addr"),
-        },
-    };
-    let addr_type = args
-        .addr_type
-        .clone()
-        .or_else(|| bond_store.target_addr_type.clone())
-        .unwrap_or_else(|| "random".to_string());
-    let device_name = sanitize_device_name(
-        &args
-            .device_name
-            .clone()
-            .or_else(|| bond_store.device_name.clone())
-            .unwrap_or_else(|| "ERGO M575 (Rust BLE)".to_string()),
-    );
+    struct ResolvedDevice {
+        index: usize,
+        target: BdAddr,
+        target_addr: Address,
+        device_name: String,
+        allow_keyboard: bool,
+        pair_allowed: bool,
+    }
+
+    let mut resolved_devices: Vec<ResolvedDevice> = Vec::with_capacity(bond_store.devices.len());
+    let mut dev_statuses: Vec<BleDeviceStatus> = Vec::with_capacity(bond_store.devices.len());
+    for (idx, dev) in bond_store.devices.iter().take(CONNECTIONS_MAX).enumerate() {
+        let mac = BdAddr::parse(&dev.addr).map_err(|e| anyhow!("Invalid MAC '{}': {e}", dev.addr))?;
+        let target_addr = match dev.addr_type.as_str() {
+            "public" => Address::new(AddrKind::PUBLIC, bt_hci::param::BdAddr::new(mac.0)),
+            "random" => Address::random(mac.0),
+            other => bail!("Invalid addr_type '{other}' for {}: expected 'random' or 'public'", dev.addr),
+        };
+        let clean_name = sanitize_device_name(&dev.device_name);
+        let allow_kbd = dev.allow_keyboard || args.allow_keyboard;
+        let pair_this = args.pair
+            && args
+                .target
+                .map(|t| t == mac)
+                .unwrap_or(idx == 0);
+        dev_statuses.push(BleDeviceStatus {
+            target_addr: mac.to_string(),
+            device_name: clean_name.clone(),
+            mouse_only: !allow_kbd,
+            state: "initializing".into(),
+            connected: false,
+            report_map_sha256: dev.report_map_sha256.clone(),
+            reports_forwarded: 0,
+        });
+        resolved_devices.push(ResolvedDevice {
+            index: idx,
+            target: mac,
+            target_addr,
+            device_name: clean_name,
+            allow_keyboard: allow_kbd,
+            pair_allowed: pair_this,
+        });
+    }
 
     let mut status = BleUhidStatus {
         state: "initializing".into(),
-        target_addr: target.to_string(),
-        device_name: device_name.clone(),
+        target_addr: dev_statuses[0].target_addr.clone(),
+        device_name: dev_statuses[0].device_name.clone(),
         usb_port: args.usb_port.clone().unwrap_or_else(|| "auto".into()),
-        mouse_only: !args.allow_keyboard,
-        report_map_sha256: bond_store.report_map_sha256.clone(),
+        mouse_only: dev_statuses.iter().all(|d| d.mouse_only),
+        report_map_sha256: dev_statuses[0].report_map_sha256.clone(),
         connected: false,
         reports_forwarded: 0,
+        devices: dev_statuses,
     };
+    status.recompute_summary();
     write_status_file(args.status_file.as_deref(), &status);
 
     info!(
-        target = %target,
-        addr_type = %addr_type,
-        device_name = %device_name,
+        devices = resolved_devices.len(),
         usb_port = ?args.usb_port,
         use_public_local_addr = bond_store.use_public_local_addr,
-        mouse_only = !args.allow_keyboard,
         pair_mode = args.pair,
         bond_file = %args.bond_file.display(),
-        "Starting hardened nexum-ble (100% pure-Rust BLE host, ZERO bluetooth.ko)"
+        "Starting hardened nexum-ble Multi-Device Travel Mode (100% pure-Rust BLE host, ZERO bluetooth.ko)"
     );
+    for d in &resolved_devices {
+        info!(
+            target = %d.target,
+            device_name = %d.device_name,
+            mouse_only = !d.allow_keyboard,
+            pair = d.pair_allowed,
+            "Configured Travel Mode BLE HID peripheral"
+        );
+    }
 
     let (usb, mut rx) = open_and_initialize(&args).await?;
     status.usb_port = usb.port_id().to_string();
-    status.state = "scanning".into();
+    for d in &mut status.devices {
+        d.state = "scanning".into();
+    }
+    status.recompute_summary();
     write_status_file(args.status_file.as_deref(), &status);
     info!(port = usb.port_id(), "Bound Intel AX201 USB device");
 
@@ -617,13 +898,30 @@ async fn main() -> Result<()> {
     }
 
     let mut runner = stack.runner();
-    let mut central = stack.central();
+    let central_lock = tokio::sync::Mutex::new(stack.central());
+    let bond_lock = tokio::sync::Mutex::new(bond_store);
+    let status_lock = tokio::sync::Mutex::new(status);
+    let multi_device = resolved_devices.len() > 1;
 
-    let target_addr = match addr_type.as_str() {
-        "public" => Address::new(AddrKind::PUBLIC, bt_hci::param::BdAddr::new(target.0)),
-        "random" => Address::random(target.0),
-        other => bail!("Invalid --addr-type '{other}': expected 'random' or 'public'"),
-    };
+    let worker_futs: Vec<_> = resolved_devices
+        .iter()
+        .map(|dev| {
+            run_hid_device_worker(
+                &stack,
+                &central_lock,
+                dev.index,
+                dev.target,
+                dev.target_addr,
+                &dev.device_name,
+                dev.allow_keyboard,
+                dev.pair_allowed,
+                multi_device,
+                &args,
+                &bond_lock,
+                &status_lock,
+            )
+        })
+        .collect();
 
     let mut shutdown = std::pin::pin!(shutdown_signal());
 
@@ -637,16 +935,7 @@ async fn main() -> Result<()> {
                     warn!("trouble-host runner exited: {e:?}");
                 }
             },
-            run_hid_central_loop(
-                &stack,
-                &mut central,
-                target,
-                target_addr,
-                &device_name,
-                &args,
-                &mut bond_store,
-                &mut status,
-            ),
+            run_all_forever(worker_futs),
         ) => {}
     }
 
@@ -657,16 +946,34 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+async fn update_device_status(
+    status_lock: &tokio::sync::Mutex<BleUhidStatus>,
+    status_path: Option<&Path>,
+    idx: usize,
+    f: impl FnOnce(&mut BleDeviceStatus),
+) {
+    let mut guard = status_lock.lock().await;
+    if let Some(d) = guard.devices.get_mut(idx) {
+        f(d);
+    }
+    guard.recompute_summary();
+    write_status_file(status_path, &guard);
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn run_hid_central_loop<'a, 'stack, C>(
+async fn run_hid_device_worker<'a, 'stack, C>(
     stack: &'a Stack<'stack, C, DefaultPacketPool>,
-    central: &mut Central<'a, C, DefaultPacketPool>,
+    central_lock: &tokio::sync::Mutex<Central<'a, C, DefaultPacketPool>>,
+    dev_index: usize,
     target: BdAddr,
     target_addr: Address,
     device_name: &str,
+    allow_keyboard: bool,
+    initial_pair_allowed: bool,
+    multi_device: bool,
     args: &Args,
-    bond_store: &mut BondStore,
-    status: &mut BleUhidStatus,
+    bond_lock: &tokio::sync::Mutex<BondStore>,
+    status_lock: &tokio::sync::Mutex<BleUhidStatus>,
 ) where
     C: Controller,
 {
@@ -678,38 +985,54 @@ async fn run_hid_central_loop<'a, 'stack, C>(
             ..Default::default()
         },
     };
-    let mut pairing_allowed = args.pair;
+    let mut pairing_allowed = initial_pair_allowed;
+    let target_str = target.to_string();
 
     loop {
-        status.connected = false;
-        status.state = "scanning".into();
-        write_status_file(args.status_file.as_deref(), status);
+        update_device_status(status_lock, args.status_file.as_deref(), dev_index, |d| {
+            d.connected = false;
+            d.state = "scanning".into();
+        })
+        .await;
 
-        info!(%target, "Scanning / connecting to BLE HID device...");
-        let conn = match central.connect(&connect_cfg).await {
+        info!(%target, device_name, "Scanning / connecting to BLE HID device...");
+        let conn_res = {
+            let mut central = central_lock.lock().await;
+            if multi_device {
+                match tokio::time::timeout(Duration::from_secs(6), central.connect(&connect_cfg))
+                    .await
+                {
+                    Ok(Ok(c)) => Ok(c),
+                    Ok(Err(e)) => Err(format!("{e:?}")),
+                    Err(_) => Err("scan window elapsed (yielding controller to other peripherals)".into()),
+                }
+            } else {
+                central.connect(&connect_cfg).await.map_err(|e| format!("{e:?}"))
+            }
+        };
+        let conn = match conn_res {
             Ok(c) => c,
-            Err(e) => {
-                warn!("BLE connect failed ({e:?}); retrying in 2s...");
+            Err(msg) => {
+                debug!(%target, err = %msg, "BLE connect attempt deferred; retrying in 2s...");
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
         };
 
-        status.state = "authenticating".into();
-        write_status_file(args.status_file.as_deref(), status);
-        info!(%target, "BLE link established!");
+        update_device_status(status_lock, args.status_file.as_deref(), dev_index, |d| {
+            d.state = "authenticating".into();
+        })
+        .await;
+        info!(%target, device_name, "BLE link established!");
         if let Err(e) = conn.set_bondable(pairing_allowed) {
-            warn!("set_bondable failed: {e:?}");
+            warn!(%target, "set_bondable failed: {e:?}");
         }
 
         if let Err(e) = conn.request_security() {
-            warn!("request_security failed: {e:?}");
+            warn!(%target, "request_security failed: {e:?}");
         }
 
-        let requires_auth = bond_store
-            .bonds
-            .iter()
-            .any(|b| matches!(b.security_level, SecurityLevel::EncryptedAuthenticated));
+        let requires_auth = bond_lock.lock().await.requires_auth_for(target_addr);
         let mut encrypted = false;
         let auth_res = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
@@ -719,27 +1042,29 @@ async fn run_hid_central_loop<'a, 'stack, C>(
                         bond,
                     } => {
                         if matches!(security_level, SecurityLevel::NoEncryption) {
-                            warn!("SECURITY: Rejecting unencrypted BLE connection (SecurityLevel::NoEncryption)!");
+                            warn!(%target, "SECURITY: Rejecting unencrypted BLE connection (SecurityLevel::NoEncryption)!");
                             break;
                         }
                         if requires_auth
                             && !matches!(security_level, SecurityLevel::EncryptedAuthenticated)
                         {
                             warn!(
+                                %target,
                                 ?security_level,
                                 "SECURITY: Rejecting BLE security downgrade below pinned EncryptedAuthenticated bond!"
                             );
                             break;
                         }
-                        info!(?security_level, "BLE SMP encryption verified!");
+                        info!(%target, ?security_level, "BLE SMP encryption verified!");
                         if let Some(new_bond) = bond {
                             if !pairing_allowed {
-                                warn!("SECURITY: Ignoring unexpected new bond while not in --pair mode");
+                                warn!(%target, "SECURITY: Ignoring unexpected new bond while not in --pair mode");
                                 break;
                             }
-                            bond_store.bonds.retain(|b| b.identity != new_bond.identity);
-                            bond_store.bonds.push(new_bond);
-                            if let Err(e) = save_bond_store(&args.bond_file, bond_store) {
+                            let mut bs = bond_lock.lock().await;
+                            bs.bonds.retain(|b| b.identity != new_bond.identity);
+                            bs.bonds.push(new_bond);
+                            if let Err(e) = save_bond_store(&args.bond_file, &bs) {
                                 warn!("Failed saving bond file: {e}");
                             }
                             // Close pairing mode after first successful bond!
@@ -750,32 +1075,39 @@ async fn run_hid_central_loop<'a, 'stack, C>(
                     }
                     ConnectionEvent::PairingFailed(err) => {
                         warn!(
+                            %target,
                             ?err,
                             "BLE SMP pairing failed — re-import BlueZ bond or run once with --pair"
                         );
-                        status.state = format!("auth_failed: {err:?}");
-                        write_status_file(args.status_file.as_deref(), status);
+                        update_device_status(
+                            status_lock,
+                            args.status_file.as_deref(),
+                            dev_index,
+                            |d| d.state = format!("auth_failed: {err:?}"),
+                        )
+                        .await;
                         break;
                     }
                     ConnectionEvent::Disconnected { reason } => {
-                        warn!(?reason, "BLE peer disconnected during security setup");
+                        warn!(%target, ?reason, "BLE peer disconnected during security setup");
                         break;
                     }
                     ConnectionEvent::RequestConnectionParams(_req) => {
-                        // Do not accept attacker-controlled L2CAP conn params prior to SMP encryption
-                        debug!("Deferring unauthenticated RequestConnectionParams before SMP encryption");
+                        debug!(%target, "Deferring unauthenticated RequestConnectionParams before SMP encryption");
                     }
                     other => {
-                        debug!(?other, "Connection event during security setup");
+                        debug!(%target, ?other, "Connection event during security setup");
                     }
                 }
             }
         })
         .await;
         if auth_res.is_err() {
-            warn!("Timed out after 15s waiting for BLE SMP authentication — disconnecting peer");
-            status.state = "auth_timeout".into();
-            write_status_file(args.status_file.as_deref(), status);
+            warn!(%target, "Timed out after 15s waiting for BLE SMP authentication — disconnecting peer");
+            update_device_status(status_lock, args.status_file.as_deref(), dev_index, |d| {
+                d.state = "auth_timeout".into();
+            })
+            .await;
         }
 
         if !encrypted {
@@ -783,14 +1115,29 @@ async fn run_hid_central_loop<'a, 'stack, C>(
             continue;
         }
 
-        if let Err(e) = run_hogp_session(stack, &conn, target, device_name, args, bond_store, status).await {
-            warn!("HOGP session ended: {e}");
-            status.state = format!("error: {e}");
-            status.connected = false;
-            write_status_file(args.status_file.as_deref(), status);
+        if let Err(e) = run_hogp_session(
+            stack,
+            &conn,
+            dev_index,
+            target,
+            &target_str,
+            device_name,
+            allow_keyboard,
+            args,
+            bond_lock,
+            status_lock,
+        )
+        .await
+        {
+            warn!(%target, "HOGP session ended: {e}");
+            update_device_status(status_lock, args.status_file.as_deref(), dev_index, |d| {
+                d.state = format!("error: {e}");
+                d.connected = false;
+            })
+            .await;
         }
 
-        info!("Reconnecting in 1s...");
+        info!(%target, "Reconnecting in 1s...");
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
@@ -799,11 +1146,14 @@ async fn run_hid_central_loop<'a, 'stack, C>(
 async fn run_hogp_session<'a, 'stack, C>(
     stack: &'a Stack<'stack, C, DefaultPacketPool>,
     conn: &Connection<'a, DefaultPacketPool>,
+    dev_index: usize,
     target: BdAddr,
+    target_str: &str,
     device_name: &str,
+    allow_keyboard: bool,
     args: &Args,
-    bond_store: &mut BondStore,
-    status: &mut BleUhidStatus,
+    bond_lock: &tokio::sync::Mutex<BondStore>,
+    status_lock: &tokio::sync::Mutex<BleUhidStatus>,
 ) -> Result<()>
 where
     C: Controller,
@@ -820,6 +1170,7 @@ where
                     .await
                     .unwrap_or((0x046D, 0xB027, 0x0009));
                 info!(
+                    %target,
                     vendor = format_args!("0x{:04x}", vendor),
                     product = format_args!("0x{:04x}", product),
                     version = format_args!("0x{:04x}", version),
@@ -835,6 +1186,7 @@ where
                     .ok_or_else(|| anyhow!("Peripheral does not expose HID Service 0x1812"))?
                     .clone();
                 info!(
+                    %target,
                     handles = ?hid_service.handle_range(),
                     "Found HID Service (0x1812)"
                 );
@@ -900,11 +1252,11 @@ where
 
                     match client.subscribe(ch, false).await {
                         Ok(listener) => {
-                            info!(handle = ch.handle, report_id, "Subscribed to HID Input Report");
+                            info!(%target, handle = ch.handle, report_id, "Subscribed to HID Input Report");
                             listeners.push((report_id, listener));
                         }
                         Err(e) => {
-                            warn!(handle = ch.handle, "Failed subscribing to HID Report: {e:?}");
+                            warn!(%target, handle = ch.handle, "Failed subscribing to HID Report: {e:?}");
                         }
                     }
                 }
@@ -923,27 +1275,30 @@ where
 
         let rmap_len = rmap_buf.len();
 
-        // 1. Structural & anti-BadUSB keyboard-injection check
-        validate_report_map(&rmap_buf, !args.allow_keyboard)
-            .context("SECURITY: Rejected HID Report Map")?;
+        // 1. Per-device structural & anti-BadUSB keyboard-injection check
+        validate_report_map(&rmap_buf, !allow_keyboard)
+            .with_context(|| format!("SECURITY: Rejected HID Report Map for {target_str}"))?;
 
-        // 2. TOFU SHA-256 pinning across reconnects
+        // 2. Per-device TOFU SHA-256 pinning across reconnects
         let rmap_hash = report_map_sha256(&rmap_buf);
-        match &bond_store.report_map_sha256 {
-            Some(pinned) => {
-                if pinned != &rmap_hash {
-                    bail!(
-                        "SECURITY: HID Report Map SHA-256 MISMATCH! Expected {pinned}, got {rmap_hash}. \
-                         Refusing to expose /dev/uhid device (run with --pair to re-pin intentionally)."
-                    );
+        {
+            let mut bs = bond_lock.lock().await;
+            match bs.device_pin(target_str) {
+                Some(pinned) => {
+                    if pinned != rmap_hash {
+                        bail!(
+                            "SECURITY: HID Report Map SHA-256 MISMATCH for {target_str}! Expected {pinned}, got {rmap_hash}. \
+                             Refusing to expose /dev/uhid device (run with --pair --target {target_str} to re-pin intentionally)."
+                        );
+                    }
+                    info!(%target, sha256 = %rmap_hash, bytes = rmap_len, "Verified pinned HID Report Map SHA-256");
                 }
-                info!(sha256 = %rmap_hash, bytes = rmap_len, "Verified pinned HID Report Map SHA-256");
-            }
-            None => {
-                info!(sha256 = %rmap_hash, bytes = rmap_len, "Pinning HID Report Map SHA-256 (TOFU)");
-                bond_store.report_map_sha256 = Some(rmap_hash.clone());
-                if let Err(e) = save_bond_store(&args.bond_file, bond_store) {
-                    warn!("Failed saving pinned Report Map hash: {e}");
+                None => {
+                    info!(%target, sha256 = %rmap_hash, bytes = rmap_len, "Pinning HID Report Map SHA-256 (TOFU)");
+                    bs.set_device_pin(target_str, rmap_hash.clone());
+                    if let Err(e) = save_bond_store(&args.bond_file, &bs) {
+                        warn!("Failed saving pinned Report Map hash: {e}");
+                    }
                 }
             }
         }
@@ -956,14 +1311,13 @@ where
             let _ = client.write_characteristic_without_response(cp, &[0x01]).await;
         }
 
-        let uniq = target.to_string();
         let uhid = Arc::new(
             UhidDevice::create(
                 &args.uhid_path,
                 &UhidConfig {
                     name: device_name,
                     phys: "usb-nexum-ble",
-                    uniq: &uniq,
+                    uniq: target_str,
                     vendor,
                     product,
                     version,
@@ -974,38 +1328,50 @@ where
             .await?,
         );
 
-        status.connected = true;
-        status.state = "connected".into();
-        status.report_map_sha256 = Some(rmap_hash);
-        write_status_file(args.status_file.as_deref(), status);
+        let initial_reports = {
+            let mut guard = status_lock.lock().await;
+            let count = if let Some(d) = guard.devices.get_mut(dev_index) {
+                d.connected = true;
+                d.state = "connected".into();
+                d.report_map_sha256 = Some(rmap_hash);
+                d.reports_forwarded
+            } else {
+                0
+            };
+            guard.recompute_summary();
+            write_status_file(args.status_file.as_deref(), &guard);
+            count
+        };
 
         info!(
+            %target,
             name = %device_name,
             reports = listeners.len(),
-            "Linux /dev/uhid device LIVE — move your mouse! (ZERO bluetooth.ko!)"
+            mouse_only = !allow_keyboard,
+            "Linux /dev/uhid device LIVE (ZERO bluetooth.ko!)"
         );
 
-        let report_counter = Arc::new(AtomicU64::new(status.reports_forwarded));
+        let report_counter = Arc::new(AtomicU64::new(initial_reports));
         let mut futs = Vec::new();
         for (report_id, mut listener) in listeners {
             let uhid_clone = Arc::clone(&uhid);
             let counter_clone = Arc::clone(&report_counter);
             let status_path = args.status_file.clone();
-            let base_status = status.clone();
             futs.push(async move {
                 loop {
                     let data = listener.next().await;
                     let bytes = data.as_ref();
-                    trace!(report_id, len = bytes.len(), "BLE HID Input Report -> /dev/uhid");
+                    trace!(%target, report_id, len = bytes.len(), "BLE HID Input Report -> /dev/uhid");
                     if let Err(e) = uhid_clone.send_input_report(report_id, bytes).await {
-                        warn!("UHID_INPUT2 failed: {e}");
+                        warn!(%target, "UHID_INPUT2 failed: {e}");
                         break;
                     }
                     let count = counter_clone.fetch_add(1, Ordering::Relaxed) + 1;
                     if count == 1 || count.is_multiple_of(100) {
-                        let mut st = base_status.clone();
-                        st.reports_forwarded = count;
-                        write_status_file(status_path.as_deref(), &st);
+                        update_device_status(status_lock, status_path.as_deref(), dev_index, |d| {
+                            d.reports_forwarded = count;
+                        })
+                        .await;
                     }
                 }
             });
@@ -1015,18 +1381,18 @@ where
             loop {
                 match conn.next().await {
                     ConnectionEvent::Disconnected { reason } => {
-                        info!(?reason, "BLE HID peripheral disconnected");
+                        info!(%target, ?reason, "BLE HID peripheral disconnected");
                         break;
                     }
                     ConnectionEvent::PairingComplete {
                         security_level: SecurityLevel::NoEncryption,
                         ..
                     } => {
-                        warn!("SECURITY: BLE link dropped to NoEncryption mid-session — tearing down /dev/uhid!");
+                        warn!(%target, "SECURITY: BLE link dropped to NoEncryption mid-session — tearing down /dev/uhid!");
                         break;
                     }
                     ConnectionEvent::PairingFailed(err) => {
-                        warn!(?err, "SECURITY: BLE SMP failure mid-session — tearing down /dev/uhid!");
+                        warn!(%target, ?err, "SECURITY: BLE SMP failure mid-session — tearing down /dev/uhid!");
                         break;
                     }
                     ConnectionEvent::RequestConnectionParams(req) => {
@@ -1039,7 +1405,12 @@ where
 
         let all_reports = drive_all(futs);
         embassy_futures::select::select(conn_monitor, all_reports).await;
-        status.reports_forwarded = report_counter.load(Ordering::Relaxed);
+        let final_reports = report_counter.load(Ordering::Relaxed);
+        update_device_status(status_lock, args.status_file.as_deref(), dev_index, |d| {
+            d.connected = false;
+            d.reports_forwarded = final_reports;
+        })
+        .await;
         Ok::<(), anyhow::Error>(())
     })
     .await;
@@ -1056,6 +1427,29 @@ async fn drive_all<F: std::future::Future<Output = ()>>(futs: Vec<F>) {
             }
         }
         std::task::Poll::Pending
+    })
+    .await
+}
+
+async fn run_all_forever<F: std::future::Future<Output = ()>>(futs: Vec<F>) {
+    let mut pinned: Vec<Option<std::pin::Pin<Box<F>>>> =
+        futs.into_iter().map(|f| Some(Box::pin(f))).collect();
+    std::future::poll_fn(|cx| {
+        let mut any_pending = false;
+        for slot in &mut pinned {
+            if let Some(f) = slot {
+                if f.as_mut().poll(cx).is_ready() {
+                    *slot = None;
+                } else {
+                    any_pending = true;
+                }
+            }
+        }
+        if any_pending {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
     })
     .await
 }
@@ -1201,5 +1595,90 @@ Rand=0
         // Short EncSize (< 16) must be rejected
         let weak = ini.replace("EncSize=16", "EncSize=7");
         assert!(import_bluez_bond_text(&weak, Some(peer)).is_err());
+    }
+
+    #[test]
+    fn multi_device_bond_store_migrates_legacy_and_enforces_per_device_policy() {
+        let mouse_ini = r#"
+[General]
+Name=ERGO M575
+AddressType=static
+[PeripheralLongTermKey]
+Key=0102030405060708090A0B0C0D0E0F10
+Authenticated=2
+EncSize=16
+EDiv=0
+Rand=0
+"#;
+        let kbd_ini = r#"
+[General]
+Name=HHKB Studio
+AddressType=static
+[PeripheralLongTermKey]
+Key=1112131415161718191A1B1C1D1E1F20
+Authenticated=3
+EncSize=16
+EDiv=0
+Rand=0
+"#;
+        let mouse_mac = BdAddr::parse("C8:D0:E6:38:F0:2C").unwrap();
+        let kbd_mac = BdAddr::parse("D1:22:33:44:55:66").unwrap();
+
+        // Simulate legacy single-device BondStore without `devices` field
+        let mut legacy_store = import_bluez_bond_text(mouse_ini, Some(mouse_mac)).unwrap();
+        legacy_store.devices.clear();
+        legacy_store.report_map_sha256 = Some("deadbeef".into());
+
+        // Merge second device (keyboard with allow_keyboard=true)
+        let kbd_imported = import_bluez_bond_text(kbd_ini, Some(kbd_mac)).unwrap();
+        let mut merged = merge_imported_bond(Some(legacy_store), kbd_imported, true).unwrap();
+        assert_eq!(merged.devices.len(), 2);
+        assert_eq!(merged.bonds.len(), 2);
+        assert!(!merged.devices[0].allow_keyboard);
+        assert_eq!(merged.device_pin("C8:D0:E6:38:F0:2C").as_deref(), Some("deadbeef"));
+        assert!(merged.devices[1].allow_keyboard);
+        assert_eq!(merged.device_pin("D1:22:33:44:55:66"), None);
+
+        // Pinning keyboard Report Map must not overwrite mouse Report Map pin
+        merged.set_device_pin("D1:22:33:44:55:66", "cafebabe".into());
+        assert_eq!(merged.device_pin("C8:D0:E6:38:F0:2C").as_deref(), Some("deadbeef"));
+        assert_eq!(merged.device_pin("D1:22:33:44:55:66").as_deref(), Some("cafebabe"));
+
+        // Status summary aggregates connected count and reports
+        let mut st = BleUhidStatus {
+            state: "scanning".into(),
+            target_addr: String::new(),
+            device_name: String::new(),
+            usb_port: "3-10".into(),
+            mouse_only: true,
+            report_map_sha256: None,
+            connected: false,
+            reports_forwarded: 0,
+            devices: vec![
+                BleDeviceStatus {
+                    target_addr: "C8:D0:E6:38:F0:2C".into(),
+                    device_name: "ERGO M575 (Rust BLE)".into(),
+                    mouse_only: true,
+                    state: "connected".into(),
+                    connected: true,
+                    report_map_sha256: Some("deadbeef".into()),
+                    reports_forwarded: 120,
+                },
+                BleDeviceStatus {
+                    target_addr: "D1:22:33:44:55:66".into(),
+                    device_name: "HHKB Studio (Rust BLE)".into(),
+                    mouse_only: false,
+                    state: "connected".into(),
+                    connected: true,
+                    report_map_sha256: Some("cafebabe".into()),
+                    reports_forwarded: 45,
+                },
+            ],
+        };
+        st.recompute_summary();
+        assert!(st.connected);
+        assert_eq!(st.state, "connected (2/2)");
+        assert_eq!(st.reports_forwarded, 165);
+        assert!(!st.mouse_only);
     }
 }
