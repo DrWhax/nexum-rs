@@ -7,9 +7,12 @@ use anyhow::Result;
 use nexum_bt::control::{ControlRequest, DEFAULT_CONTROL_SOCKET, DaemonStatus};
 use clap::Parser;
 use client::{
-    BleUhidStatus, StackMode, detect_stack_mode, read_ble_status, read_wifi_status, send_request,
+    BleUhidStatus, StackMode, detect_stack_mode, finish_captive_portal, open_captive_portal,
+    read_ble_status, read_wifi_status, send_dnsd_request, send_netd_request, send_request,
     switch_mode,
 };
+use nexum_dnsd::control::{DnsControlRequest, DnsDaemonStatus};
+use nexum_netd::ipc::{NetControlRequest, NetDaemonStatus};
 use nexum_wifi::control::WifiDaemonStatus;
 use icon::{TrayBadge, render_tray_icon};
 use ksni::blocking::TrayMethods;
@@ -46,6 +49,8 @@ struct SharedState {
     status: Option<DaemonStatus>,
     ble_status: Option<BleUhidStatus>,
     wifi_status: Option<WifiDaemonStatus>,
+    netd_status: Option<NetDaemonStatus>,
+    dnsd_status: Option<DnsDaemonStatus>,
     mode: StackMode,
     child_window: Option<Child>,
 }
@@ -60,6 +65,8 @@ impl SharedState {
             None
         };
         self.wifi_status = read_wifi_status();
+        self.netd_status = send_netd_request(&NetControlRequest::Status).ok();
+        self.dnsd_status = send_dnsd_request(&DnsControlRequest::Status).ok();
     }
 
     fn badge(&self) -> TrayBadge {
@@ -151,12 +158,26 @@ impl ksni::Tray for NexumTray {
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::*;
 
-        let (status_opt, ble_opt, wifi_opt, mode) = {
+        let (status_opt, ble_opt, wifi_opt, portal_opt, captive_rem, mode) = {
             let st = self.state.lock().unwrap();
+            let portal = st.netd_status.as_ref().and_then(|n| {
+                n.interfaces.iter().find_map(|i| {
+                    i.captive_portal_url
+                        .as_ref()
+                        .map(|u| (i.name.clone(), u.clone()))
+                })
+            });
+            let cap_rem = st
+                .dnsd_status
+                .as_ref()
+                .map(|d| d.captive_portal_remaining_secs)
+                .unwrap_or(0);
             (
                 st.status.clone(),
                 st.ble_status.clone(),
                 st.wifi_status.clone(),
+                portal,
+                cap_rem,
                 st.mode,
             )
         };
@@ -211,6 +232,42 @@ impl ksni::Tray for NexumTray {
                 StandardItem {
                     label: wifi_line,
                     enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        if let Some((ref iface, ref url)) = portal_opt {
+            let url_clone = url.clone();
+            items.push(
+                StandardItem {
+                    label: format!("⚠ Open Captive Portal Login ({iface}, 5m)…"),
+                    activate: Box::new(move |this: &mut Self| {
+                        let state = Arc::clone(&this.state);
+                        let u = url_clone.clone();
+                        std::thread::spawn(move || {
+                            let _ = open_captive_portal(&u, 300);
+                            state.lock().unwrap().refresh();
+                        });
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        if captive_rem > 0 {
+            let iface_opt = portal_opt.as_ref().map(|(i, _)| i.clone());
+            items.push(
+                StandardItem {
+                    label: format!("Restore Encrypted DoT Now ({captive_rem}s left)"),
+                    activate: Box::new(move |this: &mut Self| {
+                        let state = Arc::clone(&this.state);
+                        let ifn = iface_opt.clone();
+                        std::thread::spawn(move || {
+                            let _ = finish_captive_portal(ifn.as_deref());
+                            state.lock().unwrap().refresh();
+                        });
+                    }),
                     ..Default::default()
                 }
                 .into(),
@@ -347,6 +404,8 @@ fn main() -> Result<()> {
         status: None,
         ble_status: None,
         wifi_status: None,
+        netd_status: None,
+        dnsd_status: None,
         mode: StackMode::Stopped,
         child_window: None,
     }));
@@ -372,6 +431,14 @@ fn main() -> Result<()> {
                 .unwrap_or(0);
             let old_ble_conn = st.ble_status.as_ref().map(|b| b.connected);
             let old_wifi = st.wifi_status.as_ref().map(|w| (w.connected, w.state.clone()));
+            let old_portal = st.netd_status.as_ref().and_then(|n| {
+                n.interfaces.iter().find_map(|i| i.captive_portal_url.clone())
+            });
+            let old_cap = st
+                .dnsd_status
+                .as_ref()
+                .map(|d| d.captive_portal_remaining_secs > 0)
+                .unwrap_or(false);
             st.refresh();
             let new_badge = st.badge();
             let new_rem = st
@@ -381,10 +448,20 @@ fn main() -> Result<()> {
                 .unwrap_or(0);
             let new_ble_conn = st.ble_status.as_ref().map(|b| b.connected);
             let new_wifi = st.wifi_status.as_ref().map(|w| (w.connected, w.state.clone()));
+            let new_portal = st.netd_status.as_ref().and_then(|n| {
+                n.interfaces.iter().find_map(|i| i.captive_portal_url.clone())
+            });
+            let new_cap = st
+                .dnsd_status
+                .as_ref()
+                .map(|d| d.captive_portal_remaining_secs > 0)
+                .unwrap_or(false);
             old_badge != new_badge
                 || old_rem != new_rem
                 || old_ble_conn != new_ble_conn
                 || old_wifi != new_wifi
+                || old_portal != new_portal
+                || old_cap != new_cap
         };
         if changed {
             handle.update(|_| {});

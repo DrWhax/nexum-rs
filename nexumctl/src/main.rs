@@ -3,6 +3,7 @@
 //! Talks directly to `nexum-wifi`, `nexum-bt`, `nexum-netd`, and `nexum-dnsd` over their
 //! `SO_PEERCRED`-authenticated Unix domain sockets (zero root required for authorized desktop UID).
 
+mod doctor;
 mod init;
 mod top;
 
@@ -46,6 +47,8 @@ struct Cli {
 enum TopCmd {
     /// Show unified status across Wi-Fi, Bluetooth, L3 Network, and Encrypted DNS
     Status,
+    /// Full-stack security & runtime self-audit (modules, CapEff=0, Landlock/Seccomp, DNSSEC, NTS)
+    Doctor,
     /// Live real-time terminal dashboard (`ratatui`) for Wi-Fi, USB Ethernet, Bluetooth, L3, DNS & NTS
     Top {
         /// Refresh interval in milliseconds (default 1000ms)
@@ -129,6 +132,18 @@ enum NetCmd {
     Status,
     Renew { iface: String },
     Profile { iface: String, profile: String },
+    /// One-click RFC 8910 Captive Portal flow (enable captive DNS + open login URL, or `--done` to restore DoT)
+    Portal {
+        /// Temporary captive DNS window in seconds (default 300s)
+        #[arg(long, default_value_t = 300)]
+        secs: u64,
+        /// Enable captive DNS mode and print the URL without launching `xdg-open`
+        #[arg(long)]
+        no_open: bool,
+        /// Finish captive login: disable captive DNS, flush cache, and renew the interface lease
+        #[arg(long)]
+        done: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -405,6 +420,9 @@ fn main() -> Result<()> {
                 }
             }
         }
+        TopCmd::Doctor => {
+            doctor::run_doctor(cli.json)?;
+        }
         TopCmd::Top { interval_ms, once } => {
             top::run_top(interval_ms, once)?;
         }
@@ -523,6 +541,72 @@ fn main() -> Result<()> {
                 } else {
                     println!("Switched {iface} to profile '{profile}'");
                     print_net(&st);
+                }
+            }
+            NetCmd::Portal {
+                secs,
+                no_open,
+                done,
+            } => {
+                let net_st = net_call(&NetControlRequest::Status)?;
+                let detected = net_st.interfaces.iter().find_map(|i| {
+                    i.captive_portal_url
+                        .as_ref()
+                        .map(|u| (i.name.clone(), u.clone()))
+                });
+
+                if done {
+                    let _ = dns_call(&DnsControlRequest::DisableCaptivePortal)?;
+                    let dns_st = dns_call(&DnsControlRequest::FlushCache)?;
+                    if let Some((iface, _)) = &detected {
+                        let _ = net_call(&NetControlRequest::Renew {
+                            iface: iface.clone(),
+                        });
+                    }
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&dns_st)?);
+                    } else {
+                        println!("Captive portal mode disabled, DNS cache flushed, encrypted DoT restored.");
+                        print_dns(&dns_st);
+                    }
+                } else {
+                    let Some((iface, url)) = detected else {
+                        if cli.json {
+                            println!("{}", serde_json::json!({ "captive_portal": null }));
+                        } else {
+                            println!("No RFC 8910 captive portal detected on any active interface.");
+                            println!("(If you still need temporary LAN DNS, run `nexumctl dns captive 300`.)");
+                        }
+                        return Ok(());
+                    };
+                    let clean_url = url.trim();
+                    if !(clean_url.starts_with("https://") || clean_url.starts_with("http://"))
+                        || clean_url.chars().any(|c| c.is_control() || c.is_whitespace())
+                    {
+                        bail!("Refusing invalid captive portal URL '{clean_url}'");
+                    }
+                    let dns_st = dns_call(&DnsControlRequest::EnableCaptivePortal { secs })?;
+                    if !no_open {
+                        let _ = Command::new("xdg-open").arg(clean_url).spawn();
+                    }
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "iface": iface,
+                                "portal_url": clean_url,
+                                "opened": !no_open,
+                                "dns": dns_st,
+                            }))?
+                        );
+                    } else {
+                        println!("Captive portal on {iface}: {clean_url}");
+                        println!(
+                            "Enabled temporary captive DNS for {secs}s{}.",
+                            if no_open { "" } else { " and launched browser via xdg-open" }
+                        );
+                        println!("Run `nexumctl net portal --done` once logged in to immediately restore DoT + DNSSEC.");
+                    }
                 }
             }
         },

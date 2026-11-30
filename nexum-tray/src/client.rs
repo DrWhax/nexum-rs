@@ -267,3 +267,69 @@ pub fn read_eth_status() -> Option<EthDaemonStatus> {
         EthControlResponse::Error { .. } => None,
     }
 }
+
+/// Strictly validate an untrusted RFC 8910 Captive Portal URL before passing it to `xdg-open`.
+/// Allows ONLY `https://` or `http://` with no control characters or whitespace.
+pub fn validate_portal_url(url: &str) -> Result<&str> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        bail!("Invalid captive portal URL length");
+    }
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        bail!("Refusing non-HTTP(S) captive portal URL scheme");
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        bail!("Refusing captive portal URL containing control characters or whitespace");
+    }
+    Ok(trimmed)
+}
+
+/// One-click Captive Portal login helper: validates the RFC 8910 URL, enables time-bounded
+/// `nexum-dnsd` captive portal mode, and opens the login page via `xdg-open` (zero shell).
+pub fn open_captive_portal(url: &str, secs: u64) -> Result<DnsDaemonStatus> {
+    let clean = validate_portal_url(url)?;
+    let st = send_dnsd_request(&DnsControlRequest::EnableCaptivePortal { secs })?;
+    Command::new("xdg-open")
+        .arg(clean)
+        .spawn()
+        .with_context(|| format!("Enabled captive DNS mode, but failed launching xdg-open for {clean}"))?;
+    Ok(st)
+}
+
+/// Immediately exit Captive Portal mode, flush temporary LAN DNS entries, and optionally renew
+/// the interface lease so encrypted DoT + DNSSEC resumes cleanly.
+pub fn finish_captive_portal(iface: Option<&str>) -> Result<DnsDaemonStatus> {
+    let _ = send_dnsd_request(&DnsControlRequest::DisableCaptivePortal)?;
+    let st = send_dnsd_request(&DnsControlRequest::FlushCache)?;
+    if let Some(ifname) = iface {
+        let _ = send_netd_request(&NetControlRequest::Renew {
+            iface: ifname.to_string(),
+        });
+    }
+    Ok(st)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portal_url_validation_allows_http_https_and_rejects_dangerous_schemes() {
+        assert_eq!(
+            validate_portal_url("https://portal.hotel.example/login?id=42").unwrap(),
+            "https://portal.hotel.example/login?id=42"
+        );
+        assert_eq!(
+            validate_portal_url("http://192.168.10.1/captive").unwrap(),
+            "http://192.168.10.1/captive"
+        );
+        assert!(validate_portal_url("file:///etc/passwd").is_err());
+        assert!(validate_portal_url("javascript:alert(1)").is_err());
+        assert!(validate_portal_url("https://portal.example/a\nb").is_err());
+        assert!(validate_portal_url("https://portal.example/a b").is_err());
+        assert!(validate_portal_url("").is_err());
+    }
+}

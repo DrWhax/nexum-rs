@@ -5,9 +5,10 @@ use crate::bluez::{
     BluezClient, BluezDevice, connect_device, disconnect_device, pair_trust_connect, remove_device,
 };
 use crate::client::{
-    BleUhidStatus, StackMode, detect_stack_mode, is_service_active, read_ble_status,
-    read_eth_status, read_iface_ipv4, read_wifi_status, send_dnsd_request, send_netd_request,
-    send_request, send_wifi_request, set_wifi_service, switch_mode,
+    BleUhidStatus, StackMode, detect_stack_mode, finish_captive_portal, is_service_active,
+    open_captive_portal, read_ble_status, read_eth_status, read_iface_ipv4, read_wifi_status,
+    send_dnsd_request, send_netd_request, send_request, send_wifi_request, set_wifi_service,
+    switch_mode,
 };
 use eframe::egui;
 use nexum_bt::control::{ControlRequest, DaemonStatus};
@@ -546,27 +547,81 @@ impl ControlPanelApp {
                     }
                 }
 
-                // Surface RFC 8910 Captive Portal banner if nexum-netd detected one!
-                if let Some(portal_url) = self.netd_status.as_ref().and_then(|n| {
-                    n.interfaces
-                        .iter()
-                        .find_map(|i| i.captive_portal_url.clone())
-                }) {
-                    ui.add_space(4.0);
+                // One-click RFC 8910 Captive Portal flow when nexum-netd detects a login portal
+                let detected_portal = self.netd_status.as_ref().and_then(|n| {
+                    n.interfaces.iter().find_map(|i| {
+                        i.captive_portal_url
+                            .as_ref()
+                            .map(|u| (i.name.clone(), u.clone()))
+                    })
+                });
+                if let Some((portal_iface, portal_url)) = &detected_portal {
+                    ui.add_space(6.0);
                     ui.colored_label(
                         egui::Color32::from_rgb(250, 204, 21),
-                        format!("⚠ RFC 8910 Captive Portal detected: {portal_url}"),
+                        format!("⚠ Captive Portal detected on {portal_iface}: {portal_url}"),
                     );
+                    ui.add_enabled_ui(!busy, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button(
+                                    egui::RichText::new("Open Login Portal (Captive DNS 5m)")
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(250, 204, 21)),
+                                )
+                                .clicked()
+                            {
+                                match open_captive_portal(portal_url, 300) {
+                                    Ok(st) => {
+                                        self.dnsd_status = Some(st);
+                                        self.banner_msg = Some((
+                                            format!("Opened portal {portal_url} (captive DNS active 5m)"),
+                                            false,
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        self.banner_msg = Some((format!("{e}"), true));
+                                    }
+                                }
+                            }
+                            if d.captive_portal_remaining_secs > 0
+                                && ui
+                                    .button(
+                                        egui::RichText::new("Done — Restore Encrypted DoT")
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(74, 222, 128)),
+                                    )
+                                    .clicked()
+                            {
+                                match finish_captive_portal(Some(portal_iface.as_str())) {
+                                    Ok(st) => {
+                                        self.dnsd_status = Some(st);
+                                        self.banner_msg = Some((
+                                            "Captive mode closed, cache flushed, encrypted DoT restored".into(),
+                                            false,
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        self.banner_msg = Some((format!("{e}"), true));
+                                    }
+                                }
+                            }
+                        });
+                    });
                 }
 
                 ui.add_enabled_ui(!busy, |ui| {
                     ui.horizontal(|ui| {
                         if d.captive_portal_remaining_secs > 0 {
                             if ui.button("Lock Encrypted DoT Now").clicked() {
-                                self.exec_dnsd_cmd(
-                                    DnsControlRequest::DisableCaptivePortal,
-                                    "Resumed encrypted DoT DNS",
-                                );
+                                let iface = detected_portal.as_ref().map(|(i, _)| i.as_str());
+                                match finish_captive_portal(iface) {
+                                    Ok(st) => {
+                                        self.dnsd_status = Some(st);
+                                        self.banner_msg = Some(("Resumed encrypted DoT DNS".into(), false));
+                                    }
+                                    Err(e) => self.banner_msg = Some((format!("{e}"), true)),
+                                }
                             }
                         } else if ui.button("Captive Portal Mode (5m)").clicked() {
                             self.exec_dnsd_cmd(
@@ -628,7 +683,12 @@ impl ControlPanelApp {
                         ui.monospace(format!("{} ({}) on USB {}", eth.product, eth.vid_pid, eth.usb_port));
                         ui.end_row();
                         ui.label("MAC / Driver:");
-                        ui.monospace(format!("{} (pure-Rust CDC-ECM, zero r8152)", eth.mac_addr));
+                        let proto = if eth.protocol.is_empty() {
+                            "CDC-ECM"
+                        } else {
+                            eth.protocol.as_str()
+                        };
+                        ui.monospace(format!("{} ({proto})", eth.mac_addr));
                         ui.end_row();
                         ui.label("Sandbox:");
                         ui.monospace(format!(
