@@ -9,13 +9,12 @@ ExecStart=/usr/local/bin/nexum-audio-bridge --sink-name nexum-bt-sink --rate 480
 Restart=always
 RestartSec=2
 
+# Note: do NOT set PrivateTmp/ProtectSystem in an unprivileged user unit — systemd --user
+# creates a single-UID user namespace for mount directives, which maps system UIDs (root /
+# nexum-bt) to overflow UID 65534 in SO_PEERCRED.
 NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectSystem=strict
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectControlGroups=yes
 RestrictNamespaces=yes
+LimitCORE=0
 MemoryMax=64M
 
 [Install]

@@ -122,14 +122,17 @@ async fn main() -> Result<()> {
         let mut rec_child = match Command::new(PW_CAT_BIN)
             .args([
                 "--record",
+                "--raw",
                 "--format",
                 "s16",
                 "--rate",
                 &args.rate.to_string(),
                 "--channels",
                 "2",
-                "--media-name",
-                "nexum-bt A2DP Output",
+                "--latency",
+                "20ms",
+                "-P",
+                "stream.capture.sink=true media.name=nexum-bt-a2dp",
                 "--target",
                 &sink_name,
                 "-",
@@ -151,14 +154,17 @@ async fn main() -> Result<()> {
         let mut play_cmd = Command::new(PW_CAT_BIN);
         play_cmd.args([
             "--playback",
+            "--raw",
             "--format",
             "s16",
             "--rate",
             "16000",
             "--channels",
             "1",
-            "--media-name",
-            "nexum-bt HFP Mic",
+            "--latency",
+            "20ms",
+            "-P",
+            "media.name=nexum-bt-hfp-mic",
         ]);
         if let Some(ref mt) = mic_target {
             play_cmd.args(["--target", mt]);
