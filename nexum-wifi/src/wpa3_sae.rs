@@ -12,9 +12,9 @@
 use anyhow::{Result, anyhow, bail};
 use hmac::{Hmac, Mac};
 use p256::elliptic_curve::point::DecompressPoint;
-use p256::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
-use p256::elliptic_curve::{Field, Group, PrimeField};
-use p256::{AffinePoint, EncodedPoint, FieldBytes, ProjectivePoint, Scalar};
+use p256::elliptic_curve::sec1::{FromSec1Point, ToSec1Point};
+use p256::elliptic_curve::{Field, Generate, Group, PrimeField};
+use p256::{AffinePoint, FieldBytes, ProjectivePoint, Scalar, Sec1Point};
 use sha2::Sha256;
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -78,7 +78,7 @@ fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
 
 /// Strictly parse a 32-byte big-endian peer scalar requiring `1 < scalar < q` (RFC 7664 §3.4).
 fn scalar_from_be_strict(bytes: &[u8; 32]) -> Result<Scalar> {
-    let opt = Scalar::from_repr(*FieldBytes::from_slice(bytes));
+    let opt = Scalar::from_repr(FieldBytes::from(*bytes));
     if bool::from(opt.is_none()) {
         bail!("SAE peer scalar >= group order q");
     }
@@ -89,10 +89,11 @@ fn scalar_from_be_strict(bytes: &[u8; 32]) -> Result<Scalar> {
     Ok(s)
 }
 
-/// Generate a uniformly random scalar `1 < s < q` using `OsRng` (no modular bias).
+/// Generate a uniformly random scalar `1 < s < q` from the OS CSPRNG (`getrandom`; rejection
+/// sampling, so no modular bias). Panics only if the OS RNG is unavailable.
 fn random_nonzero_scalar() -> Scalar {
     loop {
-        let s = Scalar::random(&mut rand::rngs::OsRng);
+        let s = <Scalar as Generate>::generate();
         if !bool::from(s.is_zero()) && !bool::from(s.ct_eq(&Scalar::ONE)) {
             return s;
         }
@@ -100,13 +101,13 @@ fn random_nonzero_scalar() -> Scalar {
 }
 
 fn point_to_xy_be(pt: &AffinePoint) -> Result<([u8; 32], [u8; 32])> {
-    let ep = pt.to_encoded_point(false);
+    let ep = pt.to_sec1_point(false);
     let x = ep.x().ok_or_else(|| anyhow!("SAE point is identity (no x)"))?;
     let y = ep.y().ok_or_else(|| anyhow!("SAE point is identity (no y)"))?;
     let mut xb = [0u8; 32];
     let mut yb = [0u8; 32];
-    xb.copy_from_slice(x);
-    yb.copy_from_slice(y);
+    xb.copy_from_slice(x.as_slice());
+    yb.copy_from_slice(y.as_slice());
     Ok((xb, yb))
 }
 
@@ -115,10 +116,10 @@ fn point_from_xy_be(x: &[u8; 32], y: &[u8; 32]) -> Result<AffinePoint> {
     sec1[0] = 0x04;
     sec1[1..33].copy_from_slice(x);
     sec1[33..65].copy_from_slice(y);
-    let ep = EncodedPoint::from_bytes(sec1).map_err(|e| anyhow!("Invalid SAE point SEC1: {e}"))?;
+    let ep = Sec1Point::from_bytes(sec1).map_err(|e| anyhow!("Invalid SAE point SEC1: {e}"))?;
     // NIST P-256 has cofactor h = 1 (prime order), so every valid on-curve non-identity point
     // has full prime order q (no small-subgroup confinement attack is possible).
-    let opt = AffinePoint::from_encoded_point(&ep);
+    let opt = AffinePoint::from_sec1_point(&ep);
     if bool::from(opt.is_none()) {
         bail!("SAE peer element is not a valid NIST P-256 curve point");
     }
@@ -160,7 +161,11 @@ pub fn derive_pwe_hunt_and_peck(
 
         // Constant-time parity & curve decompression (zero secret-dependent branches, zero heap allocs)
         let y_is_odd = Choice::from(pwd_seed[31] & 1);
-        let x_bytes = FieldBytes::from_slice(&pwd_value);
+        // Borrow (no copy) so no extra copy of the secret x-coordinate is left behind.
+        let x_bytes: &FieldBytes = pwd_value
+            .as_slice()
+            .try_into()
+            .expect("KDF-256 output is exactly 32 bytes");
         let pt_opt = AffinePoint::decompress(x_bytes, y_is_odd);
         let is_valid = pt_opt.is_some();
         let candidate = pt_opt.unwrap_or(AffinePoint::GENERATOR);
@@ -201,12 +206,15 @@ struct SaePeerCandidate {
     pmkid: [u8; 16],
 }
 
-const MAX_SAE_PEER_CANDIDATES: usize = 4;
+/// Exactly one peer Commit is answered per session. Every Confirm we send lets the sender test one
+/// password guess offline (a rogue AP builds each Commit from a different guess), so answering
+/// several Commits would multiply a rogue AP's guesses per session. A spoofed first Commit can
+/// still make this session fail, but an attacker able to inject frames can always jam the exchange;
+/// the connect loop backs off exponentially after authentication failures.
+const MAX_SAE_PEER_CANDIDATES: usize = 1;
 
 /// Stateful WPA3-SAE (Group 19, NIST P-256) authentication session.
 /// All secret scalars and derived keys are automatically zeroized on drop.
-/// Supports up to 4 peer Commit candidates before Confirm succeeds so a single spoofed
-/// Commit frame cannot DoS/latch the session against the legitimate AP.
 pub struct SaeSession {
     pwe: ProjectivePoint,
     rand_scalar: Scalar,
@@ -280,7 +288,7 @@ impl SaeSession {
 
     /// Process an AP's SAE Commit payload (bytes after the 6-byte Auth fixed header),
     /// derive `K`, `KCK`, `PMK`, `PMKID`, and return our SAE Confirm payload (`[send_confirm(2)] [confirm(32)]`).
-    /// Accepts up to 4 distinct peer Commits prior to Confirm so a spoofed Commit cannot DoS the real AP.
+    /// Only the first valid peer Commit is answered (see [`MAX_SAE_PEER_CANDIDATES`]).
     pub fn handle_peer_commit(&mut self, payload: &[u8]) -> Result<Vec<u8>> {
         if self.confirmed {
             bail!("SAE peer Commit rejected (session already confirmed)");
@@ -515,14 +523,15 @@ mod tests {
         let valid_confirm = ap.handle_peer_commit(&sta_commit); // duplicate on AP rejected too
         assert!(valid_confirm.is_err());
 
-        // 6. Spoofed peer Commit before real AP Commit must NOT DoS the real AP's Commit + Confirm!
+        // 6. Only ONE peer Commit is ever answered per session: a second Commit (e.g. a rogue AP
+        //    trying another password guess) gets no Confirm, so it yields no extra offline guess.
         let mut sta2 = SaeSession::new("anti-dos-pass", ap_mac, sta_mac).unwrap();
         let sta2_commit = sta2.build_commit_payload(None);
-        let attacker = SaeSession::new("attacker-guess", sta_mac, ap_mac).unwrap();
-        let _ = sta2.handle_peer_commit(&attacker.build_commit_payload(None)).unwrap();
         let mut real_ap = SaeSession::new("anti-dos-pass", sta_mac, ap_mac).unwrap();
         let real_ap_commit = real_ap.build_commit_payload(None);
         let _sta2_confirm = sta2.handle_peer_commit(&real_ap_commit).unwrap();
+        let attacker = SaeSession::new("attacker-guess", sta_mac, ap_mac).unwrap();
+        assert!(sta2.handle_peer_commit(&attacker.build_commit_payload(None)).is_err());
         let real_ap_confirm = real_ap.handle_peer_commit(&sta2_commit).unwrap();
         let res = sta2.handle_peer_confirm(&real_ap_confirm).unwrap();
         assert_ne!(res.pmk, [0u8; 32]);

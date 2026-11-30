@@ -8,6 +8,7 @@ description = "egui control panel and StatusNotifierItem system tray for nexum-r
 [dependencies]
 anyhow = "1"
 nexum-bt = { path = "../nexum-bt" }
+nexum-bthost = { path = "../nexum-bthost" }
 nexum-dnsd = { path = "../nexum-dnsd" }
 nexum-eth = { path = "../nexum-eth" }
 nexum-netd = { path = "../nexum-netd" }

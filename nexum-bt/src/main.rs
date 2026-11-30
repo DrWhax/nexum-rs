@@ -137,6 +137,16 @@ async fn write_vhci_checked(vhci: &VhciDevice, pkt_type: u8, payload: &[u8]) -> 
             );
             Ok(())
         }
+        // ENXIO/ENODEV: the host side of hciN is down (rfkill, `hciconfig down`, or still
+        // initialising after a restart). `hci_recv_frame()` refuses frames in that state; dropping
+        // them is correct, exiting would turn every stray event into a restart loop.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENXIO) | Some(libc::ENODEV)) => {
+            debug!(
+                pkt_type = format_args!("0x{:02x}", pkt_type),
+                "Kernel hciN is down (ENXIO/ENODEV); dropping controller packet"
+            );
+            Ok(())
+        }
         Err(e) => Err(e).context("Failed writing packet to /dev/vhci"),
     }
 }
@@ -350,8 +360,20 @@ async fn main() -> Result<()> {
     let rx_tracker = Arc::clone(&sco_tracker);
     let rx_fw = Arc::clone(&firewall);
     let mut rx_task = tokio::spawn(async move {
+        let mut revoke_tick = tokio::time::interval(Duration::from_secs(1));
+        revoke_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
+                _ = revoke_tick.tick() => {
+                    // Disconnect links the policy no longer permits (pairing window closed,
+                    // allowlist entry removed, policy tightened) even if they are idle.
+                    let cmds = rx_fw.lock().await.revoke_stale_links();
+                    for cmd in cmds {
+                        if let Err(e) = rx_usb.send_hci_command(&cmd).await {
+                            warn!("Failed sending firewall revocation disconnect: {e}");
+                        }
+                    }
+                }
                 maybe_evt = rx.events.recv() => {
                     let Some(evt) = maybe_evt else {
                         bail!("USB Interrupt IN reader exited unexpectedly");

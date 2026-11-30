@@ -528,6 +528,24 @@ pub fn open_dhcpv4_packet_socket(ifindex: u32) -> Result<std::os::fd::OwnedFd> {
             std::io::Error::last_os_error()
         );
     }
+    // Lock the filter so the zero-capability worker that receives this socket can never detach or
+    // replace it (defence in depth on top of NetWorkerStrict killing setsockopt).
+    let one: libc::c_int = 1;
+    let lrc = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LOCK_FILTER,
+            (&one as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if lrc < 0 {
+        bail!(
+            "SO_LOCK_FILTER(DHCPv4 BPF) failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
 
     let mut sll: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
     sll.sll_family = libc::AF_PACKET as u16;

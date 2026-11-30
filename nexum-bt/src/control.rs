@@ -22,7 +22,13 @@ pub const DEFAULT_CONTROL_SOCKET: &str = "/run/nexum-bt/control.sock";
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum ControlRequest {
     Status,
-    OpenPairing { secs: u64 },
+    /// Open a pairing window. With `addr`, only that peer may connect through it; without, the
+    /// window binds to the first new peer that connects. Either way it admits one new peer.
+    OpenPairing {
+        secs: u64,
+        #[serde(default)]
+        addr: Option<String>,
+    },
     ClosePairing,
     SetPolicy {
         block_a2mp: Option<bool>,
@@ -215,13 +221,17 @@ pub fn spawn_control_server(
 async fn handle_request(ctx: &ControlContext, req: ControlRequest) -> ControlResponse {
     match req {
         ControlRequest::Status => ControlResponse::Status(build_status(ctx).await),
-        ControlRequest::OpenPairing { secs } => {
+        ControlRequest::OpenPairing { secs, addr } => {
+            let target = match addr.as_deref().map(BdAddr::parse).transpose() {
+                Ok(t) => t,
+                Err(e) => return ControlResponse::Error { message: e },
+            };
             // Cap pairing window to 600s (10 min) to prevent Instant+Duration overflow panic & indefinite open pairing
             let bounded_secs = secs.min(600);
             ctx.firewall
                 .lock()
                 .await
-                .open_pairing_window_for(Duration::from_secs(bounded_secs));
+                .open_pairing_window_for_addr(Duration::from_secs(bounded_secs), target);
             ControlResponse::Status(build_status(ctx).await)
         }
         ControlRequest::ClosePairing => {

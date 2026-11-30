@@ -10,6 +10,9 @@ mod top;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use nexum_bt::control::{ControlRequest, ControlResponse, DEFAULT_CONTROL_SOCKET, DaemonStatus};
+use nexum_bthost::control::{
+    BtHostRequest, BtHostResponse, BtHostStatus, DEFAULT_BTHOST_CONTROL_SOCKET,
+};
 use nexum_dnsd::config::DEFAULT_DNS_CONTROL_SOCKET;
 use nexum_dnsd::control::{DnsControlRequest, DnsControlResponse, DnsDaemonStatus};
 use nexum_eth::control::{
@@ -98,6 +101,32 @@ enum TopCmd {
         #[command(subcommand)]
         cmd: BtCmd,
     },
+    /// Manage the pure-Rust Classic audio host (`nexum-bthost`): pairing, confirmation, connections
+    Audio {
+        #[command(subcommand)]
+        cmd: AudioCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum AudioCmd {
+    Status,
+    /// Open a pairing window for one device and connect to it; then confirm with `audio confirm`
+    Pair {
+        mac: String,
+        #[arg(long, default_value_t = 120)]
+        secs: u64,
+    },
+    /// Accept the pending pairing for MAC (check the code on the device first, if it shows one)
+    Confirm { mac: String },
+    /// Reject the pending pairing for MAC
+    Reject { mac: String },
+    /// Close the pairing window (rejects any pending confirmation)
+    Lock,
+    Connect { mac: String },
+    Disconnect { mac: String },
+    /// Forget a paired device (deletes its link key)
+    Remove { mac: String },
 }
 
 #[derive(Subcommand, Debug)]
@@ -123,6 +152,10 @@ enum WifiCmd {
     Forget {
         ssid: String,
     },
+    /// Turn Wi-Fi on (start nexum-wifi-prep + nexum-wifi)
+    On,
+    /// Turn Wi-Fi off (stop nexum-wifi; the AX201 is reset, radio off)
+    Off,
 }
 
 #[derive(Subcommand, Debug)]
@@ -182,6 +215,82 @@ enum BtCmd {
     Travel,
     /// Switch to Full Mode (`nexum-bt` + `bluetooth.service`)
     Full,
+    /// Turn Bluetooth on: start the stack enabled at boot, or the one given with --mode
+    On {
+        /// bthost (Classic audio + BLE host), full (nexum-bt + BlueZ) or travel (nexum-ble)
+        #[arg(long)]
+        mode: Option<String>,
+    },
+    /// Turn Bluetooth off: stop every Bluetooth stack (the controller is reset, radio off)
+    Off,
+}
+
+/// Bluetooth stack services; exactly one may run at a time.
+const BT_STACK_UNITS: [&str; 4] = [
+    "nexum-bthost.service",
+    "nexum-bt.service",
+    "nexum-ble.service",
+    "bluetooth.service",
+];
+
+fn bt_units_for_mode(mode: &str) -> Result<&'static [&'static str]> {
+    Ok(match mode {
+        "bthost" => &["nexum-bthost.service"],
+        "full" => &["nexum-bt.service", "bluetooth.service"],
+        "travel" => &["nexum-ble.service"],
+        other => bail!("Unknown Bluetooth mode '{}' (use bthost, full or travel)", sanitize_display(other, 16)),
+    })
+}
+
+fn unit_is_enabled(unit: &str) -> bool {
+    Command::new("/usr/bin/systemctl")
+        .args(["is-enabled", "--quiet", unit])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// The Bluetooth stack enabled at boot (bthost, then full, then travel), defaulting to bthost.
+fn preferred_bt_mode() -> &'static str {
+    if unit_is_enabled("nexum-bthost.service") {
+        "bthost"
+    } else if unit_is_enabled("nexum-bt.service") {
+        "full"
+    } else if unit_is_enabled("nexum-ble.service") {
+        "travel"
+    } else {
+        "bthost"
+    }
+}
+
+/// Run systemctl with the terminal attached so it can ask for authentication (polkit) if needed.
+fn run_systemctl_interactive(args: &[&str]) -> Result<()> {
+    let status = Command::new("/usr/bin/systemctl")
+        .args(args)
+        .status()
+        .with_context(|| format!("Failed executing /usr/bin/systemctl {:?}", args))?;
+    if !status.success() {
+        bail!("systemctl {} failed ({status})", args.join(" "));
+    }
+    Ok(())
+}
+
+/// Stop every Bluetooth stack except `keep`, then start `keep`.
+fn switch_bt_stack(keep: &[&str]) -> Result<()> {
+    let stop: Vec<&str> = BT_STACK_UNITS
+        .iter()
+        .copied()
+        .filter(|u| !keep.contains(u))
+        .collect();
+    let mut args = vec!["stop"];
+    args.extend(stop);
+    let _ = run_systemctl_interactive(&args);
+    if !keep.is_empty() {
+        let mut args = vec!["start"];
+        args.extend_from_slice(keep);
+        run_systemctl_interactive(&args)?;
+    }
+    Ok(())
 }
 
 fn ipc_call<Req: Serialize, Resp: DeserializeOwned>(sock: &str, req: &Req) -> Result<Resp> {
@@ -247,20 +356,51 @@ fn bt_call(req: &ControlRequest) -> Result<DaemonStatus> {
     }
 }
 
-fn run_systemctl(args: &[&str]) -> Result<()> {
-    let out = Command::new("/usr/bin/systemctl")
-        .args(args)
-        .output()
-        .with_context(|| format!("Failed executing /usr/bin/systemctl {:?}", args))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        bail!(
-            "systemctl {} failed: {}",
-            args.join(" "),
-            sanitize_display(&stderr, 160)
+fn bthost_call(req: &BtHostRequest) -> Result<BtHostStatus> {
+    match ipc_call::<_, BtHostResponse>(DEFAULT_BTHOST_CONTROL_SOCKET, req)? {
+        BtHostResponse::Status(s) => Ok(s),
+        BtHostResponse::Error { message } => bail!("{}", sanitize_display(&message, 200)),
+    }
+}
+
+fn print_bthost(s: &BtHostStatus) {
+    println!(
+        "Classic audio host: local={}  pairing={}",
+        sanitize_display(&s.local_bd_addr, 24),
+        match &s.pairing_target {
+            Some(t) if s.pairing_remaining_secs > 0 => {
+                format!("open for {} ({}s)", sanitize_display(t, 24), s.pairing_remaining_secs)
+            }
+            _ => "closed".to_string(),
+        }
+    );
+    if let Some(p) = &s.pending_confirmation {
+        let addr = sanitize_display(&p.addr, 24);
+        if p.remote_has_display {
+            println!(
+                "  PAIRING CONFIRMATION PENDING for {addr}: code {:06} — accept ONLY if the device shows the same code ({}s left)",
+                p.numeric_value, p.expires_in_secs
+            );
+        } else {
+            println!(
+                "  PAIRING CONFIRMATION PENDING for {addr} (device has no display; accept only if you are pairing it right now, {}s left)",
+                p.expires_in_secs
+            );
+        }
+        println!("  -> nexumctl audio confirm {addr}   |   nexumctl audio reject {addr}");
+    }
+    for d in &s.paired_devices {
+        println!("  paired: {}", sanitize_display(d, 80));
+    }
+    for p in &s.connected_peers {
+        println!(
+            "  connected: {} ({})  enc={}  codec={}",
+            sanitize_display(&p.addr, 24),
+            sanitize_display(&p.name, 48),
+            p.encrypted,
+            sanitize_display(p.active_codec.as_deref().unwrap_or("-"), 16)
         );
     }
-    Ok(())
 }
 
 fn print_wifi(w: &WifiDaemonStatus) {
@@ -426,7 +566,31 @@ fn main() -> Result<()> {
                 }
                 match &bt {
                     Some(b) => print_bt(b),
-                    None => println!("Bluetooth:    OFFLINE (or Travel Mode)"),
+                    None => match bthost_call(&BtHostRequest::Status) {
+                        Ok(b) => {
+                            let mut devs: Vec<String> = b
+                                .connected_peers
+                                .iter()
+                                .map(|p| sanitize_display(&p.name, 32))
+                                .collect();
+                            devs.extend(
+                                b.ble_devices
+                                    .iter()
+                                    .filter(|d| d.connected)
+                                    .map(|d| sanitize_display(&d.device_name, 32)),
+                            );
+                            println!(
+                                "Bluetooth:    ON (nexum-bthost)  connected={}{}",
+                                if devs.is_empty() { "none".to_string() } else { devs.join(", ") },
+                                if b.pending_confirmation.is_some() {
+                                    "  PAIRING CONFIRMATION PENDING (nexumctl audio status)"
+                                } else {
+                                    ""
+                                }
+                            );
+                        }
+                        Err(_) => println!("Bluetooth:    OFFLINE (or Travel Mode)"),
+                    },
                 }
                 match &net {
                     Some(n) => print_net(n),
@@ -462,6 +626,14 @@ fn main() -> Result<()> {
             }
         },
         TopCmd::Wifi { cmd } => match cmd {
+            WifiCmd::On => {
+                run_systemctl_interactive(&["start", "nexum-wifi-prep.service", "nexum-wifi.service"])?;
+                println!("Wi-Fi on (nexum-wifi started)");
+            }
+            WifiCmd::Off => {
+                run_systemctl_interactive(&["stop", "nexum-wifi.service"])?;
+                println!("Wi-Fi off (nexum-wifi stopped, radio reset)");
+            }
             WifiCmd::Status => {
                 let st = wifi_call(&WifiControlRequest::Status)?;
                 if cli.json {
@@ -704,7 +876,7 @@ fn main() -> Result<()> {
                 }
             }
             BtCmd::Pair { secs } => {
-                let st = bt_call(&ControlRequest::OpenPairing { secs })?;
+                let st = bt_call(&ControlRequest::OpenPairing { secs, addr: None })?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&st)?);
                 } else {
@@ -736,16 +908,49 @@ fn main() -> Result<()> {
                 }
             }
             BtCmd::Travel => {
-                let _ = run_systemctl(&["stop", "bluetooth.service", "nexum-bt.service"]);
-                run_systemctl(&["start", "nexum-ble.service"])?;
+                switch_bt_stack(bt_units_for_mode("travel")?)?;
                 println!("Switched Bluetooth to Travel Mode (nexum-ble — zero bluetooth.ko)");
             }
             BtCmd::Full => {
-                let _ = run_systemctl(&["stop", "nexum-ble.service"]);
-                run_systemctl(&["start", "nexum-bt.service", "bluetooth.service"])?;
+                switch_bt_stack(bt_units_for_mode("full")?)?;
                 println!("Switched Bluetooth to Full Mode (nexum-bt + BlueZ)");
             }
+            BtCmd::On { mode } => {
+                let mode = mode.unwrap_or_else(|| preferred_bt_mode().to_string());
+                switch_bt_stack(bt_units_for_mode(&mode)?)?;
+                println!("Bluetooth on ({mode})");
+            }
+            BtCmd::Off => {
+                switch_bt_stack(&[])?;
+                println!("Bluetooth off (all Bluetooth stacks stopped)");
+            }
         },
+        TopCmd::Audio { cmd } => {
+            let st = match cmd {
+                AudioCmd::Status => bthost_call(&BtHostRequest::Status)?,
+                AudioCmd::Pair { mac, secs } => {
+                    bthost_call(&BtHostRequest::OpenPairing { secs, addr: mac.clone() })?;
+                    bthost_call(&BtHostRequest::Connect { addr: mac })?
+                }
+                AudioCmd::Confirm { mac } => {
+                    bthost_call(&BtHostRequest::ConfirmPairing { addr: mac, accept: true })?
+                }
+                AudioCmd::Reject { mac } => {
+                    bthost_call(&BtHostRequest::ConfirmPairing { addr: mac, accept: false })?
+                }
+                AudioCmd::Lock => bthost_call(&BtHostRequest::ClosePairing)?,
+                AudioCmd::Connect { mac } => bthost_call(&BtHostRequest::Connect { addr: mac })?,
+                AudioCmd::Disconnect { mac } => {
+                    bthost_call(&BtHostRequest::Disconnect { addr: mac })?
+                }
+                AudioCmd::Remove { mac } => bthost_call(&BtHostRequest::RemoveDevice { addr: mac })?,
+            };
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                print_bthost(&st);
+            }
+        }
     }
 
     Ok(())

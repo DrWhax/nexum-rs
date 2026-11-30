@@ -3,7 +3,10 @@
 //! Shared by both standalone `nexum-ble` (Travel Mode) and unified dual-mode `nexum-bthost`
 //! (Classic BR/EDR A2DP/AVRCP/HFP + BLE HID simultaneously on one Intel AX201 radio).
 
-use crate::hid_guard::{report_map_sha256, validate_report_map};
+use crate::hid_guard::{
+    CANONICAL_MOUSE_REPORT_MAP, MouseTranslator, NEUTRAL_UHID_PRODUCT, NEUTRAL_UHID_VENDOR,
+    NEUTRAL_UHID_VERSION, report_map_sha256, validate_report_map,
+};
 use crate::uhid::{UhidConfig, UhidDevice};
 use anyhow::{Context, Result, anyhow, bail};
 use bt_hci::controller::ExternalController;
@@ -118,7 +121,9 @@ impl BondStore {
         {
             existing.addr_type = dev.addr_type;
             existing.device_name = dev.device_name;
-            existing.allow_keyboard = existing.allow_keyboard || dev.allow_keyboard;
+            // Re-importing / re-pairing states the policy explicitly; it must be able to turn
+            // keyboard pass-through back OFF (previously it could only ever be OR-ed on).
+            existing.allow_keyboard = dev.allow_keyboard;
             if reset_pin {
                 existing.report_map_sha256 = None;
             }
@@ -297,15 +302,23 @@ pub fn import_bluez_bond_text(ini: &str, peer_mac_hint: Option<BdAddr>) -> Resul
         anyhow!("Could not infer peer BD_ADDR from BlueZ path — pass --target AA:BB:CC:DD:EE:FF")
     })?;
 
+    /// One `[...LongTermKey]` section. Fields are kept per section so Key/EDiv/Rand/EncSize can
+    /// never be mixed across sections.
+    #[derive(Default)]
+    struct LtkSection {
+        key: Option<Zeroizing<String>>,
+        ediv: Option<String>,
+        rand: Option<String>,
+        enc_size: Option<String>,
+        authenticated: Option<String>,
+    }
+
     let mut section = String::new();
     let mut name: Option<String> = None;
     let mut addr_type = "random".to_string();
-    let mut ltk_hex: Option<String> = None;
-    let mut ltk_ediv: u16 = 0;
-    let mut ltk_rand: u64 = 0;
-    let mut ltk_enc_size: u8 = 16;
-    let mut ltk_auth: u8 = 0;
-    let mut irk_hex: Option<String> = None;
+    // Preference order: [LongTermKey] (BlueZ LESC), then [PeripheralLongTermKey], then [SlaveLongTermKey].
+    let mut ltk_sections: [LtkSection; 3] = Default::default();
+    let mut irk_hex: Option<Zeroizing<String>> = None;
 
     for raw in ini.lines() {
         let line = raw.trim();
@@ -321,69 +334,79 @@ pub fn import_bluez_bond_text(ini: &str, peer_mac_hint: Option<BdAddr>) -> Resul
         };
         let k = k.trim();
         let v = v.trim();
-        match section.as_str() {
-            "General" => match k {
-                "Name" => name = Some(v.to_string()),
-                "AddressType" => {
-                    addr_type = if v.eq_ignore_ascii_case("public") {
-                        "public".to_string()
-                    } else {
-                        "random".to_string()
-                    };
-                }
+        let ltk_idx = match section.as_str() {
+            "LongTermKey" => Some(0),
+            "PeripheralLongTermKey" => Some(1),
+            "SlaveLongTermKey" => Some(2),
+            _ => None,
+        };
+        if let Some(idx) = ltk_idx {
+            let sec = &mut ltk_sections[idx];
+            match k {
+                "Key" => sec.key = Some(Zeroizing::new(v.to_string())),
+                "EDiv" => sec.ediv = Some(v.to_string()),
+                "Rand" => sec.rand = Some(v.to_string()),
+                "EncSize" => sec.enc_size = Some(v.to_string()),
+                "Authenticated" => sec.authenticated = Some(v.to_string()),
                 _ => {}
-            },
-            "PeripheralLongTermKey" | "LongTermKey" | "SlaveLongTermKey" => {
-                if section == "SlaveLongTermKey" && ltk_hex.is_some() {
-                    continue;
-                }
-                match k {
-                    "Key" => ltk_hex = Some(v.to_string()),
-                    "EDiv" => ltk_ediv = v.parse().unwrap_or(0),
-                    "Rand" => ltk_rand = v.parse().unwrap_or(0),
-                    "EncSize" => ltk_enc_size = v.parse().unwrap_or(16),
-                    "Authenticated" => ltk_auth = v.parse().unwrap_or(0),
-                    _ => {}
-                }
             }
-            "IdentityResolvingKey" => {
-                if k == "Key" {
-                    irk_hex = Some(v.to_string());
-                }
+            continue;
+        }
+        match (section.as_str(), k) {
+            ("General", "Name") => name = Some(v.to_string()),
+            ("General", "AddressType") => {
+                addr_type = if v.eq_ignore_ascii_case("public") {
+                    "public".to_string()
+                } else {
+                    "random".to_string()
+                };
             }
+            ("IdentityResolvingKey", "Key") => irk_hex = Some(Zeroizing::new(v.to_string())),
             _ => {}
         }
     }
 
-    let mut ltk_str = ltk_hex.ok_or_else(|| {
-        anyhow!("No [PeripheralLongTermKey] or [LongTermKey] found in BlueZ info file")
-    })?;
+    let ltk_sec = ltk_sections
+        .iter()
+        .find(|s| s.key.is_some())
+        .ok_or_else(|| anyhow!("No [LongTermKey] or [PeripheralLongTermKey] found in BlueZ info file"))?;
+    let parse_field = |field: &Option<String>, what: &str| -> Result<u64> {
+        field
+            .as_deref()
+            .ok_or_else(|| anyhow!("BlueZ LTK section is missing {what}="))?
+            .parse::<u64>()
+            .map_err(|_| anyhow!("BlueZ LTK section has an invalid {what}= value"))
+    };
+    let ltk_ediv = parse_field(&ltk_sec.ediv, "EDiv")?;
+    let ltk_rand = parse_field(&ltk_sec.rand, "Rand")?;
+    let ltk_enc_size = parse_field(&ltk_sec.enc_size, "EncSize")?;
+    let ltk_auth = parse_field(&ltk_sec.authenticated, "Authenticated")?;
     if ltk_ediv != 0 || ltk_rand != 0 {
-        ltk_str.zeroize();
-        if let Some(ref mut h) = irk_hex {
-            h.zeroize();
-        }
         bail!(
             "BlueZ bond uses BLE Legacy Pairing (EDiv={ltk_ediv}, Rand={ltk_rand}); \
              LE Secure Connections (EDiv=0, Rand=0) required."
         );
     }
     if ltk_enc_size < 16 {
-        ltk_str.zeroize();
-        if let Some(ref mut h) = irk_hex {
-            h.zeroize();
-        }
         bail!("Refusing to import weak LTK with EncSize={ltk_enc_size} (< 16 bytes)");
     }
+    // BlueZ `Authenticated=` stores the SMP key type: 0/1 legacy, 2/3 P-256 (LESC)
+    // unauthenticated/authenticated, 4 P-256 *debug* key. Only real LESC keys are accepted.
+    let security_level = match ltk_auth {
+        2 => SecurityLevel::Encrypted,
+        3 => SecurityLevel::EncryptedAuthenticated,
+        other => bail!(
+            "Refusing to import BlueZ LTK with key type Authenticated={other} \
+             (only LE Secure Connections key types 2 and 3 are accepted; 4 is a debug key)"
+        ),
+    };
 
-    let mut ltk_bytes = parse_hex_16(&ltk_str)?;
-    ltk_str.zeroize();
+    let mut ltk_bytes = parse_hex_16(ltk_sec.key.as_deref().map(String::as_str).unwrap_or(""))?;
     let ltk = LongTermKey::from_le_bytes(ltk_bytes);
     ltk_bytes.zeroize();
-    let irk = match irk_hex {
-        Some(mut h) => {
-            let mut irk_bytes = parse_hex_16(&h)?;
-            h.zeroize();
+    let irk = match &irk_hex {
+        Some(h) => {
+            let mut irk_bytes = parse_hex_16(h)?;
             let parsed = IdentityResolvingKey::from_le_bytes(irk_bytes);
             irk_bytes.zeroize();
             parsed
@@ -396,12 +419,6 @@ pub fn import_bluez_bond_text(ini: &str, peer_mac_hint: Option<BdAddr>) -> Resul
     } else {
         Address::random(peer.0)
     };
-    let security_level = if ltk_auth >= 3 {
-        SecurityLevel::EncryptedAuthenticated
-    } else {
-        SecurityLevel::Encrypted
-    };
-
     let bond = BondInformation {
         ltk,
         identity: Identity {
@@ -450,9 +467,17 @@ pub fn merge_imported_bond(
         return Ok(imported);
     };
     store.migrate_legacy();
+    if !store.use_public_local_addr && !store.bonds.is_empty() {
+        bail!(
+            "Refusing to merge a BlueZ-imported bond (public local address) into a bond store whose \
+             existing bonds were paired with a random local address: switching the store's local \
+             address mode would silently break them. Use a separate --bond-file."
+        );
+    }
     store.use_public_local_addr = true;
     for bond in imported.bonds {
-        store.bonds.retain(|b| b.identity != bond.identity);
+        // Replace by peer address (not full Identity): an IRK change must not leave a stale duplicate.
+        store.bonds.retain(|b| b.identity.addr != bond.identity.addr);
         store.bonds.push(bond);
     }
     for dev in imported.devices {
@@ -477,6 +502,18 @@ pub fn read_existing_bond_store(path: &Path) -> Result<BondStore> {
         .with_context(|| format!("Failed statting bond store {}", path.display()))?;
     if !meta.is_file() {
         bail!("Refusing non-regular BLE bond store {}", path.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            bail!(
+                "SECURITY: BLE bond store {} is owned by uid {} (expected our euid {euid})",
+                path.display(),
+                meta.uid()
+            );
+        }
     }
     if meta.len() > 256 * 1024 {
         bail!("BLE bond store {} exceeds 256 KiB safety limit", path.display());
@@ -570,10 +607,30 @@ pub fn load_or_create_bond_store(
         report_map_sha256: None,
     };
 
-    if path.exists()
-        && let Ok(mut existing) = read_existing_bond_store(path)
-        && !existing.use_public_local_addr
-    {
+    if path.exists() {
+        // Never silently replace an existing store: an unreadable or BlueZ-mode store would
+        // otherwise be overwritten on the first save, dropping every other device's bond and pin.
+        let mut existing = read_existing_bond_store(path).with_context(|| {
+            format!(
+                "Refusing --pair: existing bond store {} could not be loaded (fix or move it first)",
+                path.display()
+            )
+        })?;
+        if existing.use_public_local_addr && !existing.bonds.is_empty() {
+            bail!(
+                "Refusing --pair: bond store {} holds BlueZ-imported bonds that use the public local \
+                 address; new pairings use a random local address. Use a separate --bond-file.",
+                path.display()
+            );
+        }
+        if existing.use_public_local_addr {
+            // Bond-less BlueZ-mode store: switch to a fresh random local address for new pairings.
+            let mut addr = [0u8; 6];
+            rand::RngCore::fill_bytes(&mut OsRng, &mut addr);
+            addr[5] |= 0xc0;
+            existing.use_public_local_addr = false;
+            existing.local_random_addr = addr;
+        }
         existing.upsert_device(new_dev, true)?;
         info!(
             devices = existing.devices.len(),
@@ -1059,17 +1116,31 @@ async fn run_hid_device_worker<'a, 'stack, C>(
                                 conn.disconnect();
                                 break;
                             }
-                        } else if let Some(new_bond) = bond {
+                        } else {
+                            // In --pair mode only a real bond is acceptable: a non-bonding pairing
+                            // would forward input from a key that is never persisted or re-verified.
+                            let Some(new_bond) = bond else {
+                                warn!(%target, "SECURITY: Rejecting non-bonding pairing in --pair mode — disconnecting!");
+                                conn.disconnect();
+                                break;
+                            };
                             let mut bs = bond_lock.lock().await;
                             let prev_bonds = bs.bonds.clone();
-                            bs.bonds.retain(|b| b.identity != new_bond.identity);
-                            bs.bonds.push(new_bond);
+                            // Replace by peer address: an IRK change must not leave a stale duplicate.
+                            bs.bonds.retain(|b| b.identity.addr != new_bond.identity.addr);
+                            bs.bonds.push(new_bond.clone());
                             if let Err(e) = save_bond_store(&cfg.bond_file, &bs) {
                                 warn!("SECURITY: Failed saving new BLE bond file ({e}) — rolling back & disconnecting!");
+                                // Roll back trouble-host's in-RAM bond table as well as the file side.
+                                let _ = stack.remove_bond_information(new_bond.identity);
+                                for b in prev_bonds.iter().filter(|b| b.identity.addr == new_bond.identity.addr) {
+                                    let _ = stack.add_bond_information(b.clone());
+                                }
                                 bs.bonds = prev_bonds;
                                 conn.disconnect();
                                 break;
                             }
+                            // One pairing per --pair session: later connections must use the bond.
                             pairing_allowed = false;
                             let _ = conn.set_bondable(false);
                         }
@@ -1097,8 +1168,10 @@ async fn run_hid_device_worker<'a, 'stack, C>(
                     ConnectionEvent::RequestConnectionParams(_) => {
                         debug!(%target, "Deferring unauthenticated RequestConnectionParams before SMP encryption");
                     }
-                    other => {
-                        debug!(%target, ?other, "Connection event during security setup");
+                    _ => {
+                        // Never Debug-print ConnectionEvent: `Encrypted { bond: Some(..) }` carries
+                        // the LTK, whose type derives Debug.
+                        debug!(%target, "Ignoring other connection event during security setup");
                     }
                 }
             }
@@ -1185,299 +1258,333 @@ where
         .map_err(|e| anyhow!("GattClient::new failed: {e:?}"))?;
 
     let session_res = join(client.task(), async {
-        let (vendor, product, version, rmap_buf, control_point_char, listeners) =
-            tokio::time::timeout(Duration::from_secs(15), async {
-                let (vendor, product, version) = read_pnp_id(&client)
-                    .await
-                    .unwrap_or((0x046D, 0xB027, 0x0009));
-                info!(
-                    %target,
-                    vendor = format_args!("0x{:04x}", vendor),
-                    product = format_args!("0x{:04x}", product),
-                    version = format_args!("0x{:04x}", version),
-                    "HID device PnP ID"
-                );
-
-                let hid_services = client
-                    .services_by_uuid(&Uuid::new_short(UUID_HID_SERVICE))
-                    .await
-                    .map_err(|e| anyhow!("Failed discovering HID service 0x1812: {e:?}"))?;
-                let hid_service = hid_services
-                    .first()
-                    .ok_or_else(|| anyhow!("Peripheral does not expose HID Service 0x1812"))?
-                    .clone();
-                let chars = client
-                    .characteristics::<32>(&hid_service)
-                    .await
-                    .map_err(|e| anyhow!("Failed discovering HID characteristics: {e:?}"))?;
-
-                let mut report_map_char = None;
-                let mut protocol_mode_char = None;
-                let mut control_point_char = None;
-                let mut report_chars = Vec::new();
-                for ch in chars {
-                    if ch.uuid == Uuid::new_short(UUID_HID_REPORT_MAP) {
-                        report_map_char = Some(ch);
-                    } else if ch.uuid == Uuid::new_short(UUID_HID_PROTOCOL_MODE) {
-                        protocol_mode_char = Some(ch);
-                    } else if ch.uuid == Uuid::new_short(UUID_HID_CONTROL_POINT) {
-                        control_point_char = Some(ch);
-                    } else if ch.uuid == Uuid::new_short(UUID_HID_REPORT) {
-                        report_chars.push(ch);
-                    }
-                }
-
-                if let Some(pm) = &protocol_mode_char {
-                    let _ = client.write_characteristic_without_response(pm, &[0x01]).await;
-                }
-
-                let rmap_ch =
-                    report_map_char.ok_or_else(|| anyhow!("HID Report Map (0x2A4B) not found"))?;
-                let mut rmap_buf = vec![0u8; 4096];
-                let rmap_len = client
-                    .read_characteristic(&rmap_ch, &mut rmap_buf)
-                    .await
-                    .map_err(|e| anyhow!("Failed reading HID Report Map 0x2A4B: {e:?}"))?;
-                rmap_buf.truncate(rmap_len);
-
-                let mut listeners = Vec::new();
-                for ch in &report_chars {
-                    if ch.cccd_handle.is_none() {
-                        continue;
-                    }
-                    let (report_id, report_type) = match client
-                        .descriptor_by_uuid::<[u8], [u8]>(ch, &Uuid::new_short(UUID_REPORT_REF))
-                        .await
-                    {
-                        Ok(desc) => {
-                            let mut ref_buf = [0u8; 4];
-                            match client.read_handle(desc.handle(), &mut ref_buf).await {
-                                Ok(n) if n >= 2 => (ref_buf[0], ref_buf[1]),
-                                _ => (0, 1),
-                            }
-                        }
-                        Err(_) => (0, 1),
-                    };
-                    if report_type != 1 {
-                        continue;
-                    }
-                    match client.subscribe(ch, false).await {
-                        Ok(listener) => {
-                            info!(%target, handle = ch.handle, report_id, "Subscribed to HID Input Report");
-                            listeners.push((report_id, listener));
-                        }
-                        Err(e) => {
-                            warn!(%target, handle = ch.handle, "Failed subscribing to HID Report: {e:?}");
-                        }
-                    }
-                }
-
-                Ok::<_, anyhow::Error>((
-                    vendor,
-                    product,
-                    version,
-                    rmap_buf,
-                    control_point_char,
-                    listeners,
-                ))
-            })
-            .await
-            .map_err(|_| anyhow!("Timed out after 15s during BLE GATT HID discovery"))??;
-
-        let rmap_len = rmap_buf.len();
-        validate_report_map(&rmap_buf, !allow_keyboard)
-            .with_context(|| format!("SECURITY: Rejected HID Report Map for {target_str}"))?;
-
-        let rmap_hash = report_map_sha256(&rmap_buf);
-        {
-            let mut bs = bond_lock.lock().await;
-            match bs.device_pin(target_str) {
-                Some(pinned) => {
-                    if pinned != rmap_hash {
-                        bail!(
-                            "SECURITY: HID Report Map SHA-256 MISMATCH for {target_str}! Expected {pinned}, got {rmap_hash}."
+        let res = async {
+            let (rmap_buf, control_point_char, listeners) =
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    // PnP ID is informational only: it is NEVER passed to /dev/uhid, because the
+                    // kernel binds specialised HID drivers by vendor/product (driver-selection bypass).
+                    if let Some((vendor, product, version)) = read_pnp_id(&client).await {
+                        info!(
+                            %target,
+                            vendor = format_args!("0x{:04x}", vendor),
+                            product = format_args!("0x{:04x}", product),
+                            version = format_args!("0x{:04x}", version),
+                            "HID device PnP ID (informational; not forwarded to UHID)"
                         );
                     }
-                    info!(%target, sha256 = %rmap_hash, bytes = rmap_len, "Verified pinned HID Report Map SHA-256");
-                }
-                None => {
-                    info!(%target, sha256 = %rmap_hash, bytes = rmap_len, "Pinning HID Report Map SHA-256 (TOFU)");
-                    bs.set_device_pin(target_str, rmap_hash.clone());
-                    if let Err(e) = save_bond_store(&cfg.bond_file, &bs) {
-                        // Fail closed: revert in-memory TOFU pin if persistence fails!
-                        for d in &mut bs.devices {
-                            if d.addr.eq_ignore_ascii_case(target_str) {
-                                d.report_map_sha256 = None;
+
+                    let hid_services = client
+                        .services_by_uuid(&Uuid::new_short(UUID_HID_SERVICE))
+                        .await
+                        .map_err(|e| anyhow!("Failed discovering HID service 0x1812: {e:?}"))?;
+                    let hid_service = hid_services
+                        .first()
+                        .ok_or_else(|| anyhow!("Peripheral does not expose HID Service 0x1812"))?
+                        .clone();
+                    let chars = client
+                        .characteristics::<32>(&hid_service)
+                        .await
+                        .map_err(|e| anyhow!("Failed discovering HID characteristics: {e:?}"))?;
+
+                    let mut report_map_char = None;
+                    let mut protocol_mode_char = None;
+                    let mut control_point_char = None;
+                    let mut report_chars = Vec::new();
+                    for ch in chars {
+                        if ch.uuid == Uuid::new_short(UUID_HID_REPORT_MAP) {
+                            report_map_char = Some(ch);
+                        } else if ch.uuid == Uuid::new_short(UUID_HID_PROTOCOL_MODE) {
+                            protocol_mode_char = Some(ch);
+                        } else if ch.uuid == Uuid::new_short(UUID_HID_CONTROL_POINT) {
+                            control_point_char = Some(ch);
+                        } else if ch.uuid == Uuid::new_short(UUID_HID_REPORT) {
+                            report_chars.push(ch);
+                        }
+                    }
+
+                    if let Some(pm) = &protocol_mode_char {
+                        let _ = client.write_characteristic_without_response(pm, &[0x01]).await;
+                    }
+
+                    let rmap_ch =
+                        report_map_char.ok_or_else(|| anyhow!("HID Report Map (0x2A4B) not found"))?;
+                    let mut rmap_buf = vec![0u8; 4096];
+                    let rmap_len = client
+                        .read_characteristic(&rmap_ch, &mut rmap_buf)
+                        .await
+                        .map_err(|e| anyhow!("Failed reading HID Report Map 0x2A4B: {e:?}"))?;
+                    rmap_buf.truncate(rmap_len);
+
+                    let mut listeners = Vec::new();
+                    for ch in &report_chars {
+                        if ch.cccd_handle.is_none() {
+                            continue;
+                        }
+                        let (report_id, report_type) = match client
+                            .descriptor_by_uuid::<[u8], [u8]>(ch, &Uuid::new_short(UUID_REPORT_REF))
+                            .await
+                        {
+                            Ok(desc) => {
+                                let mut ref_buf = [0u8; 4];
+                                match client.read_handle(desc.handle(), &mut ref_buf).await {
+                                    Ok(n) if n >= 2 => (ref_buf[0], ref_buf[1]),
+                                    _ => (0, 1),
+                                }
+                            }
+                            Err(_) => (0, 1),
+                        };
+                        if report_type != 1 {
+                            continue;
+                        }
+                        match client.subscribe(ch, false).await {
+                            Ok(listener) => {
+                                info!(%target, handle = ch.handle, report_id, "Subscribed to HID Input Report");
+                                listeners.push((report_id, listener));
+                            }
+                            Err(e) => {
+                                warn!(%target, handle = ch.handle, "Failed subscribing to HID Report: {e:?}");
                             }
                         }
-                        if let Some(first) = bs.devices.first()
-                            && first.addr.eq_ignore_ascii_case(target_str)
-                        {
-                            bs.report_map_sha256 = None;
+                    }
+
+                    Ok::<_, anyhow::Error>((rmap_buf, control_point_char, listeners))
+                })
+                .await
+                .map_err(|_| anyhow!("Timed out after 15s during BLE GATT HID discovery"))??;
+
+            let rmap_len = rmap_buf.len();
+            // Mouse-only (default): the peripheral's descriptor never reaches the kernel. We only parse
+            // it to locate pointer fields, register the fixed canonical mouse descriptor, and re-encode
+            // every report. `--allow-keyboard` is an explicit opt-in to raw descriptor pass-through.
+            let translator = if allow_keyboard {
+                validate_report_map(&rmap_buf)
+                    .with_context(|| format!("SECURITY: Rejected HID Report Map for {target_str}"))?;
+                None
+            } else {
+                let t = MouseTranslator::from_report_map(&rmap_buf)
+                    .with_context(|| format!("SECURITY: Rejected HID Report Map for {target_str}"))?;
+                Some(Arc::new(std::sync::Mutex::new(t)))
+            };
+            let uhid_report_map: &[u8] = if translator.is_some() {
+                CANONICAL_MOUSE_REPORT_MAP
+            } else {
+                &rmap_buf
+            };
+
+            let rmap_hash = report_map_sha256(&rmap_buf);
+            {
+                let mut bs = bond_lock.lock().await;
+                match bs.device_pin(target_str) {
+                    Some(pinned) => {
+                        if pinned != rmap_hash {
+                            bail!(
+                                "SECURITY: HID Report Map SHA-256 MISMATCH for {target_str}! Expected {pinned}, got {rmap_hash}."
+                            );
                         }
-                        bail!("SECURITY: Failed persisting TOFU HID Report Map pin to {}: {e}", cfg.bond_file.display());
+                        info!(%target, sha256 = %rmap_hash, bytes = rmap_len, "Verified pinned HID Report Map SHA-256");
+                    }
+                    None => {
+                        info!(%target, sha256 = %rmap_hash, bytes = rmap_len, "Pinning HID Report Map SHA-256 (TOFU)");
+                        bs.set_device_pin(target_str, rmap_hash.clone());
+                        if let Err(e) = save_bond_store(&cfg.bond_file, &bs) {
+                            // Fail closed: revert in-memory TOFU pin if persistence fails!
+                            for d in &mut bs.devices {
+                                if d.addr.eq_ignore_ascii_case(target_str) {
+                                    d.report_map_sha256 = None;
+                                }
+                            }
+                            if let Some(first) = bs.devices.first()
+                                && first.addr.eq_ignore_ascii_case(target_str)
+                            {
+                                bs.report_map_sha256 = None;
+                            }
+                            bail!("SECURITY: Failed persisting TOFU HID Report Map pin to {}: {e}", cfg.bond_file.display());
+                        }
                     }
                 }
             }
-        }
 
-        if listeners.is_empty() {
-            bail!("No subscribable HID Input Reports found");
-        }
-        if let Some(cp) = &control_point_char {
-            let _ = client.write_characteristic_without_response(cp, &[0x01]).await;
-        }
+            if listeners.is_empty() {
+                bail!("No subscribable HID Input Reports found");
+            }
+            if let Some(cp) = &control_point_char {
+                let _ = client.write_characteristic_without_response(cp, &[0x01]).await;
+            }
 
-        let uhid = Arc::new(
-            UhidDevice::create(
-                &cfg.uhid_path,
-                &UhidConfig {
-                    name: device_name,
-                    phys: "usb-nexum-bthost",
-                    uniq: target_str,
-                    vendor,
-                    product,
-                    version,
-                    country: 0,
-                    report_map: &rmap_buf,
+            let uhid = Arc::new(
+                UhidDevice::create(
+                    &cfg.uhid_path,
+                    &UhidConfig {
+                        name: device_name,
+                        phys: "ble-nexum",
+                        uniq: target_str,
+                        vendor: NEUTRAL_UHID_VENDOR,
+                        product: NEUTRAL_UHID_PRODUCT,
+                        version: NEUTRAL_UHID_VERSION,
+                        country: 0,
+                        report_map: uhid_report_map,
+                    },
+                )
+                .await?,
+            );
+
+            let initial_reports = {
+                let mut guard = status_lock.lock().await;
+                let count = if let Some(d) = guard.devices.get_mut(dev_index) {
+                    d.connected = true;
+                    d.state = "connected".into();
+                    d.report_map_sha256 = Some(rmap_hash);
+                    d.reports_forwarded
+                } else {
+                    0
+                };
+                guard.recompute_summary();
+                write_status_file(cfg.status_file.as_deref(), &guard);
+                if let Some(shared) = live_status
+                    && let Ok(mut g) = shared.lock()
+                {
+                    *g = guard.clone();
+                }
+                count
+            };
+
+            info!(
+                %target,
+                name = %device_name,
+                reports = listeners.len(),
+                mouse_only = !allow_keyboard,
+                "Linux /dev/uhid BLE HID device LIVE (ZERO bluetooth.ko!)"
+            );
+
+            let report_counter = Arc::new(AtomicU64::new(initial_reports));
+            let mut futs = Vec::new();
+            for (report_id, mut listener) in listeners {
+                let uhid_clone = Arc::clone(&uhid);
+                let translator_clone = translator.clone();
+                let counter_clone = Arc::clone(&report_counter);
+                let status_path = cfg.status_file.clone();
+                futs.push(async move {
+                    loop {
+                        let data = listener.next().await;
+                        let bytes = data.as_ref();
+                        trace!(%target, report_id, len = bytes.len(), "BLE HID Input Report -> /dev/uhid");
+                        let sent = match &translator_clone {
+                            Some(t) => {
+                                let canonical = t
+                                    .lock()
+                                    .map(|mut t| t.translate(report_id, bytes))
+                                    .unwrap_or(None);
+                                match canonical {
+                                    Some(report) => uhid_clone.send_input_report(0, &report).await,
+                                    None => continue,
+                                }
+                            }
+                            None => uhid_clone.send_input_report(report_id, bytes).await,
+                        };
+                        if let Err(e) = sent {
+                            warn!(%target, "UHID_INPUT2 failed: {e}");
+                            break;
+                        }
+                        let count = counter_clone.fetch_add(1, Ordering::Relaxed) + 1;
+                        if count == 1 || count.is_multiple_of(100) {
+                            update_device_status(
+                                status_lock,
+                                live_status,
+                                status_path.as_deref(),
+                                dev_index,
+                                |d| d.reports_forwarded = count,
+                            )
+                            .await;
+                        }
+                    }
+                });
+            }
+
+            let conn_monitor = async {
+                loop {
+                    match conn.next().await {
+                        ConnectionEvent::Disconnected { reason } => {
+                            info!(%target, ?reason, "BLE HID peripheral disconnected");
+                            break;
+                        }
+                        ConnectionEvent::BondLost => {
+                            warn!(%target, "SECURITY: BLE BondLost mid-session — tearing down /dev/uhid!");
+                            conn.disconnect();
+                            break;
+                        }
+                        ConnectionEvent::PairingComplete {
+                            security_level,
+                            bond,
+                        } => {
+                            // Any mid-session re-pairing/re-encryption that drops security, introduces an
+                            // unbonded key, or alters our pinned bond triggers immediate /dev/uhid teardown!
+                            if matches!(security_level, SecurityLevel::NoEncryption) || bond.is_some() {
+                                warn!(%target, ?security_level, "SECURITY: Unexpected/downgraded BLE PairingComplete mid-session — tearing down /dev/uhid!");
+                                conn.disconnect();
+                                break;
+                            }
+                            let still_valid = {
+                                let bs = bond_lock.lock().await;
+                                let target_addr_check = bs.bonds.iter().find(|b| {
+                                    b.identity.addr.addr.raw() == target.0
+                                });
+                                target_addr_check.is_some_and(|exp| {
+                                    let auth_ok = !matches!(exp.security_level, SecurityLevel::EncryptedAuthenticated)
+                                        || matches!(security_level, SecurityLevel::EncryptedAuthenticated);
+                                    auth_ok
+                                        && stack.with_bond_information(|bonds| {
+                                            bonds.iter().any(|b| {
+                                                b.is_bonded
+                                                    && b.identity.addr == exp.identity.addr
+                                                    && b.ltk == exp.ltk
+                                            })
+                                        })
+                                })
+                            };
+                            if !still_valid {
+                                warn!(%target, "SECURITY: Mid-session BLE bond/LTK verification failed — tearing down /dev/uhid!");
+                                conn.disconnect();
+                                break;
+                            }
+                        }
+                        ConnectionEvent::PairingFailed(err) => {
+                            warn!(%target, ?err, "SECURITY: BLE SMP failure mid-session — tearing down /dev/uhid!");
+                            conn.disconnect();
+                            break;
+                        }
+                        ConnectionEvent::RequestConnectionParams(req) => {
+                            let _ = req.accept(None, stack).await;
+                        }
+                        _ => {}
+                    }
+                }
+            };
+
+            let all_reports = drive_all(futs);
+            embassy_futures::select::select(conn_monitor, all_reports).await;
+            let final_reports = report_counter.load(Ordering::Relaxed);
+            update_device_status(
+                status_lock,
+                live_status,
+                cfg.status_file.as_deref(),
+                dev_index,
+                |d| {
+                    d.connected = false;
+                    d.reports_forwarded = final_reports;
                 },
             )
-            .await?,
-        );
-
-        let initial_reports = {
-            let mut guard = status_lock.lock().await;
-            let count = if let Some(d) = guard.devices.get_mut(dev_index) {
-                d.connected = true;
-                d.state = "connected".into();
-                d.report_map_sha256 = Some(rmap_hash);
-                d.reports_forwarded
-            } else {
-                0
-            };
-            guard.recompute_summary();
-            write_status_file(cfg.status_file.as_deref(), &guard);
-            if let Some(shared) = live_status
-                && let Ok(mut g) = shared.lock()
-            {
-                *g = guard.clone();
-            }
-            count
-        };
-
-        info!(
-            %target,
-            name = %device_name,
-            reports = listeners.len(),
-            mouse_only = !allow_keyboard,
-            "Linux /dev/uhid BLE HID device LIVE (ZERO bluetooth.ko!)"
-        );
-
-        let report_counter = Arc::new(AtomicU64::new(initial_reports));
-        let mut futs = Vec::new();
-        for (report_id, mut listener) in listeners {
-            let uhid_clone = Arc::clone(&uhid);
-            let counter_clone = Arc::clone(&report_counter);
-            let status_path = cfg.status_file.clone();
-            futs.push(async move {
-                loop {
-                    let data = listener.next().await;
-                    let bytes = data.as_ref();
-                    trace!(%target, report_id, len = bytes.len(), "BLE HID Input Report -> /dev/uhid");
-                    if let Err(e) = uhid_clone.send_input_report(report_id, bytes).await {
-                        warn!(%target, "UHID_INPUT2 failed: {e}");
-                        break;
-                    }
-                    let count = counter_clone.fetch_add(1, Ordering::Relaxed) + 1;
-                    if count == 1 || count.is_multiple_of(100) {
-                        update_device_status(
-                            status_lock,
-                            live_status,
-                            status_path.as_deref(),
-                            dev_index,
-                            |d| d.reports_forwarded = count,
-                        )
-                        .await;
-                    }
-                }
-            });
+            .await;
+            Ok::<(), anyhow::Error>(())
         }
-
-        let conn_monitor = async {
-            loop {
-                match conn.next().await {
-                    ConnectionEvent::Disconnected { reason } => {
-                        info!(%target, ?reason, "BLE HID peripheral disconnected");
-                        break;
-                    }
-                    ConnectionEvent::BondLost => {
-                        warn!(%target, "SECURITY: BLE BondLost mid-session — tearing down /dev/uhid!");
-                        conn.disconnect();
-                        break;
-                    }
-                    ConnectionEvent::PairingComplete {
-                        security_level,
-                        bond,
-                    } => {
-                        // Any mid-session re-pairing/re-encryption that drops security, introduces an
-                        // unbonded key, or alters our pinned bond triggers immediate /dev/uhid teardown!
-                        if matches!(security_level, SecurityLevel::NoEncryption) || bond.is_some() {
-                            warn!(%target, ?security_level, "SECURITY: Unexpected/downgraded BLE PairingComplete mid-session — tearing down /dev/uhid!");
-                            conn.disconnect();
-                            break;
-                        }
-                        let still_valid = {
-                            let bs = bond_lock.lock().await;
-                            let target_addr_check = bs.bonds.iter().find(|b| {
-                                b.identity.addr.addr.raw() == target.0
-                            });
-                            target_addr_check.is_some_and(|exp| {
-                                let auth_ok = !matches!(exp.security_level, SecurityLevel::EncryptedAuthenticated)
-                                    || matches!(security_level, SecurityLevel::EncryptedAuthenticated);
-                                auth_ok
-                                    && stack.with_bond_information(|bonds| {
-                                        bonds.iter().any(|b| {
-                                            b.is_bonded
-                                                && b.identity.addr == exp.identity.addr
-                                                && b.ltk == exp.ltk
-                                        })
-                                    })
-                            })
-                        };
-                        if !still_valid {
-                            warn!(%target, "SECURITY: Mid-session BLE bond/LTK verification failed — tearing down /dev/uhid!");
-                            conn.disconnect();
-                            break;
-                        }
-                    }
-                    ConnectionEvent::PairingFailed(err) => {
-                        warn!(%target, ?err, "SECURITY: BLE SMP failure mid-session — tearing down /dev/uhid!");
-                        conn.disconnect();
-                        break;
-                    }
-                    ConnectionEvent::RequestConnectionParams(req) => {
-                        let _ = req.accept(None, stack).await;
-                    }
-                    _ => {}
-                }
-            }
-        };
-
-        let all_reports = drive_all(futs);
-        embassy_futures::select::select(conn_monitor, all_reports).await;
-        let final_reports = report_counter.load(Ordering::Relaxed);
-        update_device_status(
-            status_lock,
-            live_status,
-            cfg.status_file.as_deref(),
-            dev_index,
-            |d| {
-                d.connected = false;
-                d.reports_forwarded = final_reports;
-            },
-        )
         .await;
-        Ok::<(), anyhow::Error>(())
+        // Always drop the link when the session ends: on rejection (bad/unpinned report map,
+        // discovery timeout, UHID failure) or when report forwarding stops. Otherwise
+        // `client.task()` keeps the join alive until the peer chooses to leave.
+        if let Err(e) = &res {
+            warn!(%target, "Disconnecting BLE HID peer after session error: {e:#}");
+        }
+        conn.disconnect();
+        res
     })
     .await;
 
@@ -1588,6 +1695,29 @@ Rand=0
 
         let weak = ini.replace("EncSize=16", "EncSize=7");
         assert!(import_bluez_bond_text(&weak, Some(peer)).is_err());
+
+        // SMP key types: 4 = P-256 debug key, 0/1 = legacy; missing/garbage fields are hard errors.
+        let debug_key = ini.replace("Authenticated=2", "Authenticated=4");
+        assert!(import_bluez_bond_text(&debug_key, Some(peer)).is_err());
+        let legacy_type = ini.replace("Authenticated=2", "Authenticated=1");
+        assert!(import_bluez_bond_text(&legacy_type, Some(peer)).is_err());
+        let missing_auth = ini.replace("Authenticated=2\n", "");
+        assert!(import_bluez_bond_text(&missing_auth, Some(peer)).is_err());
+        let garbage_rand = ini.replace("Rand=0", "Rand=zero");
+        assert!(import_bluez_bond_text(&garbage_rand, Some(peer)).is_err());
+        let authenticated = ini.replace("Authenticated=2", "Authenticated=3");
+        assert!(matches!(
+            import_bluez_bond_text(&authenticated, Some(peer)).unwrap().bonds[0].security_level,
+            SecurityLevel::EncryptedAuthenticated
+        ));
+
+        // Fields from a second LTK section must not leak into the chosen one.
+        let mixed = format!("{ini}\n[SlaveLongTermKey]\nKey=FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\nEDiv=42\nRand=7\n");
+        let mixed_store = import_bluez_bond_text(&mixed, Some(peer)).unwrap();
+        assert_eq!(
+            mixed_store.bonds[0].ltk.to_le_bytes(),
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        );
     }
 
     #[test]

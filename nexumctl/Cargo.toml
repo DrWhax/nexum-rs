@@ -11,6 +11,7 @@ clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
 libc = "0.2"
 nexum-bt = { path = "../nexum-bt" }
+nexum-bthost = { path = "../nexum-bthost" }
 nexum-dnsd = { path = "../nexum-dnsd" }
 nexum-eth = { path = "../nexum-eth" }
 nexum-netd = { path = "../nexum-netd" }

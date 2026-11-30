@@ -55,8 +55,12 @@ port = 443
 tls_dns_name = "cloudflare-dns.com"
 http_endpoint = "/dns-query"
 
-# Tailscale MagicDNS split-DNS (coexists with `tailscale set --accept-dns=false`)
+# Tailscale MagicDNS split-DNS (coexists with `tailscale set --accept-dns=false`).
+# Only this tailnet's own suffix: the bare "ts.net." would send every tailnet's names in plaintext.
 [[split_dns]]
-domains = ["cloudforest-halibut.ts.net.", "ts.net."]
+domains = ["cloudforest-halibut.ts.net."]
 servers = ["100.100.100.100:53", "[fd7a:115c:a1e0::53]:53"]
 allow_private_answers = true
+# SECURITY: send MagicDNS queries only from this host's tailnet IPs (`tailscale ip`). While Tailscale
+# is down those addresses do not exist, so queries fail instead of leaking via the default gateway.
+# source_ips = ["100.x.y.z", "fd7a:115c:a1e0::xxxx"]

@@ -319,6 +319,9 @@ pub enum RxFrame {
         ethertype: u16,
         protected: bool,
         payload: Vec<u8>,
+        /// Firmware RSSI of the carrying MPDU. For `protected` frames this comes from a frame that
+        /// passed hardware CCMP/GCMP MIC verification, so it cannot be spoofed by an outsider.
+        rssi_dbm: i8,
     },
 }
 
@@ -623,6 +626,7 @@ pub fn parse_rx_mpdu_frames_checked(
                             ethertype,
                             protected,
                             payload: data_payload,
+                            rssi_dbm: extract_mpdu_rssi(payload),
                         });
                     }
                 }
@@ -963,6 +967,7 @@ fn parse_rx_mpdu_frame_checked(
             ethertype,
             protected,
             payload: data_payload,
+            rssi_dbm: extract_mpdu_rssi(payload),
         });
     }
 

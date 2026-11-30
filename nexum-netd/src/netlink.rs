@@ -42,9 +42,27 @@ pub struct ManagedIfaceState {
     pub ipv4_lease: Option<(ValidatedLeaseV4, Instant)>,
     pub static_ipv4: Option<(Ipv4Addr, u8, Option<Ipv4Addr>)>,
     pub ipv6_lease: Option<ValidatedLeaseV6>,
+    /// Global IPv6 addresses netd installed from RA/DHCPv6 leases, with when each was last
+    /// advertised. Bounded to [`MAX_INSTALLED_V6_ADDRS`]: the least recently advertised address is
+    /// deleted first, so a rogue router cannot accumulate unbounded kernel address/route state.
+    pub installed_v6: Vec<(Ipv6Addr, Instant)>,
 }
 
+/// Same cap as the kernel's own SLAAC (`net.ipv6.conf.*.max_addresses = 16`).
+pub const MAX_INSTALLED_V6_ADDRS: usize = 16;
+
 impl ManagedIfaceState {
+    /// Whether IPv6 (RA/SLAAC/DHCPv6) configuration is permitted under the active profile.
+    pub fn ipv6_permitted(&self) -> bool {
+        if self.active_profile == "dhcp" {
+            self.cfg.ipv6_slaac || self.cfg.dhcp6
+        } else {
+            self.cfg
+                .static_profiles
+                .get(&self.active_profile)
+                .is_some_and(|p| p.ipv6_slaac)
+        }
+    }
     pub fn to_status(&self) -> IfaceLeaseStatus {
         let mut available = vec!["dhcp".to_string()];
         available.extend(self.cfg.static_profiles.keys().cloned());
@@ -301,6 +319,12 @@ pub async fn apply_static_profile(
     flush_iface_ipv4(handle, state.ifindex, None).await;
     flush_iface_default_routes_v4(handle, state.ifindex).await;
     state.ipv4_lease = None;
+    // A static profile without SLAAC must not keep untrusted RA/DHCPv6 state (addresses, DNS).
+    if !prof.ipv6_slaac {
+        flush_iface_global_ipv6(handle, state.ifindex).await;
+        state.ipv6_lease = None;
+        state.installed_v6.clear();
+    }
 
     if let Some(cidr) = &prof.ipv4 {
         let (ip, plen) = parse_ipv4_cidr(cidr)?;
@@ -349,6 +373,26 @@ pub async fn apply_lease_v6(
     }
     validate_lease_v6(&lease)?;
 
+    // Track what we install and evict the least recently advertised addresses beyond the cap.
+    let now = Instant::now();
+    for &(addr, ..) in &lease.addresses {
+        match state.installed_v6.iter_mut().find(|(a, _)| *a == addr) {
+            Some(entry) => entry.1 = now,
+            None => state.installed_v6.push((addr, now)),
+        }
+    }
+    while state.installed_v6.len() > MAX_INSTALLED_V6_ADDRS {
+        let (idx, _) = state
+            .installed_v6
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (_, seen))| *seen)
+            .expect("non-empty");
+        let (old, _) = state.installed_v6.remove(idx);
+        warn!(iface = %state.cfg.name, addr = %old, "IPv6 address cap reached; removing least recently advertised address");
+        delete_iface_ipv6(handle, state.ifindex, old).await;
+    }
+
     for &(addr, plen, pref, valid) in &lease.addresses {
         let mut add_req = handle
             .address()
@@ -386,6 +430,20 @@ pub async fn apply_lease_v6(
 }
 
 /// Flush addresses & routes on carrier drop or lease expiry (never touches link-local `fe80::`!).
+/// Drop only the DHCPv4 lease (addresses, v4 default route) after a NAK or expiry. IPv6/RA state
+/// is independent and must not be torn down by an IPv4 event (a spoofed DHCPNAK would otherwise
+/// flush IPv6 and DNS too); DNS is re-pushed from whatever remains (e.g. RA RDNSS).
+pub async fn flush_interface_v4_lease(
+    handle: &Handle,
+    state: &mut ManagedIfaceState,
+    dnsd_sock: &Path,
+) {
+    flush_iface_ipv4(handle, state.ifindex, None).await;
+    flush_iface_default_routes_v4(handle, state.ifindex).await;
+    state.ipv4_lease = None;
+    push_dns_update(state, dnsd_sock).await;
+}
+
 pub async fn flush_interface_leases(
     handle: &Handle,
     state: &mut ManagedIfaceState,
@@ -396,6 +454,7 @@ pub async fn flush_interface_leases(
     flush_iface_global_ipv6(handle, state.ifindex).await;
     state.ipv4_lease = None;
     state.ipv6_lease = None;
+    state.installed_v6.clear();
     let _ = send_dnsd_cmd(
         dnsd_sock,
         &DnsControlRequest::ClearDynamicDns {
@@ -423,6 +482,24 @@ async fn flush_iface_ipv4(handle: &Handle, ifindex: u32, keep: Option<Ipv4Addr>)
                 let _ = handle.address().del(msg.clone()).execute().await;
                 break;
             }
+        }
+    }
+}
+
+async fn delete_iface_ipv6(handle: &Handle, ifindex: u32, target: Ipv6Addr) {
+    let mut stream = handle
+        .address()
+        .get()
+        .set_link_index_filter(ifindex)
+        .execute();
+    while let Ok(Some(msg)) = stream.try_next().await {
+        if msg
+            .attributes
+            .iter()
+            .any(|a| matches!(a, AddressAttribute::Address(IpAddr::V6(ip)) if *ip == target))
+        {
+            let _ = handle.address().del(msg).execute().await;
+            return;
         }
     }
 }

@@ -33,6 +33,9 @@ const MAX_CONCURRENT_QUERIES: usize = 128;
 const MAX_UDP_DNS_LEN: usize = 4096;
 const MAX_TCP_DNS_LEN: usize = 16384;
 const MAX_DYNAMIC_IFACES: usize = 16;
+/// TTL cap for answers from plaintext LAN / captive-portal resolvers, so a hostile network's
+/// answers do not outlive the network (or the captive window) in client caches.
+const MAX_UNTRUSTED_ROUTE_TTL: u32 = 30;
 const DOT_FALLBACK_INITIAL_SECS: u64 = 60;
 const DOT_FALLBACK_MAX_SECS: u64 = 300;
 const DOT_PROBE_TIMEOUT_SECS: u64 = 3;
@@ -360,6 +363,31 @@ impl Default for DotCircuitBreaker {
     }
 }
 
+/// Captive Portal mode is bound to the network it was enabled on and measured in boot time
+/// (`CLOCK_BOOTTIME` keeps counting during suspend, unlike `Instant`/`CLOCK_MONOTONIC`).
+struct CaptiveState {
+    until_boot: Duration,
+    /// Active LAN interface and its DNS servers when captive mode was enabled.
+    bound_iface: String,
+    bound_servers: Vec<IpAddr>,
+}
+
+/// Time since boot including suspend (`CLOCK_BOOTTIME`); falls back to a monotonic clock elsewhere.
+fn boottime_now() -> Duration {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } == 0 {
+            return Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32);
+        }
+    }
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed()
+}
+
 struct StaticSplitEntry {
     domains: Vec<String>,
     allow_private_answers: bool,
@@ -388,7 +416,7 @@ pub struct DnsEngine {
     dot_circuit: std::sync::Mutex<DotCircuitBreaker>,
     static_splits: Vec<StaticSplitEntry>,
     dynamic_dns: RwLock<BTreeMap<String, DynamicIfaceDns>>,
-    captive_until: RwLock<Option<Instant>>,
+    captive: RwLock<Option<CaptiveState>>,
     block_rebinding: AtomicBool,
     blocklist_enabled: AtomicBool,
     blocklist: HashSet<String>,
@@ -459,15 +487,54 @@ fn build_dot_resolver(upstreams: &[DotUpstream], dnssec: bool) -> TokioResolver 
     builder.build().expect("valid DoT resolver config")
 }
 
+/// Resolver for a static split-DNS rule. With `source_ips`, each server is queried from the
+/// same-family source address (servers without one are dropped, fail closed); see
+/// [`crate::config::SplitDnsRule::source_ips`].
+fn build_split_resolver(servers: &[SocketAddr], source_ips: &[IpAddr], domains: &[String]) -> TokioResolver {
+    let tailnet_server = servers.iter().any(|s| match s.ip() {
+        IpAddr::V4(v4) => v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64,
+        IpAddr::V6(v6) => v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+    });
+    if source_ips.is_empty() {
+        if tailnet_server {
+            warn!(
+                ?domains,
+                "SECURITY: Tailscale split-DNS has no `source_ips`; while Tailscale is down these \
+                 plaintext queries leave via the default gateway. Set source_ips to this host's tailnet IPs."
+            );
+        }
+        return build_plain_resolver_from(servers, |_| Some(None));
+    }
+    build_plain_resolver_from(servers, |addr| {
+        let src = source_ips.iter().find(|ip| ip.is_ipv4() == addr.is_ipv4());
+        if src.is_none() {
+            warn!(%addr, "Dropping split-DNS server with no same-family source_ip");
+        }
+        src.map(|ip| Some(SocketAddr::new(*ip, 0)))
+    })
+}
+
 fn build_plain_resolver(servers: &[SocketAddr]) -> TokioResolver {
+    build_plain_resolver_from(servers, |_| Some(None))
+}
+
+/// `bind_for(server)` returns `None` to drop the server, `Some(None)` for no explicit source,
+/// or `Some(Some(addr))` to bind queries to `addr`.
+fn build_plain_resolver_from(
+    servers: &[SocketAddr],
+    bind_for: impl Fn(SocketAddr) -> Option<Option<SocketAddr>>,
+) -> TokioResolver {
     let ns_list: Vec<NameServerConfig> = servers
         .iter()
-        .map(|&addr| {
+        .filter_map(|&addr| {
+            let bind = bind_for(addr)?;
             let mut udp = ConnectionConfig::udp();
             udp.port = addr.port();
+            udp.bind_addr = bind;
             let mut tcp = ConnectionConfig::tcp();
             tcp.port = addr.port();
-            NameServerConfig::new(addr.ip(), true, vec![udp, tcp])
+            tcp.bind_addr = bind;
+            Some(NameServerConfig::new(addr.ip(), true, vec![udp, tcp]))
         })
         .collect();
     let rcfg = ResolverConfig::from_name_servers(ns_list);
@@ -485,6 +552,42 @@ fn build_plain_resolver(servers: &[SocketAddr]) -> TokioResolver {
     builder.build().expect("valid plain resolver config")
 }
 
+/// Embedded IPv4 address of an IPv6 address that carries one: IPv4-mapped (`::ffff:a.b.c.d`),
+/// IPv4-compatible (`::a.b.c.d`), and NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48` with the IPv4 address
+/// in the last 32 bits).
+fn embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(m) = v6.to_ipv4_mapped() {
+        return Some(m);
+    }
+    let s = v6.segments();
+    let last32 = Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
+    let is_compat = s[..6].iter().all(|&x| x == 0) && (s[6] != 0 || s[7] > 1);
+    let is_nat64_wkp = s[0] == 0x0064 && s[1] == 0xff9b && s[2..6].iter().all(|&x| x == 0);
+    let is_nat64_local = s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001;
+    (is_compat || is_nat64_wkp || is_nat64_local).then_some(last32)
+}
+
+/// Addresses that no resolver on **any** route may return: loopback, unspecified, `0.0.0.0/8`,
+/// multicast and broadcast, in every IPv6 encoding of them. No LAN, captive-portal or tailnet DNS
+/// server legitimately answers with these, while they are the classic rebinding targets.
+pub fn is_always_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.octets()[0] == 0
+                || v4.is_multicast()
+                || v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = embedded_ipv4(v6) {
+                return is_always_forbidden_ip(IpAddr::V4(v4));
+            }
+            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast()
+        }
+    }
+}
+
 /// Returns `true` if `ip` is a private, loopback, link-local, CGNAT, multicast, or unspecified
 /// address that should NEVER be returned by a public encrypted DNS resolver (DNS rebinding guard).
 pub fn is_rebinding_ip(ip: IpAddr) -> bool {
@@ -499,10 +602,13 @@ pub fn is_rebinding_ip(ip: IpAddr) -> bool {
                 || v4.is_unspecified()
                 || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10 CGNAT / Tailscale
                 || o[0] == 0 // 0.0.0.0/8
+                || (o[0] == 198 && (o[1] & 0xfe) == 18) // 198.18.0.0/15 benchmarking ("fake-ip" proxies)
+                || o[0] >= 240 // 240.0.0.0/4 reserved
         }
         IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_rebinding_ip(IpAddr::V4(mapped));
+            // IPv4-mapped, IPv4-compatible and NAT64 addresses are judged by their embedded IPv4.
+            if let Some(v4) = embedded_ipv4(v6) {
+                return is_rebinding_ip(IpAddr::V4(v4));
             }
             let seg0 = v6.segments()[0];
             v6.is_loopback()
@@ -538,7 +644,7 @@ impl DnsEngine {
             .map(|r| StaticSplitEntry {
                 domains: r.domains.clone(),
                 allow_private_answers: r.allow_private_answers,
-                resolver: build_plain_resolver(&r.servers),
+                resolver: build_split_resolver(&r.servers, &r.source_ips, &r.domains),
             })
             .collect();
 
@@ -573,7 +679,7 @@ impl DnsEngine {
             dot_circuit: std::sync::Mutex::new(DotCircuitBreaker::new()),
             static_splits,
             dynamic_dns: RwLock::new(BTreeMap::new()),
-            captive_until: RwLock::new(None),
+            captive: RwLock::new(None),
             landlock_abi: AtomicU32::new(0),
             seccomp_active: AtomicBool::new(false),
             queries_total: AtomicU64::new(0),
@@ -593,18 +699,58 @@ impl DnsEngine {
         self.seccomp_active.store(seccomp_active, Ordering::Relaxed);
     }
 
-    pub async fn enable_captive_portal(&self, secs: u64) {
+    /// The lowest-metric interface with a LAN resolver, and its servers.
+    async fn active_lan(&self) -> Option<(String, Vec<IpAddr>)> {
+        let dyn_map = self.dynamic_dns.read().await;
+        dyn_map
+            .iter()
+            .filter(|(_, v)| v.resolver.is_some())
+            .min_by_key(|(_, v)| v.metric)
+            .map(|(k, v)| (k.clone(), v.servers.clone()))
+    }
+
+    /// Enable Captive Portal mode for the network that is active *now*. It ends early if that
+    /// network goes away or its DNS servers change, so it can never carry over to another network
+    /// (e.g. after suspend). Refused when no LAN resolver exists (nothing to bind to).
+    pub async fn enable_captive_portal(&self, secs: u64) -> Result<(), String> {
+        let Some((iface, servers)) = self.active_lan().await else {
+            return Err("No LAN DNS server is known for the active network; captive portal mode not enabled".into());
+        };
         let bounded = secs.clamp(30, self.cfg.captive_portal_max_secs);
-        *self.captive_until.write().await = Some(Instant::now() + Duration::from_secs(bounded));
+        *self.captive.write().await = Some(CaptiveState {
+            until_boot: boottime_now() + Duration::from_secs(bounded),
+            bound_iface: iface.clone(),
+            bound_servers: servers,
+        });
         info!(
             secs = bounded,
-            "Captive Portal DNS mode ENABLED (routing via LAN DHCP DNS until expiry)"
+            iface = %iface,
+            "Captive Portal DNS mode ENABLED (routing via this network's LAN DNS until expiry)"
         );
+        Ok(())
     }
 
     pub async fn disable_captive_portal(&self) {
-        if self.captive_until.write().await.take().is_some() {
+        if self.captive.write().await.take().is_some() {
             info!("Captive Portal DNS mode DISABLED (resumed encrypted DoT)");
+        }
+    }
+
+    /// End captive mode if the network it was enabled for is no longer the active one.
+    async fn revalidate_captive_binding(&self) {
+        let active = self.active_lan().await;
+        let mut guard = self.captive.write().await;
+        if let Some(c) = guard.as_ref() {
+            let still_same = active
+                .as_ref()
+                .is_some_and(|(iface, servers)| *iface == c.bound_iface && *servers == c.bound_servers);
+            if !still_same {
+                warn!(
+                    bound_iface = %c.bound_iface,
+                    "SECURITY: Active network changed — Captive Portal DNS mode ended (resumed encrypted DoT)"
+                );
+                *guard = None;
+            }
         }
     }
 
@@ -650,17 +796,12 @@ impl DnsEngine {
             warn!(iface = %iface, "SECURITY: Rejected invalid interface name in SetDynamicDns");
             return;
         }
-        // Filter out loopback/unspecified/multicast to prevent DNS reflection loops
+        // Filter out loopback/unspecified/multicast (including IPv4-mapped/compatible forms such as
+        // `::ffff:127.0.0.53`) to prevent DNS forwarding loops and redirection to local services.
         let valid_servers: Vec<IpAddr> = servers
             .into_iter()
-            .filter(|ip| match ip {
-                IpAddr::V4(v4) => {
-                    !v4.is_loopback() && !v4.is_unspecified() && !v4.is_multicast()
-                }
-                IpAddr::V6(v6) => {
-                    !v6.is_loopback() && !v6.is_unspecified() && !v6.is_multicast()
-                }
-            })
+            .map(|ip| ip.to_canonical())
+            .filter(|ip| !is_always_forbidden_ip(*ip))
             .take(4)
             .collect();
         // SECURITY: Only allow safe private/local suffixes from untrusted DHCP/RA advertisements
@@ -737,6 +878,7 @@ impl DnsEngine {
         {
             info!("Network/DNS configuration changed; reset DoT circuit breaker to DotPrimary");
         }
+        self.revalidate_captive_binding().await;
     }
 
     pub async fn clear_dynamic_dns(&self, iface: &str) {
@@ -746,14 +888,15 @@ impl DnsEngine {
                 info!("Interface removed; reset DoT circuit breaker to DotPrimary");
             }
         }
+        self.revalidate_captive_binding().await;
     }
 
     pub async fn captive_remaining_secs(&self) -> u64 {
-        let mut guard = self.captive_until.write().await;
-        if let Some(until) = *guard {
-            let now = Instant::now();
-            if now < until {
-                return until.duration_since(now).as_secs().max(1);
+        let mut guard = self.captive.write().await;
+        if let Some(c) = guard.as_ref() {
+            let now = boottime_now();
+            if now < c.until_boot {
+                return (c.until_boot - now).as_secs().max(1);
             }
             *guard = None;
             info!("Captive Portal DNS mode EXPIRED — resumed encrypted DoT");
@@ -1026,6 +1169,11 @@ impl DnsEngine {
             Ok(lookup) => {
                 let enforce_rebind =
                     !allow_private && self.block_rebinding.load(Ordering::Relaxed);
+                // Plaintext routes (LAN, captive portal, static split such as Tailscale) are where
+                // attacker-controlled DNS lives: never let them return loopback/unspecified/0.0.0.0
+                // (any form), regardless of `allow_private_answers` or the rebinding toggle.
+                let untrusted_route = route_kind != RouteKind::EncryptedDot;
+                let cap_ttl = matches!(route_kind, RouteKind::LanSplit | RouteKind::CaptivePortal);
                 let mut rebind_blocked = false;
                 let mut records: Vec<Record> = Vec::new();
                 for rec in lookup.answers() {
@@ -1060,7 +1208,30 @@ impl DnsEngine {
                             continue;
                         }
                     }
-                    records.push(rec.clone());
+                    if untrusted_route {
+                        let ip_opt = match &rec.data {
+                            RData::A(a) => Some(IpAddr::V4(Ipv4Addr::from(*a))),
+                            RData::AAAA(aaaa) => Some(IpAddr::V6(Ipv6Addr::from(*aaaa))),
+                            _ => None,
+                        };
+                        if let Some(ip) = ip_opt
+                            && is_always_forbidden_ip(ip)
+                        {
+                            rebind_blocked = true;
+                            warn!(
+                                qname = %qname_lower,
+                                %ip,
+                                ?route_kind,
+                                "SECURITY: Blocked loopback/unspecified answer from plaintext resolver"
+                            );
+                            continue;
+                        }
+                    }
+                    let mut rec = rec.clone();
+                    if cap_ttl {
+                        rec.ttl = rec.ttl.min(MAX_UNTRUSTED_ROUTE_TTL);
+                    }
+                    records.push(rec);
                 }
                 if rebind_blocked {
                     self.blocked_rebinding.fetch_add(1, Ordering::Relaxed);
@@ -1212,6 +1383,69 @@ mod tests {
         assert!(!is_rebinding_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
         assert!(!is_rebinding_ip(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))));
         assert!(!is_rebinding_ip(IpAddr::V6("2606:4700:4700::1111".parse().unwrap())));
+    }
+
+    #[test]
+    fn always_forbidden_covers_every_encoding_of_loopback_and_unspecified() {
+        let forbidden = [
+            "127.0.0.1", "127.8.9.10", "0.0.0.0", "0.1.2.3", "224.0.0.1", "255.255.255.255",
+            "::1", "::", "::ffff:127.0.0.1", "::ffff:0.0.0.0", "::127.0.0.53", "64:ff9b::7f00:1",
+            "ff02::1",
+        ];
+        for ip in forbidden {
+            assert!(is_always_forbidden_ip(ip.parse().unwrap()), "{ip} must be forbidden");
+        }
+        // LAN / tailnet answers stay allowed on their own routes.
+        for ip in ["192.168.1.10", "10.0.0.1", "100.101.102.103", "fd7a:115c:a1e0::1", "fe80::1", "1.1.1.1"] {
+            assert!(!is_always_forbidden_ip(ip.parse().unwrap()), "{ip} must be allowed");
+        }
+    }
+
+    #[test]
+    fn rebinding_guard_covers_nat64_compat_benchmark_and_reserved() {
+        for ip in ["64:ff9b::c0a8:101", "64:ff9b:1::a00:1", "::ffff:10.0.0.1", "198.18.0.1", "198.19.255.1", "240.0.0.1"] {
+            assert!(is_rebinding_ip(ip.parse().unwrap()), "{ip} must be blocked");
+        }
+        for ip in ["64:ff9b::808:808", "198.20.0.1", "2001:db8::1"] {
+            assert!(!is_rebinding_ip(ip.parse().unwrap()), "{ip} must be allowed");
+        }
+    }
+
+    #[tokio::test]
+    async fn captive_mode_needs_a_lan_and_ends_when_the_network_changes() {
+        let engine = DnsEngine::new(DnsConfig::default());
+        // No LAN resolver yet: refusing prevents "pre-arming" captive mode for the next network.
+        assert!(engine.enable_captive_portal(300).await.is_err());
+
+        let cafe: IpAddr = "192.168.1.1".parse().unwrap();
+        engine.set_dynamic_dns("wlan-rs0".into(), 600, vec![cafe], vec![]).await;
+        engine.enable_captive_portal(300).await.unwrap();
+        assert!(engine.captive_remaining_secs().await > 0);
+
+        // Same network refreshed (e.g. RA/DHCP renew): captive mode stays.
+        engine.set_dynamic_dns("wlan-rs0".into(), 600, vec![cafe], vec![]).await;
+        assert!(engine.captive_remaining_secs().await > 0);
+
+        // Different DNS servers (new network after suspend): captive mode ends immediately.
+        let other: IpAddr = "10.66.0.1".parse().unwrap();
+        engine.set_dynamic_dns("wlan-rs0".into(), 600, vec![other], vec![]).await;
+        assert_eq!(engine.captive_remaining_secs().await, 0);
+
+        // Interface going away ends it too.
+        engine.enable_captive_portal(300).await.unwrap();
+        engine.clear_dynamic_dns("wlan-rs0").await;
+        assert_eq!(engine.captive_remaining_secs().await, 0);
+    }
+
+    #[tokio::test]
+    async fn dynamic_dns_rejects_mapped_loopback_servers() {
+        let engine = DnsEngine::new(DnsConfig::default());
+        let bad: Vec<IpAddr> = ["::ffff:127.0.0.53", "127.0.0.53", "::", "::127.0.0.1"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        engine.set_dynamic_dns("eth-rs0".into(), 90, bad, vec![]).await;
+        assert!(engine.active_lan().await.is_none());
     }
 
     #[test]

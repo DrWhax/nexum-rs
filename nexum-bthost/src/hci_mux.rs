@@ -29,6 +29,7 @@ use nexum_bt::usb::{UsbBtTransport, UsbRxChannels};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, trace, warn};
@@ -133,7 +134,16 @@ impl HciMuxState {
     /// Rewrite or intercept an HCI command before sending to the controller.
     pub fn prepare_command(owner: CmdOwner, mut bytes: Zeroizing<Vec<u8>>) -> PreparedCommand {
         if bytes.len() < 3 || bytes.len() != 3 + bytes[2] as usize {
-            return PreparedCommand::Drop;
+            // A BLE (`trouble-host`) command must always get a reply, or its command permit is
+            // never returned and the whole BLE host hangs. Classic callers do not wait on one.
+            return if owner == CmdOwner::Ble && bytes.len() >= 2 {
+                PreparedCommand::Synthesize {
+                    owner,
+                    event: synth_cmd_status_hw_failure(u16::from_le_bytes([bytes[0], bytes[1]])),
+                }
+            } else {
+                PreparedCommand::Drop
+            };
         }
         let opcode = u16::from_le_bytes([bytes[0], bytes[1]]);
 
@@ -516,6 +526,10 @@ impl ClassicHciTx {
 pub struct ClassicHciRx {
     pub events: mpsc::Receiver<Vec<u8>>,
     pub acl: mpsc::Receiver<Vec<u8>>,
+    /// Set when the mux had to drop a Classic event under backpressure. Dropped events may include
+    /// Encryption Change (off), Key Refresh or Disconnection Complete, so the consumer must fail
+    /// closed (revoke security and disconnect every peer) when it observes this flag.
+    pub events_lost: Arc<AtomicBool>,
 }
 
 #[derive(Debug)]
@@ -660,28 +674,34 @@ impl Drop for SensitiveEventGuard {
     }
 }
 
-async fn send_bounded(tx: &mpsc::Sender<Vec<u8>>, payload: Vec<u8>, label: &str) {
+/// Returns `true` if the payload was delivered, `false` if it was dropped.
+async fn send_bounded(tx: &mpsc::Sender<Vec<u8>>, payload: Vec<u8>, label: &str) -> bool {
     let guard = SensitiveEventGuard(Some(payload));
     match tx.try_reserve() {
         Ok(permit) => {
             permit.send(guard.take());
+            true
         }
         Err(mpsc::error::TrySendError::Full(())) => {
             match tokio::time::timeout(DISPATCH_SEND_TIMEOUT, tx.reserve()).await {
                 Ok(Ok(permit)) => {
                     permit.send(guard.take());
+                    true
                 }
                 Ok(Err(_)) => {
                     // Channel closed; `guard` drop zeroizes if EVT_LINK_KEY_NOTIFICATION
+                    false
                 }
                 Err(_) => {
                     warn!(channel = label, "HciMux consumer stalled; dropped packet to prevent AB-BA deadlock");
                     // `guard` drop zeroizes if EVT_LINK_KEY_NOTIFICATION
+                    false
                 }
             }
         }
         Err(mpsc::error::TrySendError::Closed(())) => {
             // `guard` drop zeroizes if EVT_LINK_KEY_NOTIFICATION
+            false
         }
     }
 }
@@ -702,6 +722,8 @@ pub fn spawn_hci_mux(
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<OutboundCmd>(64);
     let (cl_evt_tx, cl_evt_rx) = mpsc::channel::<Vec<u8>>(128);
     let (cl_acl_tx, cl_acl_rx) = mpsc::channel::<Vec<u8>>(128);
+    let classic_events_lost = Arc::new(AtomicBool::new(false));
+    let classic_events_lost_mux = Arc::clone(&classic_events_lost);
 
     let (ble_evt_tx, ble_acl_tx, ble_transport) = if enable_ble {
         let (be_tx, be_rx) = mpsc::channel::<Vec<u8>>(128);
@@ -726,10 +748,13 @@ pub fn spawn_hci_mux(
             evt: Vec<u8>,
             cl_evt_tx: &mpsc::Sender<Vec<u8>>,
             ble_evt_tx: Option<&mpsc::Sender<Vec<u8>>>,
+            classic_lost: &AtomicBool,
         ) {
             let routed = st.route_event(evt);
-            if let Some(c) = routed.classic {
-                send_bounded(cl_evt_tx, c, "classic_evt").await;
+            if let Some(c) = routed.classic
+                && !send_bounded(cl_evt_tx, c, "classic_evt").await
+            {
+                classic_lost.store(true, Ordering::Release);
             }
             if let Some(b) = routed.ble
                 && let Some(btx) = ble_evt_tx
@@ -803,7 +828,7 @@ pub fn spawn_hci_mux(
                         warn!("HciMux: USB Interrupt IN closed");
                         break;
                     };
-                    dispatch_event(&mut st, evt, &cl_evt_tx, ble_evt_tx.as_ref()).await;
+                    dispatch_event(&mut st, evt, &cl_evt_tx, ble_evt_tx.as_ref(), &classic_events_lost_mux).await;
                     pump_cmd_queue(&mut st, &usb_mux, &cl_evt_tx, ble_evt_tx.as_ref()).await;
                 }
                 acl_opt = rx.acl.recv() => {
@@ -814,7 +839,7 @@ pub fn spawn_hci_mux(
                     // Drain all pending HCI events first so LE_Connection_Complete / EncryptionChange
                     // NEVER lag behind ACL frames!
                     while let Ok(evt) = rx.events.try_recv() {
-                        dispatch_event(&mut st, evt, &cl_evt_tx, ble_evt_tx.as_ref()).await;
+                        dispatch_event(&mut st, evt, &cl_evt_tx, ble_evt_tx.as_ref(), &classic_events_lost_mux).await;
                     }
                     pump_cmd_queue(&mut st, &usb_mux, &cl_evt_tx, ble_evt_tx.as_ref()).await;
 
@@ -866,6 +891,7 @@ pub fn spawn_hci_mux(
         ClassicHciRx {
             events: cl_evt_rx,
             acl: cl_acl_rx,
+            events_lost: classic_events_lost,
         },
         ble_transport,
         task,

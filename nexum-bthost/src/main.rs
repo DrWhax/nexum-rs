@@ -34,7 +34,7 @@ use nexum_bthost::avdtp::{
 use nexum_bthost::avrcp::{AvrcpEvent, AvrcpSession};
 use nexum_bthost::control::{
     BtHostRequest, BtHostResponse, BtHostStatus, ConnectedPeerSummary, ControlEnvelope,
-    DEFAULT_BTHOST_CONTROL_SOCKET, bind_control_socket, spawn_control_server,
+    DEFAULT_BTHOST_CONTROL_SOCKET, PendingConfirmation, bind_control_socket, spawn_control_server,
 };
 use nexum_bthost::hci_bredr::{
     AclFlowControl, BredrHciEvent, EVT_LINK_KEY_NOTIFICATION, MIN_ENCRYPTION_KEY_SIZE,
@@ -396,12 +396,36 @@ struct ActiveSco {
     prev_cvsd_rx_sample: i16,
 }
 
+/// How long a pairing confirmation waits for the user before it is rejected.
+const PAIRING_CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
+const IO_CAP_DISPLAY_ONLY: u8 = 0x00;
+const IO_CAP_DISPLAY_YES_NO: u8 = 0x01;
+const IO_CAP_NO_INPUT_NO_OUTPUT: u8 = 0x03;
+/// MITM protection required + General Bonding.
+const AUTH_REQ_MITM_GENERAL_BONDING: u8 = 0x05;
+
+struct PendingConfirm {
+    addr: BdAddr,
+    numeric_value: u32,
+    remote_io_cap: Option<u8>,
+    deadline: Instant,
+}
+
 struct HostState {
     store_path: PathBuf,
     store: DeviceStore,
     local_bd_addr: String,
     usb_port: String,
     pairing_until: Option<Instant>,
+    /// The single device the open pairing window is bound to.
+    pairing_target: Option<BdAddr>,
+    /// The single A2DP sink that receives desktop audio (never fanned out to every streaming peer).
+    /// Set by a local `Connect`; otherwise claimed by the first secure streaming peer.
+    audio_sink: Option<BdAddr>,
+    /// Remote SSP IO capabilities from IO_Capability_Response, per address (pairing attempts only).
+    remote_io_cap: HashMap<BdAddr, u8>,
+    /// SSP User Confirmation held until the user accepts/rejects it (or it times out).
+    pending_confirm: Option<PendingConfirm>,
     outbound_pending: HashMap<BdAddr, Instant>,
     inbound_accepted: HashMap<BdAddr, Instant>,
     peers: HashMap<u16, PeerContext>,
@@ -422,6 +446,32 @@ struct HostState {
 impl HostState {
     fn pairing_open(&self) -> bool {
         self.pairing_until.is_some_and(|t| Instant::now() < t)
+    }
+
+    /// Pairing is only ever open for the one address the user named in `OpenPairing`.
+    fn pairing_open_for(&self, addr: BdAddr) -> bool {
+        self.pairing_open() && self.pairing_target == Some(addr)
+    }
+
+    fn close_pairing(&mut self) {
+        self.pairing_until = None;
+        self.pairing_target = None;
+        self.pending_confirm = None;
+        self.remote_io_cap.clear();
+    }
+
+    /// Unauthenticated SSP keys (0x04/0x07) are only acceptable when the remote device cannot
+    /// do MITM-protected pairing (NoInputNoOutput or DisplayOnly). If it could, getting an
+    /// unauthenticated key means the exchange was downgraded to Just Works.
+    fn key_type_acceptable_for(&self, addr: BdAddr, key_type: u8) -> bool {
+        match key_type {
+            0x05 | 0x08 => true,
+            0x04 | 0x07 => matches!(
+                self.remote_io_cap.get(&addr),
+                Some(&IO_CAP_NO_INPUT_NO_OUTPUT) | Some(&IO_CAP_DISPLAY_ONLY)
+            ),
+            _ => false,
+        }
     }
 
     fn pairing_remaining_secs(&self) -> u64 {
@@ -491,6 +541,16 @@ impl HostState {
             local_bd_addr: self.local_bd_addr.clone(),
             usb_port: self.usb_port.clone(),
             pairing_remaining_secs: self.pairing_remaining_secs(),
+            pairing_target: self
+                .pairing_open()
+                .then(|| self.pairing_target.map(|a| a.to_string()))
+                .flatten(),
+            pending_confirmation: self.pending_confirm.as_ref().map(|p| PendingConfirmation {
+                addr: p.addr.to_string(),
+                numeric_value: p.numeric_value,
+                remote_has_display: p.remote_io_cap == Some(IO_CAP_DISPLAY_YES_NO),
+                expires_in_secs: p.deadline.saturating_duration_since(Instant::now()).as_secs(),
+            }),
             paired_devices: self
                 .store
                 .devices
@@ -851,6 +911,10 @@ async fn main() -> Result<()> {
         local_bd_addr,
         usb_port,
         pairing_until: None,
+        pairing_target: None,
+        audio_sink: None,
+        remote_io_cap: HashMap::new(),
+        pending_confirm: None,
         outbound_pending: HashMap::new(),
         inbound_accepted: HashMap::new(),
         peers: HashMap::new(),
@@ -910,6 +974,9 @@ async fn main() -> Result<()> {
                     handle_hci_event(&mut state, &hci_tx, sco_opt.as_ref(), evt).await;
                     state.flush_acl_tx(&hci_tx).await;
                 }
+                if hci_rx.events_lost.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    fail_closed_after_event_loss(&mut state, &hci_tx, sco_opt.as_ref()).await;
+                }
             }
             acl_opt = hci_rx.acl.recv() => {
                 let Some(acl_bytes) = acl_opt else {
@@ -949,10 +1016,17 @@ async fn main() -> Result<()> {
                 state.flush_acl_tx(&hci_tx).await;
             }
             _ = tick.tick() => {
+                if let Some(p) = state.pending_confirm.take_if(|p| Instant::now() >= p.deadline) {
+                    warn!(addr = %p.addr, "SSP pairing confirmation timed out — rejecting");
+                    let _ = hci_tx.send_hci_command(&cmd_user_confirm_reply(p.addr, false)).await;
+                }
+                if hci_rx.events_lost.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    fail_closed_after_event_loss(&mut state, &hci_tx, sco_opt.as_ref()).await;
+                }
                 if let Some(until) = state.pairing_until
                     && Instant::now() >= until
                 {
-                    state.pairing_until = None;
+                    state.close_pairing();
                     let _ = hci_tx.send_hci_command(&cmd_write_scan_enable(0x02)).await;
                     info!("Pairing window expired; disabled inquiry scan (allowlist locked)");
                 }
@@ -968,6 +1042,18 @@ async fn main() -> Result<()> {
     }
 
     let _ = ble_shutdown_tx.send(true);
+    // Clean stop (e.g. "Bluetooth off"): actually take the radio off the air. Without a host the
+    // controller would otherwise stay page-scannable and keep existing (BLE/ACL) links up.
+    // Write_Scan_Enable(0) stops being connectable/discoverable; HCI_Reset drops every link and
+    // stops all scanning/advertising. Give the mux a moment to send both before tearing down.
+    if !usb_disconnected {
+        info!("Quiescing Bluetooth controller (scan off + HCI_Reset) before exit");
+        let _ = hci_tx.send_hci_command(&cmd_write_scan_enable(0x00)).await;
+        let _ = hci_tx
+            .send_hci_command(&nexum_bt::hci::build_command(OP_RESET, &[]))
+            .await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+    }
     mux_task.abort();
     let _ = mux_task.await;
     if let Some(t) = ble_thread {
@@ -1016,7 +1102,7 @@ async fn handle_hci_event(
                 state
                     .inbound_accepted
                     .retain(|_, ts| ts.elapsed() < Duration::from_secs(20));
-                let allowed = state.store.find_by_addr(addr).is_some() || state.pairing_open();
+                let allowed = state.store.find_by_addr(addr).is_some() || state.pairing_open_for(addr);
                 let already_connected = state.peers.values().any(|p| p.addr == addr);
                 let pending_ok = state.inbound_accepted.contains_key(&addr)
                     || state.inbound_accepted.len() < MAX_PENDING_INBOUND;
@@ -1119,7 +1205,7 @@ async fn handle_hci_event(
         }
         BredrHciEvent::IoCapabilityRequest { addr } => {
             let is_existing = state.store.find_by_addr(addr).is_some();
-            if state.pairing_open() && !is_existing {
+            if state.pairing_open_for(addr) && !is_existing {
                 if let Some(p) = state
                     .peers
                     .values_mut()
@@ -1128,7 +1214,15 @@ async fn handle_hci_event(
                     p.ssp_active = true;
                 }
                 info!(%addr, "SSP IO Capability Request during pairing window");
-                let _ = usb.send_hci_command(&cmd_io_cap_reply(addr, 0x03, 0x04)).await;
+                // DisplayYesNo + MITM: the user confirms every pairing in the tray/CLI, and a
+                // device with a display gets authenticated Numeric Comparison (not Just Works).
+                let _ = usb
+                    .send_hci_command(&cmd_io_cap_reply(
+                        addr,
+                        IO_CAP_DISPLAY_YES_NO,
+                        AUTH_REQ_MITM_GENERAL_BONDING,
+                    ))
+                    .await;
             } else {
                 warn!(%addr, is_existing, "Rejecting SSP pairing via IO_Capability_Request_Negative_Reply (0x0434)");
                 let _ = usb
@@ -1140,7 +1234,7 @@ async fn handle_hci_event(
             addr,
             numeric_value,
         } => {
-            let allow = state.pairing_open()
+            let allow = state.pairing_open_for(addr)
                 && state.store.find_by_addr(addr).is_none()
                 && state
                     .peers
@@ -1151,10 +1245,36 @@ async fn handle_hci_event(
                     p.ssp_active = false;
                 }
             }
-            info!(%addr, numeric_value, accept = allow, "SSP User Confirmation Request");
-            let _ = usb.send_hci_command(&cmd_user_confirm_reply(addr, allow)).await;
+            if !allow {
+                info!(%addr, "Rejecting SSP User Confirmation Request (no pairing window for this device)");
+                let _ = usb.send_hci_command(&cmd_user_confirm_reply(addr, false)).await;
+                return;
+            }
+            // Never auto-confirm: hold the request until the user accepts it (ConfirmPairing).
+            if let Some(prev) = state.pending_confirm.take()
+                && prev.addr != addr
+            {
+                let _ = usb.send_hci_command(&cmd_user_confirm_reply(prev.addr, false)).await;
+            }
+            let remote_io_cap = state.remote_io_cap.get(&addr).copied();
+            info!(%addr, ?remote_io_cap, "SSP pairing awaiting user confirmation");
+            state.pending_confirm = Some(PendingConfirm {
+                addr,
+                numeric_value,
+                remote_io_cap,
+                deadline: Instant::now() + PAIRING_CONFIRM_TIMEOUT,
+            });
+        }
+        BredrHciEvent::IoCapabilityResponse { addr, io_cap, auth_req } => {
+            if state.pairing_open_for(addr) {
+                debug!(%addr, io_cap, auth_req, "Remote SSP IO capability");
+                state.remote_io_cap.insert(addr, io_cap);
+            }
         }
         BredrHciEvent::SimplePairingComplete { status, addr } => {
+            if state.pending_confirm.as_ref().is_some_and(|p| p.addr == addr) {
+                state.pending_confirm = None;
+            }
             // Per Bluetooth Core Spec Vol 2 Part F §4.2.5, Simple_Pairing_Complete(0) arrives
             // BEFORE Link_Key_Notification(0x18). Only clear `ssp_active` on failure (`status != 0`);
             // on success, `LinkKeyNotification` validates the key and clears `ssp_active`.
@@ -1187,13 +1307,14 @@ async fn handle_hci_event(
             link_key,
             key_type,
         } => {
-            let valid_session = state.pairing_open()
+            let valid_session = state.pairing_open_for(addr)
                 && state.store.find_by_addr(addr).is_none()
                 && state
                     .peers
                     .values()
                     .any(|p| p.addr == addr && p.ssp_active && !p.disconnecting);
-            let safe_key = is_safe_ssp_link_key_type(key_type);
+            let safe_key =
+                is_safe_ssp_link_key_type(key_type) && state.key_type_acceptable_for(addr, key_type);
             if !valid_session || !safe_key {
                 warn!(
                     %addr,
@@ -1257,7 +1378,7 @@ async fn handle_hci_event(
                     p.ssp_active = false;
                 }
                 info!(%addr, key_type, "Saved new BR/EDR SSP Link Key (0600) — closing pairing window");
-                state.pairing_until = None;
+                state.close_pairing();
                 let _ = usb.send_hci_command(&cmd_write_scan_enable(0x02)).await;
             }
         }
@@ -1943,6 +2064,32 @@ fn resample_stereo(
     *phase -= frames as f64;
 }
 
+/// The HCI mux dropped at least one Classic event (consumer backpressure). It may have been an
+/// Encryption Change (off), Key Refresh or Disconnection Complete, so no link's security state can be
+/// trusted any more: revoke security on every peer and disconnect them all (fail closed).
+async fn fail_closed_after_event_loss(
+    state: &mut HostState,
+    usb: &ClassicHciTx,
+    sco_opt: Option<&ScoIsoTransport>,
+) {
+    warn!(
+        peers = state.peers.len(),
+        "SECURITY: Classic HCI events were dropped under backpressure — revoking security and disconnecting all peers"
+    );
+    let mut victims = Vec::new();
+    for (&h, p) in &mut state.peers {
+        p.revoke_security();
+        victims.push((h, p.addr));
+    }
+    for (h, addr) in victims {
+        state.teardown_peer_sco(addr, usb, sco_opt).await;
+        state.purge_handle_tx(h);
+        let _ = usb
+            .send_hci_command(&cmd_disconnect(h, REASON_REMOTE_USER_TERM))
+            .await;
+    }
+}
+
 async fn handle_audio_in(
     state: &mut HostState,
     sco_opt: Option<&ScoIsoTransport>,
@@ -1951,10 +2098,33 @@ async fn handle_audio_in(
     match frame.stream_id {
         STREAM_A2DP_STEREO_PCM => {
             let pcm_even = &frame.pcm[..frame.pcm.len() & !1];
+            // Exactly one sink: keep the current one while it is connected; otherwise the first
+            // (lowest-handle) secure streaming peer claims it. Other bonded peers that open a
+            // stream in the background never receive a copy of desktop audio.
+            let sink_connected = state
+                .audio_sink
+                .is_some_and(|a| state.peers.values().any(|p| p.addr == a && !p.disconnecting));
+            if !sink_connected {
+                let mut streaming: Vec<(u16, BdAddr)> = state
+                    .peers
+                    .iter()
+                    .filter(|(_, p)| p.is_secure() && p.avdtp.state == AvdtpState::Streaming)
+                    .map(|(&h, p)| (h, p.addr))
+                    .collect();
+                streaming.sort_by_key(|(h, _)| *h);
+                state.audio_sink = streaming.first().map(|(_, a)| *a);
+                if let Some(a) = state.audio_sink {
+                    info!(%a, "A2DP audio sink selected");
+                }
+            }
+            let sink = state.audio_sink;
             let mut outbound: Vec<(u16, Vec<u8>)> = Vec::new();
             for (&handle, peer) in &mut state.peers {
                 // Strictly gate audio TX on verified 128-bit encryption!
                 if !peer.is_secure() || peer.avdtp.state != AvdtpState::Streaming {
+                    continue;
+                }
+                if Some(peer.addr) != sink {
                     continue;
                 }
                 let Some(media_cid) = peer.avdtp.media_local_cid else {
@@ -2142,12 +2312,14 @@ async fn handle_control_request(
                         message: format!("Max {MAX_ACTIVE_PEERS} concurrent peers already connected"),
                     };
                 }
-                if state.store.find_by_addr(mac).is_none() && !state.pairing_open() {
+                if state.store.find_by_addr(mac).is_none() && !state.pairing_open_for(mac) {
                     return BtHostResponse::Error {
-                        message: format!("Device {mac} is not paired; open pairing window first"),
+                        message: format!("Device {mac} is not paired; open a pairing window for it first"),
                     };
                 }
                 state.outbound_pending.insert(mac, Instant::now());
+                // A local Connect is explicit user intent: this device becomes the audio sink.
+                state.audio_sink = Some(mac);
                 let _ = usb.send_hci_command(&cmd_create_connection(mac)).await;
                 BtHostResponse::Status(state.status_snapshot())
             }
@@ -2168,15 +2340,41 @@ async fn handle_control_request(
             }
             Err(e) => BtHostResponse::Error { message: e },
         },
-        BtHostRequest::OpenPairing { secs } => {
-            let clamped = secs.clamp(10, 300);
-            state.pairing_until = Some(Instant::now() + Duration::from_secs(clamped));
-            let _ = usb.send_hci_command(&cmd_write_scan_enable(0x03)).await;
-            info!(secs = clamped, "Opened BR/EDR SSP pairing window");
-            BtHostResponse::Status(state.status_snapshot())
-        }
+        BtHostRequest::OpenPairing { secs, addr } => match BdAddr::parse(&addr) {
+            Ok(mac) => {
+                if state.store.find_by_addr(mac).is_some() {
+                    return BtHostResponse::Error {
+                        message: format!("Device {mac} is already paired; remove it first to re-pair"),
+                    };
+                }
+                let clamped = secs.clamp(10, 300);
+                state.pairing_until = Some(Instant::now() + Duration::from_secs(clamped));
+                state.pairing_target = Some(mac);
+                let _ = usb.send_hci_command(&cmd_write_scan_enable(0x03)).await;
+                info!(secs = clamped, %mac, "Opened BR/EDR SSP pairing window for a single device");
+                BtHostResponse::Status(state.status_snapshot())
+            }
+            Err(e) => BtHostResponse::Error { message: e },
+        },
+        BtHostRequest::ConfirmPairing { addr, accept } => match BdAddr::parse(&addr) {
+            Ok(mac) => {
+                let Some(p) = state.pending_confirm.take_if(|p| p.addr == mac) else {
+                    return BtHostResponse::Error {
+                        message: format!("No pairing confirmation is pending for {mac}"),
+                    };
+                };
+                let accept = accept && Instant::now() < p.deadline && state.pairing_open_for(mac);
+                info!(%mac, accept, "User answered SSP pairing confirmation");
+                let _ = usb.send_hci_command(&cmd_user_confirm_reply(mac, accept)).await;
+                BtHostResponse::Status(state.status_snapshot())
+            }
+            Err(e) => BtHostResponse::Error { message: e },
+        },
         BtHostRequest::ClosePairing => {
-            state.pairing_until = None;
+            if let Some(p) = state.pending_confirm.take() {
+                let _ = usb.send_hci_command(&cmd_user_confirm_reply(p.addr, false)).await;
+            }
+            state.close_pairing();
             let _ = usb.send_hci_command(&cmd_write_scan_enable(0x02)).await;
             info!("Closed BR/EDR pairing window (allowlist locked)");
             BtHostResponse::Status(state.status_snapshot())
@@ -2259,7 +2457,7 @@ async fn handle_control_request(
         BtHostRequest::RemoveDevice { addr } => match BdAddr::parse(&addr) {
             Ok(mac) => {
                 state.store.remove(mac);
-                let _ = state.store.save(&state.store_path);
+                let persist_err = state.store.save(&state.store_path).err();
                 state.outbound_pending.remove(&mac);
                 state.inbound_accepted.remove(&mac);
                 // Immediately revoke and disconnect any live ACL/SCO session for the removed device!
@@ -2276,6 +2474,17 @@ async fn handle_control_request(
                     let _ = usb
                         .send_hci_command(&cmd_disconnect(h, REASON_REMOTE_USER_TERM))
                         .await;
+                }
+                // The device stays removed (and disconnected) for this run either way, but never
+                // report success while its link key is still on disk: it would return on restart.
+                if let Some(e) = persist_err {
+                    warn!(%mac, "SECURITY: RemoveDevice could not persist the device store: {e:#}");
+                    return BtHostResponse::Error {
+                        message: format!(
+                            "Removed {mac} for this session, but failed to update the device store ({e}); \
+                             its link key is still on disk and it will be trusted again after a restart"
+                        ),
+                    };
                 }
                 BtHostResponse::Status(state.status_snapshot())
             }

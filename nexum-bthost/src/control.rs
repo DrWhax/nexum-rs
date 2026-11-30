@@ -27,8 +27,13 @@ pub enum BtHostRequest {
     Status,
     Connect { addr: String },
     Disconnect { addr: String },
-    OpenPairing { secs: u64 },
+    /// Open a pairing window for exactly one device. Pairing, link-key notification and inbound
+    /// connections from any other address are refused while the window is open.
+    OpenPairing { secs: u64, addr: String },
     ClosePairing,
+    /// Accept or reject the pending SSP pairing confirmation for `addr` (see
+    /// `BtHostStatus::pending_confirmation`). Pairing never completes without this.
+    ConfirmPairing { addr: String, accept: bool },
     SetVolume { pct: u8 },
     StartHfpAudio { addr: String },
     StopHfpAudio,
@@ -37,6 +42,7 @@ pub enum BtHostRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "ok", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum BtHostResponse {
     Status(BtHostStatus),
     Error { message: String },
@@ -60,11 +66,26 @@ pub struct ConnectedPeerSummary {
     pub battery_pct: Option<u8>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingConfirmation {
+    pub addr: String,
+    /// Six-digit Numeric Comparison code. Only meaningful when `remote_has_display` is true: the
+    /// user must check that the same code is shown on the device.
+    pub numeric_value: u32,
+    pub remote_has_display: bool,
+    pub expires_in_secs: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BtHostStatus {
     pub local_bd_addr: String,
     pub usb_port: String,
     pub pairing_remaining_secs: u64,
+    #[serde(default)]
+    pub pairing_target: Option<String>,
+    /// An SSP pairing waiting for the user to accept or reject it.
+    #[serde(default)]
+    pub pending_confirmation: Option<PendingConfirmation>,
     pub paired_devices: Vec<String>,
     pub connected_peers: Vec<ConnectedPeerSummary>,
     pub ble_devices: Vec<BleDeviceStatus>,

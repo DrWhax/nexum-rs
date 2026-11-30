@@ -191,12 +191,38 @@ enum HandleAclState {
     },
 }
 
+/// Why a connection handle was admitted. Determines whether it stays valid when the pairing
+/// window closes or the allowlist changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Via {
+    /// Allowlist enforcement was off when the link came up.
+    Open,
+    /// The peer was on the allowlist.
+    Allowlist,
+    /// Our host explicitly initiated the connection.
+    HostInitiated,
+    /// Admitted only because a pairing window was open.
+    Pairing,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Admitted {
+    addr: BdAddr,
+    via: Via,
+}
+
 pub struct HciFirewall {
     cfg: FirewallConfig,
     /// Peers our host explicitly initiated a connection to, with short expiration TTL.
     host_initiated: HashMap<BdAddr, Instant>,
     /// Connection handles currently blocked (unallowlisted peer awaiting disconnect).
     blocked_handles: HashSet<u16>,
+    /// Connection handles (ACL/LE/SCO) the firewall admitted, with the peer and reason. ACL, SCO and
+    /// per-connection traffic is only forwarded for admitted handles (default-deny).
+    admitted: HashMap<u16, Admitted>,
+    /// Handles revoked after `bluetooth.ko` already saw their Connection Complete: their data is
+    /// blocked, but their Disconnection Complete must still reach the kernel to keep it in sync.
+    revoked: HashSet<u16>,
     /// Per-ACL-handle L2CAP framing & signaling-reassembly state.
     acl_state: HashMap<u16, HandleAclState>,
     /// Opcodes injected directly by the firewall (so their Command Status/Complete events
@@ -204,6 +230,9 @@ pub struct HciFirewall {
     pending_fw_cmds: HashMap<u16, usize>,
     /// Temporary pairing window expiration (opened by SIGUSR1 or control socket).
     pairing_until: Option<Instant>,
+    /// The one new peer the open pairing window admits. Set when the window is opened for a
+    /// specific address, or bound to the first new peer admitted through an address-less window.
+    pairing_target: Option<BdAddr>,
     /// Ring buffer of recently rejected peer MACs for UI visibility & 1-click allowlisting.
     recent_blocked: VecDeque<BlockedEvent>,
     pub stats: FirewallStats,
@@ -215,9 +244,12 @@ impl HciFirewall {
             cfg,
             host_initiated: HashMap::new(),
             blocked_handles: HashSet::new(),
+            admitted: HashMap::new(),
+            revoked: HashSet::new(),
             acl_state: HashMap::new(),
             pending_fw_cmds: HashMap::new(),
             pairing_until: None,
+            pairing_target: None,
             recent_blocked: VecDeque::with_capacity(MAX_RECENT_BLOCKED),
             stats: FirewallStats::default(),
         }
@@ -230,16 +262,26 @@ impl HciFirewall {
 
     /// Open a temporary pairing window for a specific duration (clamped 1..=600s).
     pub fn open_pairing_window_for(&mut self, dur: Duration) {
+        self.open_pairing_window_for_addr(dur, None);
+    }
+
+    /// Open a temporary pairing window admitting exactly one new peer: `target` if given, otherwise
+    /// the first new peer that connects (the window then binds to it). Links admitted only through
+    /// the window are disconnected when it closes unless the peer has been allowlisted by then.
+    pub fn open_pairing_window_for_addr(&mut self, dur: Duration, target: Option<BdAddr>) {
         let clamped = dur.clamp(Duration::from_secs(1), Duration::from_secs(600));
         self.pairing_until = Some(Instant::now() + clamped);
+        self.pairing_target = target;
         info!(
             secs = clamped.as_secs(),
-            "Firewall pairing window OPENED — allowing new peers temporarily"
+            target = ?target.map(|a| a.to_string()),
+            "Firewall pairing window OPENED — admitting one new peer temporarily"
         );
     }
 
     /// Immediately close any active pairing window and resume allowlist enforcement.
     pub fn close_pairing_window(&mut self) {
+        self.pairing_target = None;
         if self.pairing_until.take().is_some() {
             info!("Firewall pairing window CLOSED — allowlist enforcement resumed");
         }
@@ -252,6 +294,7 @@ impl HciFirewall {
                 return until.duration_since(now).as_secs().max(1);
             }
             self.pairing_until = None;
+            self.pairing_target = None;
             info!("Firewall pairing window EXPIRED — allowlist enforcement resumed");
         }
         0
@@ -328,25 +371,94 @@ impl HciFirewall {
                 return true;
             }
             self.pairing_until = None;
+            self.pairing_target = None;
             info!("Firewall pairing window EXPIRED — allowlist enforcement resumed");
         }
         false
     }
 
-    fn allowlist_enforced(&mut self) -> bool {
-        (self.cfg.allowlist_only || !self.cfg.allowlist.is_empty()) && !self.is_pairing_open()
+    fn allowlist_policy_active(&self) -> bool {
+        self.cfg.allowlist_only || !self.cfg.allowlist.is_empty()
     }
 
-    fn is_peer_allowed(&mut self, addr: BdAddr) -> bool {
-        if !self.allowlist_enforced() {
-            return true;
+    /// Decide whether `addr` may connect now, and why.
+    fn admission_for(&mut self, addr: BdAddr) -> Option<Via> {
+        if !self.allowlist_policy_active() {
+            return Some(Via::Open);
         }
         if self.cfg.allowlist.contains(&addr) {
-            return true;
+            return Some(Via::Allowlist);
         }
         let now = Instant::now();
         self.host_initiated.retain(|_, exp| *exp > now);
-        self.host_initiated.contains_key(&addr)
+        if self.host_initiated.contains_key(&addr) {
+            return Some(Via::HostInitiated);
+        }
+        if self.is_pairing_open() && self.pairing_target.is_none_or(|t| t == addr) {
+            return Some(Via::Pairing);
+        }
+        None
+    }
+
+    fn is_peer_allowed(&mut self, addr: BdAddr) -> bool {
+        self.admission_for(addr).is_some()
+    }
+
+    /// Record a successfully established link. An address-less pairing window binds to the first
+    /// new peer it admits, so it can never admit a second one.
+    fn admit(&mut self, handle: u16, addr: BdAddr, via: Via) {
+        if via == Via::Pairing && self.pairing_target.is_none() {
+            info!(%addr, "Firewall pairing window bound to first new peer");
+            self.pairing_target = Some(addr);
+        }
+        self.blocked_handles.remove(&handle);
+        self.admitted.insert(handle, Admitted { addr, via });
+    }
+
+    /// Whether an admitted link is still permitted under the current policy.
+    fn still_valid(&mut self, a: Admitted) -> bool {
+        match a.via {
+            Via::HostInitiated => true,
+            Via::Open => !self.allowlist_policy_active() || self.cfg.allowlist.contains(&a.addr),
+            Via::Allowlist => self.cfg.allowlist.contains(&a.addr),
+            Via::Pairing => {
+                self.cfg.allowlist.contains(&a.addr)
+                    || (self.is_pairing_open() && self.pairing_target == Some(a.addr))
+            }
+        }
+    }
+
+    /// Disconnect every admitted link that the current policy no longer permits (pairing window
+    /// closed, peer removed from the allowlist, policy tightened). Returns the HCI_Disconnect
+    /// commands to send to the controller. Call periodically and after policy changes.
+    pub fn revoke_stale_links(&mut self) -> Vec<Vec<u8>> {
+        let stale: Vec<(u16, Admitted)> = self
+            .admitted
+            .iter()
+            .map(|(&h, &a)| (h, a))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .filter(|&(_, a)| !self.still_valid(a))
+            .collect();
+        let mut cmds = Vec::new();
+        for (handle, a) in stale {
+            warn!(addr = %a.addr, handle, via = ?a.via, "Firewall REVOKING link no longer permitted by policy");
+            self.admitted.remove(&handle);
+            self.acl_state.remove(&handle);
+            self.blocked_handles.insert(handle);
+            self.revoked.insert(handle);
+            self.record_blocked(a.addr, "revoked_link");
+            cmds.push(self.disconnect_cmd(handle));
+        }
+        cmds
+    }
+
+    /// Default-deny gate for ACL/SCO data: the handle must be admitted and still permitted.
+    fn handle_permitted(&mut self, handle: u16) -> bool {
+        match self.admitted.get(&handle).copied() {
+            Some(a) => self.still_valid(a),
+            None => false,
+        }
     }
 
     fn record_fw_reply(&mut self, opcode: u16, params: &[u8]) -> Vec<u8> {
@@ -367,9 +479,10 @@ impl HciFirewall {
     }
 
     fn insert_blocked_handle(&mut self, handle: u16) {
-        if self.blocked_handles.len() < MAX_TRACKED_HANDLES {
-            self.blocked_handles.insert(handle);
-        }
+        // Handles are 12-bit, so this set is naturally bounded (<= 4096); never skip an insert
+        // (silently failing to block would be fail-open).
+        self.admitted.remove(&handle);
+        self.blocked_handles.insert(handle);
     }
 
     fn insert_acl_state(&mut self, handle: u16, state: HandleAclState) -> bool {
@@ -399,6 +512,8 @@ impl HciFirewall {
             // HCI_Reset
             0x0c03 => {
                 self.blocked_handles.clear();
+                self.admitted.clear();
+                self.revoked.clear();
                 self.acl_state.clear();
                 self.host_initiated.clear();
                 self.pending_fw_cmds.clear();
@@ -526,7 +641,13 @@ impl HciFirewall {
                 let status = params[0];
                 let handle = u16::from_le_bytes([params[1], params[2]]) & 0x0fff;
                 let addr = BdAddr::from_wire(&params[3..9]).unwrap();
-                if status == 0 && !self.is_peer_allowed(addr) {
+                let via = if status == 0 { self.admission_for(addr) } else { None };
+                if status == 0
+                    && let Some(via) = via
+                {
+                    self.admit(handle, addr, via);
+                }
+                if status == 0 && via.is_none() {
                     self.stats.dropped_unallowlisted += 1;
                     self.record_blocked(addr, "unallowlisted_conn_complete");
                     self.insert_blocked_handle(handle);
@@ -541,7 +662,18 @@ impl HciFirewall {
             // Disconnection Complete
             0x05 => {
                 if let Some(dc) = parse_disconn_complete(evt) {
+                    // A failed disconnect (status != 0) means the link is still up: keep its
+                    // block/admission state, otherwise its traffic would stop being filtered.
+                    if dc.status != 0 {
+                        return Verdict::Allow;
+                    }
                     self.acl_state.remove(&dc.handle);
+                    self.admitted.remove(&dc.handle);
+                    if self.revoked.remove(&dc.handle) {
+                        // The kernel knows this link: forward its Disconnection Complete.
+                        self.blocked_handles.remove(&dc.handle);
+                        return Verdict::Allow;
+                    }
                     if self.blocked_handles.remove(&dc.handle) {
                         return Verdict::Drop {
                             reason: "blocked_handle_disconn",
@@ -557,7 +689,21 @@ impl HciFirewall {
                     && params.len() >= 9
                 {
                     let addr = BdAddr::from_wire(&params[3..9]).unwrap();
-                    if !self.is_peer_allowed(addr) {
+                    // SCO rides on an ACL link: it is only permitted for a peer with an admitted,
+                    // still-valid ACL link (or one the current policy admits outright).
+                    let acl_via = self
+                        .admitted
+                        .values()
+                        .copied()
+                        .filter(|a| a.addr == addr)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .find(|&a| self.still_valid(a))
+                        .map(|a| a.via);
+                    let via = acl_via.or_else(|| self.admission_for(addr));
+                    if let Some(via) = via {
+                        self.admitted.insert(sc.handle, Admitted { addr, via });
+                    } else {
                         self.stats.dropped_unallowlisted += 1;
                         self.insert_blocked_handle(sc.handle);
                         warn!(%addr, handle = sc.handle, "Firewall DISCONNECTING unallowlisted SCO link");
@@ -594,7 +740,13 @@ impl HciFirewall {
                         let status = params[1];
                         let handle = u16::from_le_bytes([params[2], params[3]]) & 0x0fff;
                         let addr = BdAddr::from_wire(&params[6..12]).unwrap();
-                        if status == 0 && !self.is_peer_allowed(addr) {
+                        let via = if status == 0 { self.admission_for(addr) } else { None };
+                        if status == 0
+                            && let Some(via) = via
+                        {
+                            self.admit(handle, addr, via);
+                        }
+                        if status == 0 && via.is_none() {
                             self.stats.dropped_unallowlisted += 1;
                             self.record_blocked(addr, "unallowlisted_le_conn");
                             self.insert_blocked_handle(handle);
@@ -701,6 +853,16 @@ impl HciFirewall {
                 reason: "blocked_handle_acl",
             };
         }
+        // Default-deny: only admitted links that the current policy still permits get data through
+        // (covers links admitted during a pairing window that has since closed, peers removed from
+        // the allowlist, and ACL racing ahead of its Connection Complete).
+        if !self.handle_permitted(handle) {
+            self.stats.dropped_unallowlisted += 1;
+            self.acl_state.remove(&handle);
+            return AclVerdict::Drop {
+                reason: "unadmitted_handle_acl",
+            };
+        }
 
         let payload = &acl[4..];
 
@@ -787,7 +949,7 @@ impl HciFirewall {
                         return AclVerdict::Forward(Vec::new());
                     }
 
-                    if !validate_l2cap_signaling(&sig_buf) {
+                    if !validate_l2cap_signaling(cid, &sig_buf) {
                         self.stats.dropped_malformed += 1;
                         warn!(handle, cid = format_args!("0x{:04x}", cid), "Firewall DROPPED malformed multi-fragment L2CAP signaling");
                         return AclVerdict::Drop {
@@ -882,7 +1044,7 @@ impl HciFirewall {
 
             if remaining == 0 {
                 self.acl_state.remove(&handle);
-                if !validate_l2cap_signaling(l2cap_body) {
+                if !validate_l2cap_signaling(l2cap_cid, l2cap_body) {
                     self.stats.dropped_malformed += 1;
                     warn!(handle, cid = format_args!("0x{:04x}", l2cap_cid), "Firewall DROPPED malformed L2CAP signaling frame");
                     return AclVerdict::Drop {
@@ -936,7 +1098,7 @@ impl HciFirewall {
             };
         }
         let handle = u16::from_le_bytes([sco[0], sco[1]]) & 0x0fff;
-        if self.blocked_handles.contains(&handle) {
+        if self.blocked_handles.contains(&handle) || !self.handle_permitted(handle) {
             self.stats.dropped_unallowlisted += 1;
             return Verdict::Drop {
                 reason: "blocked_handle_sco",
@@ -952,21 +1114,213 @@ impl HciFirewall {
     }
 }
 
-/// Validate L2CAP signaling payload contains well-formed `[code:1, ident:1, len:2, data:len]` commands.
-fn validate_l2cap_signaling(mut data: &[u8]) -> bool {
+/// Validate an L2CAP signaling PDU (`[code:1, ident:1, len:2, data:len]` commands) per command:
+/// framing, nonzero identifier, a code valid for the channel (BR/EDR CID 1 vs LE CID 5), the exact
+/// per-command length, PSM/CID/MTU/MPS ranges, and strict configuration-option TLVs.
+fn validate_l2cap_signaling(cid: u16, mut data: &[u8]) -> bool {
     if data.is_empty() {
         return false;
     }
+    let le = cid == L2CAP_CID_LE_SIGNALING;
     while !data.is_empty() {
         if data.len() < 4 {
             return false;
         }
         let code = data[0];
+        let ident = data[1];
         let cmd_len = u16::from_le_bytes([data[2], data[3]]) as usize;
-        if code == 0x00 || data.len() < 4 + cmd_len {
+        // Identifier 0x00 is invalid for signaling commands (Core Vol 3 Part A §4).
+        if code == 0x00 || ident == 0x00 || data.len() < 4 + cmd_len {
+            return false;
+        }
+        let body = &data[4..4 + cmd_len];
+        let ok = if le {
+            validate_le_signaling_command(code, body)
+        } else {
+            validate_bredr_signaling_command(code, body)
+        };
+        if !ok {
             return false;
         }
         data = &data[4 + cmd_len..];
+        // The LE signaling channel carries exactly one command per C-frame (Core Vol 3 Part A §4).
+        if le && !data.is_empty() {
+            return false;
+        }
+    }
+    true
+}
+
+fn le16(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+
+/// A valid BR/EDR PSM is odd (LSB of the low octet set) with the LSB of the high octet clear.
+fn is_valid_bredr_psm(psm: u16) -> bool {
+    psm & 0x0001 == 0x0001 && psm & 0x0100 == 0
+}
+
+/// Dynamically allocated channel IDs (connection-oriented channels) start at 0x0040.
+fn is_dynamic_cid(cid: u16) -> bool {
+    cid >= 0x0040
+}
+
+/// Command Reject (0x01): reason 0 (not understood) carries no data, reason 1 (MTU exceeded) 2 bytes,
+/// reason 2 (invalid CID) 4 bytes.
+fn valid_command_reject(b: &[u8]) -> bool {
+    if b.len() < 2 {
+        return false;
+    }
+    matches!((le16(b, 0), b.len()), (0x0000, 2) | (0x0001, 4) | (0x0002, 6))
+}
+
+/// Enhanced credit based (ECRED) commands, valid on both BR/EDR (Core 5.2+) and LE signaling.
+fn valid_ecred_command(code: u8, b: &[u8]) -> Option<bool> {
+    Some(match code {
+        // Credit Based Connection Request: SPSM, MTU, MPS, credits, 1..=5 source CIDs.
+        0x17 => {
+            let n = b.len().saturating_sub(8);
+            b.len() >= 10
+                && n.is_multiple_of(2)
+                && n / 2 <= 5
+                && le16(b, 0) != 0
+                && le16(b, 2) >= 64
+                && (64..=65533).contains(&le16(b, 4))
+                && b[8..].chunks_exact(2).all(|c| is_dynamic_cid(le16(c, 0)))
+        }
+        // Credit Based Connection Response: MTU, MPS, credits, result, 0..=5 destination CIDs.
+        0x18 => {
+            let n = b.len().saturating_sub(8);
+            b.len() >= 8 && n.is_multiple_of(2) && n / 2 <= 5
+        }
+        // Credit Based Reconfigure Request: MTU, MPS, 1..=5 destination CIDs.
+        0x19 => {
+            let n = b.len().saturating_sub(4);
+            b.len() >= 6 && n.is_multiple_of(2) && n / 2 <= 5 && le16(b, 0) >= 64 && le16(b, 2) >= 64
+        }
+        // Credit Based Reconfigure Response: result.
+        0x1a => b.len() == 2,
+        _ => return None,
+    })
+}
+
+/// Validate BR/EDR signaling (CID 0x0001) commands by code with exact per-command lengths.
+/// AMP commands (0x0c..=0x11, removed in Core 5.3) and LE-only codes are refused.
+fn validate_bredr_signaling_command(code: u8, b: &[u8]) -> bool {
+    if let Some(ok) = valid_ecred_command(code, b) {
+        return ok;
+    }
+    match code {
+        0x01 => valid_command_reject(b),
+        // Connection Request: PSM, SCID. PSM 0 / malformed PSMs and fixed CIDs are refused.
+        0x02 => b.len() == 4 && is_valid_bredr_psm(le16(b, 0)) && is_dynamic_cid(le16(b, 2)),
+        // Connection Response: DCID, SCID, result, status.
+        0x03 => b.len() == 8,
+        // Configuration Request: DCID, flags, options.
+        0x04 => b.len() >= 4 && validate_l2cap_config_options(&b[4..]),
+        // Configuration Response: SCID, flags, result, options.
+        0x05 => b.len() >= 6 && validate_l2cap_config_options(&b[6..]),
+        // Disconnection Request / Response: DCID, SCID.
+        0x06 | 0x07 => b.len() == 4,
+        // Echo Request / Response: arbitrary data (already bounded by the PDU size limit).
+        0x08 | 0x09 => true,
+        // Information Request: InfoType 1 (MTU), 2 (extended features), 3 (fixed channels).
+        0x0a => b.len() == 2 && (1..=3).contains(&le16(b, 0)),
+        // Information Response: InfoType, result, then type-specific data on success.
+        0x0b => {
+            if b.len() < 4 {
+                return false;
+            }
+            let (info_type, result) = (le16(b, 0), le16(b, 2));
+            if result != 0 {
+                return b.len() == 4;
+            }
+            matches!((info_type, b.len() - 4), (1, 2) | (2, 4) | (3, 8))
+        }
+        _ => false,
+    }
+}
+
+/// Validate LE signaling (CID 0x0005) commands: only the LE command set, exact lengths.
+fn validate_le_signaling_command(code: u8, b: &[u8]) -> bool {
+    if let Some(ok) = valid_ecred_command(code, b) {
+        return ok;
+    }
+    match code {
+        0x01 => valid_command_reject(b),
+        0x06 | 0x07 => b.len() == 4,
+        // Connection Parameter Update Request: interval min/max, latency, timeout.
+        0x12 => {
+            b.len() == 8 && {
+                let (min, max, latency, timeout) = (le16(b, 0), le16(b, 2), le16(b, 4), le16(b, 6));
+                (6..=3200).contains(&min)
+                    && (min..=3200).contains(&max)
+                    && latency <= 499
+                    && (10..=3200).contains(&timeout)
+            }
+        }
+        // Connection Parameter Update Response: result.
+        0x13 => b.len() == 2,
+        // LE Credit Based Connection Request: SPSM 0x0001..=0x00ff (never 0, CVE-2022-42896),
+        // SCID dynamic (0x0040..=0x007f on LE), MTU >= 23, MPS 23..=65533, credits.
+        0x14 => {
+            b.len() == 10
+                && (0x0001..=0x00ff).contains(&le16(b, 0))
+                && (0x0040..=0x007f).contains(&le16(b, 2))
+                && le16(b, 4) >= 23
+                && (23..=65533).contains(&le16(b, 6))
+        }
+        // LE Credit Based Connection Response: DCID, MTU, MPS, credits, result.
+        0x15 => b.len() == 10,
+        // Flow Control Credit Indication: CID, credits.
+        0x16 => b.len() == 4,
+        _ => false,
+    }
+}
+
+/// Walk L2CAP configuration options (Core Vol 3 Part A §5) as strict TLVs: every option must fit,
+/// known options must have their exact length and may appear at most once, and the total number of
+/// options is bounded. Covers the option-parsing class of kernel bugs (CVE-2017-1000251,
+/// CVE-2019-3459, CVE-2022-42895).
+fn validate_l2cap_config_options(mut opts: &[u8]) -> bool {
+    const MAX_OPTIONS: usize = 16;
+    let mut seen: u8 = 0; // bitmap of known option types 1..=7
+    let mut count = 0usize;
+    while !opts.is_empty() {
+        if opts.len() < 2 {
+            return false;
+        }
+        let opt_type = opts[0] & 0x7f; // high bit = hint
+        let opt_len = opts[1] as usize;
+        if opts.len() < 2 + opt_len {
+            return false;
+        }
+        let expected = match opt_type {
+            0x01 => Some(2),  // MTU
+            0x02 => Some(2),  // Flush Timeout
+            0x03 => Some(22), // QoS
+            0x04 => Some(9),  // Retransmission and Flow Control
+            0x05 => Some(1),  // FCS
+            0x06 => Some(16), // Extended Flow Specification
+            0x07 => Some(2),  // Extended Window Size
+            _ => None,
+        };
+        if let Some(exp) = expected {
+            let bit = 1u8 << opt_type;
+            if opt_len != exp || seen & bit != 0 {
+                return false;
+            }
+            seen |= bit;
+            // MTU below the BR/EDR minimum (48) is invalid.
+            if opt_type == 0x01 && le16(&opts[2..], 0) < 48 {
+                return false;
+            }
+        }
+        count += 1;
+        if count > MAX_OPTIONS {
+            return false;
+        }
+        opts = &opts[2 + opt_len..];
     }
     true
 }
@@ -1033,6 +1387,93 @@ fn validate_le_periodic_adv_report(body: &[u8]) -> bool {
 mod tests {
     use super::*;
 
+    /// Feed a successful BR/EDR Connection Complete for `handle` from `addr`.
+    fn conn_complete(fw: &mut HciFirewall, handle: u16, addr: BdAddr) -> Verdict {
+        let mut ev = vec![HCI_EVT_CONN_COMPLETE, 11, 0x00];
+        ev.extend_from_slice(&handle.to_le_bytes());
+        ev.extend_from_slice(&addr.0);
+        ev.extend_from_slice(&[0x01, 0x00]);
+        fw.filter_event(&ev)
+    }
+
+    fn admit(fw: &mut HciFirewall, handle: u16) {
+        let addr = BdAddr([handle as u8, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        assert_eq!(conn_complete(fw, handle, addr), Verdict::Allow);
+    }
+
+    fn data_acl(handle: u16) -> Vec<u8> {
+        let h = (handle | 0x2000).to_le_bytes();
+        vec![h[0], h[1], 0x06, 0x00, 0x02, 0x00, 0x40, 0x00, 0xaa, 0xbb]
+    }
+
+    #[test]
+    fn acl_for_unknown_or_unadmitted_handles_is_dropped() {
+        let mut fw = HciFirewall::new(FirewallConfig::default());
+        assert!(matches!(
+            fw.filter_acl(&data_acl(7)),
+            AclVerdict::Drop { reason: "unadmitted_handle_acl" }
+        ));
+        admit(&mut fw, 7);
+        assert_eq!(fw.filter_acl(&data_acl(7)), AclVerdict::Forward(vec![data_acl(7)]));
+        // A *failed* disconnect keeps the link admitted; a successful one forgets it.
+        let failed_dc = [0x05, 4, 0x0c, 7, 0, 0x13];
+        assert_eq!(fw.filter_event(&failed_dc), Verdict::Allow);
+        assert!(matches!(fw.filter_acl(&data_acl(7)), AclVerdict::Forward(_)));
+        let dc = [0x05, 4, 0x00, 7, 0, 0x13];
+        assert_eq!(fw.filter_event(&dc), Verdict::Allow);
+        assert!(matches!(
+            fw.filter_acl(&data_acl(7)),
+            AclVerdict::Drop { reason: "unadmitted_handle_acl" }
+        ));
+    }
+
+    #[test]
+    fn pairing_window_admits_one_peer_and_revokes_it_when_closed() {
+        let trusted = BdAddr::parse("C8:D0:E6:38:F0:1F").unwrap();
+        let new_peer = BdAddr::parse("AA:BB:CC:DD:EE:01").unwrap();
+        let second = BdAddr::parse("AA:BB:CC:DD:EE:02").unwrap();
+        let mut cfg = FirewallConfig::default();
+        cfg.allowlist.insert(trusted);
+        let mut fw = HciFirewall::new(cfg);
+
+        fw.open_pairing_window_for(Duration::from_secs(60));
+        assert_eq!(conn_complete(&mut fw, 1, new_peer), Verdict::Allow);
+        // The address-less window is now bound to the first new peer: a second one is refused.
+        assert!(matches!(conn_complete(&mut fw, 2, second), Verdict::Drop { .. }));
+        assert!(matches!(fw.filter_acl(&data_acl(1)), AclVerdict::Forward(_)));
+        assert!(fw.revoke_stale_links().is_empty());
+
+        // Window closes without the peer being allowlisted: its link is revoked and its data dropped.
+        fw.close_pairing_window();
+        let cmds = fw.revoke_stale_links();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(u16::from_le_bytes([cmds[0][0], cmds[0][1]]), HCI_OP_DISCONNECT);
+        assert!(matches!(fw.filter_acl(&data_acl(1)), AclVerdict::Drop { .. }));
+
+        // A window opened for a specific address admits only that address.
+        fw.open_pairing_window_for_addr(Duration::from_secs(60), Some(second));
+        assert!(matches!(conn_complete(&mut fw, 3, new_peer), Verdict::Drop { .. }));
+        assert_eq!(conn_complete(&mut fw, 4, second), Verdict::Allow);
+        // Allowlisting the paired peer keeps its link after the window closes.
+        fw.add_allow(second);
+        fw.close_pairing_window();
+        assert!(fw.revoke_stale_links().is_empty());
+        assert!(matches!(fw.filter_acl(&data_acl(4)), AclVerdict::Forward(_)));
+
+        // Removing an allowlisted peer revokes its live link.
+        assert_eq!(conn_complete(&mut fw, 5, trusted), Verdict::Allow);
+        fw.remove_allow(trusted);
+        assert_eq!(fw.revoke_stale_links().len(), 1);
+        assert!(matches!(fw.filter_acl(&data_acl(5)), AclVerdict::Drop { .. }));
+        // ...and its Disconnection Complete still reaches bluetooth.ko (which saw the connection),
+        // while the firewall-reply Command Status for our injected Disconnect is swallowed.
+        assert!(matches!(
+            fw.filter_event(&[0x0f, 4, 0x00, 0x01, 0x06, 0x04]),
+            Verdict::Drop { reason: "swallowed_fw_cmd_status", .. }
+        ));
+        assert_eq!(fw.filter_event(&[0x05, 4, 0x00, 5, 0, 0x13]), Verdict::Allow);
+    }
+
     #[test]
     fn bdaddr_parse_and_display_roundtrip() {
         let addr = BdAddr::parse("C8:D0:E6:38:F0:1F").unwrap();
@@ -1043,6 +1484,7 @@ mod tests {
     #[test]
     fn blocks_bleedingtooth_a2mp_cid_and_trailing_continuations() {
         let mut fw = HciFirewall::new(FirewallConfig::default());
+        admit(&mut fw, 1);
         // ACL start (PB=0b10, handle=0x0001), L2CAP len=8, CID=0x0003 (A2MP), 4 bytes now + 4 later
         let a2mp_start = vec![0x01, 0x20, 0x08, 0x00, 0x08, 0x00, 0x03, 0x00, 1, 2, 3, 4];
         assert!(matches!(
@@ -1061,6 +1503,7 @@ mod tests {
     #[test]
     fn blocks_multi_fragment_malformed_l2cap_signaling_and_orphaned_pb() {
         let mut fw = HciFirewall::new(FirewallConfig::default());
+        admit(&mut fw, 1);
 
         // Invalid C->H PB=0b00 must be dropped
         let bad_pb = vec![0x01, 0x00, 0x06, 0x00, 0x02, 0x00, 0x40, 0x00, 1, 2];
@@ -1155,6 +1598,8 @@ mod tests {
     #[test]
     fn adversarial_pass6_blocks_zero_len_cont_oom_excessive_sig_frags_and_null_cid() {
         let mut fw = HciFirewall::new(FirewallConfig::default());
+        admit(&mut fw, 1);
+        admit(&mut fw, 2);
 
         // 1. L2CAP NULL CID (0x0000) MUST be dropped
         let null_cid = vec![0x01, 0x20, 0x06, 0x00, 0x02, 0x00, 0x00, 0x00, 0xaa, 0xbb];
@@ -1188,6 +1633,64 @@ mod tests {
             }
         }
         assert!(hit_limit, "excessive signaling fragment count must be dropped");
+    }
+
+    /// Wrap one signaling command `[code, ident, len, body]`.
+    fn sig_cmd(code: u8, body: &[u8]) -> Vec<u8> {
+        let mut v = vec![code, 0x01];
+        v.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        v.extend_from_slice(body);
+        v
+    }
+
+    #[test]
+    fn l2cap_signaling_is_validated_per_command() {
+        const BR: u16 = L2CAP_CID_SIGNALING;
+        const LE: u16 = L2CAP_CID_LE_SIGNALING;
+        // Connection Request: valid PSM 0x0019 (AVDTP) / SCID 0x0040 ok; PSM 0, even PSM, fixed SCID refused.
+        assert!(validate_l2cap_signaling(BR, &sig_cmd(0x02, &[0x19, 0x00, 0x40, 0x00])));
+        assert!(!validate_l2cap_signaling(BR, &sig_cmd(0x02, &[0x00, 0x00, 0x40, 0x00])));
+        assert!(!validate_l2cap_signaling(BR, &sig_cmd(0x02, &[0x18, 0x00, 0x40, 0x00])));
+        assert!(!validate_l2cap_signaling(BR, &sig_cmd(0x02, &[0x19, 0x00, 0x01, 0x00])));
+        // Identifier 0 refused.
+        assert!(!validate_l2cap_signaling(BR, &[0x0a, 0x00, 0x02, 0x00, 0x02, 0x00]));
+        // AMP commands (0x0c..=0x11) and LE-only commands are refused on BR/EDR.
+        assert!(!validate_l2cap_signaling(BR, &sig_cmd(0x0c, &[0x19, 0x00, 0x40, 0x00, 0x01])));
+        assert!(!validate_l2cap_signaling(BR, &sig_cmd(0x12, &[6, 0, 6, 0, 0, 0, 10, 0])));
+
+        // Configuration Request options: exact lengths, no duplicates, sane MTU.
+        let cfg = |opts: &[u8]| {
+            let mut b = vec![0x40, 0x00, 0x00, 0x00];
+            b.extend_from_slice(opts);
+            sig_cmd(0x04, &b)
+        };
+        assert!(validate_l2cap_signaling(BR, &cfg(&[0x01, 2, 0xa0, 0x02])));
+        assert!(!validate_l2cap_signaling(BR, &cfg(&[0x01, 2, 0xa0, 0x02, 0x01, 2, 0xa0, 0x02]))); // duplicate MTU
+        assert!(!validate_l2cap_signaling(BR, &cfg(&[0x06, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))); // EFS != 16
+        assert!(!validate_l2cap_signaling(BR, &cfg(&[0x04, 2, 0, 0]))); // RFC != 9
+        assert!(!validate_l2cap_signaling(BR, &cfg(&[0x01, 2, 0x10, 0x00]))); // MTU 16 < 48
+        assert!(!validate_l2cap_signaling(BR, &cfg(&[0x01, 5, 0xa0]))); // option overruns PDU
+
+        // Information Request / Response.
+        assert!(validate_l2cap_signaling(BR, &sig_cmd(0x0a, &[0x02, 0x00])));
+        assert!(!validate_l2cap_signaling(BR, &sig_cmd(0x0a, &[0x07, 0x00])));
+        assert!(validate_l2cap_signaling(BR, &sig_cmd(0x0b, &[0x02, 0x00, 0x00, 0x00, 0xb8, 0x02, 0x00, 0x00])));
+        assert!(!validate_l2cap_signaling(BR, &sig_cmd(0x0b, &[0x02, 0x00, 0x00, 0x00, 0xb8])));
+
+        // LE: credit based connection with SPSM 0 refused (CVE-2022-42896); valid one accepted.
+        let le_cb = |spsm: u16| {
+            let mut b = spsm.to_le_bytes().to_vec();
+            b.extend_from_slice(&[0x40, 0x00, 0x00, 0x02, 0x00, 0x02, 0x0a, 0x00]);
+            sig_cmd(0x14, &b)
+        };
+        assert!(validate_l2cap_signaling(LE, &le_cb(0x0080)));
+        assert!(!validate_l2cap_signaling(LE, &le_cb(0x0000)));
+        // LE refuses BR/EDR-only commands and more than one command per C-frame.
+        assert!(!validate_l2cap_signaling(LE, &sig_cmd(0x02, &[0x19, 0x00, 0x40, 0x00])));
+        let mut two = sig_cmd(0x16, &[0x40, 0x00, 0x01, 0x00]);
+        two.extend_from_slice(&sig_cmd(0x16, &[0x40, 0x00, 0x01, 0x00]));
+        assert!(!validate_l2cap_signaling(LE, &two));
+        assert!(validate_l2cap_signaling(LE, &sig_cmd(0x16, &[0x40, 0x00, 0x01, 0x00])));
     }
 
     #[test]

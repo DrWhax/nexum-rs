@@ -5,13 +5,14 @@ use crate::bluez::{
     BluezClient, BluezDevice, connect_device, disconnect_device, pair_trust_connect, remove_device,
 };
 use crate::client::{
-    BleUhidStatus, StackMode, detect_stack_mode, finish_captive_portal, is_service_active,
+    BleUhidStatus, StackMode, bthost_available, detect_stack_mode, send_bthost_request, finish_captive_portal, is_service_active,
     open_captive_portal, read_ble_status, read_eth_status, read_iface_ipv4, read_wifi_status,
     send_dnsd_request, send_netd_request, send_request, send_wifi_request, set_wifi_service,
     switch_mode,
 };
 use eframe::egui;
 use nexum_bt::control::{ControlRequest, DaemonStatus};
+use nexum_bthost::control::{BtHostRequest, BtHostStatus};
 use nexum_dnsd::control::{DnsControlRequest, DnsDaemonStatus};
 use nexum_eth::control::EthDaemonStatus;
 use nexum_netd::ipc::{
@@ -72,6 +73,8 @@ struct ControlPanelApp {
     netd_status: Option<NetDaemonStatus>,
     dnsd_status: Option<DnsDaemonStatus>,
     eth_status: Option<EthDaemonStatus>,
+    bthost_status: Option<BtHostStatus>,
+    audio_mac_input: String,
     mode: StackMode,
     bluez: Option<BluezClient>,
     adapter_path: Option<String>,
@@ -107,6 +110,8 @@ impl ControlPanelApp {
             netd_status: None,
             dnsd_status: None,
             eth_status: None,
+            bthost_status: None,
+            audio_mac_input: String::new(),
             mode: StackMode::Stopped,
             bluez,
             adapter_path: None,
@@ -150,6 +155,11 @@ impl ControlPanelApp {
         self.netd_status = send_netd_request(&NetControlRequest::Status).ok();
         self.dnsd_status = send_dnsd_request(&DnsControlRequest::Status).ok();
         self.eth_status = read_eth_status();
+        self.bthost_status = if bthost_available() {
+            send_bthost_request(&BtHostRequest::Status).ok()
+        } else {
+            None
+        };
 
         // Auto-stop scanning when the pairing window expires & locks
         if self.scan_bound_to_window
@@ -201,7 +211,7 @@ impl ControlPanelApp {
     fn start_pairing_session(&mut self) {
         let secs = self.pairing_secs;
         if !self.exec_cmd(
-            ControlRequest::OpenPairing { secs },
+            ControlRequest::OpenPairing { secs, addr: None },
             &format!("Scanning & pairing open for {secs}s…"),
         ) {
             return;
@@ -244,7 +254,8 @@ impl ControlPanelApp {
             StackMode::KernelFreeBle => {
                 "Entering Travel Mode (stopping BlueZ, starting pure-Rust BLE)…"
             }
-            StackMode::VhciFirewall => "Exiting Travel Mode (starting nexum-bt + BlueZ)…",
+            StackMode::VhciFirewall => "Switching to Full Mode (starting nexum-bt + BlueZ)…",
+            StackMode::BtHost => "Starting nexum-bthost (Classic audio + BLE HID)…",
             StackMode::Stopped => "Stopping Bluetooth stack…",
         };
         self.busy_action = Some(label.to_string());
@@ -258,6 +269,10 @@ impl ControlPanelApp {
                         }
                         StackMode::VhciFirewall => {
                             "Full Mode active — Classic Audio + PipeWire + BLE".to_string()
+                        }
+                        StackMode::BtHost => {
+                            "nexum-bthost active — Classic audio + BLE HID, zero bluetooth.ko"
+                                .to_string()
                         }
                         StackMode::Stopped => "Bluetooth stack stopped".to_string(),
                     };
@@ -299,7 +314,13 @@ impl ControlPanelApp {
                 });
                 return;
             }
-            let _ = send_request(&sock, &ControlRequest::OpenPairing { secs: 60 });
+            let _ = send_request(
+                &sock,
+                &ControlRequest::OpenPairing {
+                    secs: 60,
+                    addr: Some(addr.clone()),
+                },
+            );
 
             let msg = match pair_trust_connect(&path, already_paired) {
                 Ok(()) => BgResult::Message {
@@ -830,6 +851,121 @@ impl ControlPanelApp {
         });
     }
 
+    fn exec_bthost_cmd(&mut self, req: BtHostRequest, ok_msg: &str) {
+        match send_bthost_request(&req) {
+            Ok(st) => {
+                self.bthost_status = Some(st);
+                self.banner_msg = Some((ok_msg.to_string(), false));
+            }
+            Err(e) => self.banner_msg = Some((format!("{e}"), true)),
+        }
+    }
+
+    /// Modal prompt for an SSP pairing held by `nexum-bthost`: pairing never completes without
+    /// an explicit Accept here (or `nexumctl audio confirm`).
+    fn render_pairing_confirmation(&mut self, ui: &mut egui::Ui) {
+        let Some(p) = self
+            .bthost_status
+            .as_ref()
+            .and_then(|s| s.pending_confirmation.clone())
+        else {
+            return;
+        };
+        let addr = sanitize_display(&p.addr, 24);
+        let mut answer: Option<bool> = None;
+        egui::Window::new("Bluetooth pairing request")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ui.ctx(), |ui| {
+                ui.label(format!("{addr} wants to pair with this computer."));
+                if p.remote_has_display {
+                    ui.heading(format!("{:06}", p.numeric_value));
+                    ui.label("Accept only if the device shows exactly this code.");
+                } else {
+                    ui.label(
+                        "This device has no display. Accept only if you are pairing this \
+                         device right now; otherwise reject.",
+                    );
+                }
+                ui.label(egui::RichText::new(format!("Expires in {}s", p.expires_in_secs)).weak());
+                ui.horizontal(|ui| {
+                    if ui.button("Accept").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Reject").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        if let Some(accept) = answer {
+            let msg = if accept {
+                format!("Accepted pairing with {addr}")
+            } else {
+                format!("Rejected pairing with {addr}")
+            };
+            self.exec_bthost_cmd(
+                BtHostRequest::ConfirmPairing {
+                    addr: p.addr.clone(),
+                    accept,
+                },
+                &msg,
+            );
+        }
+    }
+
+    fn render_audio_host_card(&mut self, ui: &mut egui::Ui, busy: bool) {
+        let Some(st) = self.bthost_status.clone() else {
+            return;
+        };
+        card(ui, |ui| {
+            ui.label(egui::RichText::new("Bluetooth Audio (nexum-bthost)").strong());
+            match &st.pairing_target {
+                Some(t) if st.pairing_remaining_secs > 0 => {
+                    ui.label(format!(
+                        "Pairing open for {} ({}s left)",
+                        sanitize_display(t, 24),
+                        st.pairing_remaining_secs
+                    ));
+                }
+                _ => {
+                    ui.label(egui::RichText::new("Pairing closed").weak());
+                }
+            }
+            for d in &st.paired_devices {
+                ui.monospace(sanitize_display(d, 80));
+            }
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.audio_mac_input)
+                        .hint_text("AA:BB:CC:DD:EE:FF")
+                        .desired_width(180.0),
+                );
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Pair audio device"))
+                    .clicked()
+                    && !self.audio_mac_input.trim().is_empty()
+                {
+                    let addr = self.audio_mac_input.trim().to_uppercase();
+                    self.audio_mac_input.clear();
+                    match send_bthost_request(&BtHostRequest::OpenPairing {
+                        secs: 120,
+                        addr: addr.clone(),
+                    }) {
+                        Ok(_) => self.exec_bthost_cmd(
+                            BtHostRequest::Connect { addr: addr.clone() },
+                            &format!("Pairing with {addr}: confirm the prompt when it appears"),
+                        ),
+                        Err(e) => self.banner_msg = Some((format!("{e}"), true)),
+                    }
+                }
+                if st.pairing_remaining_secs > 0 && ui.button("Cancel pairing").clicked() {
+                    self.exec_bthost_cmd(BtHostRequest::ClosePairing, "Pairing window closed");
+                }
+            });
+        });
+    }
+
     fn render_wifi_tab(&mut self, ui: &mut egui::Ui, busy: bool) {
         // 1. VFIO Wi-Fi Status Overview Card
         card(ui, |ui| {
@@ -1151,6 +1287,8 @@ impl eframe::App for ControlPanelApp {
 
         let busy = self.busy_action.is_some();
 
+        self.render_pairing_confirmation(ui);
+
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
@@ -1214,9 +1352,29 @@ impl eframe::App for ControlPanelApp {
                     return;
                 }
 
+                if self.bthost_status.is_some() {
+                    self.render_audio_host_card(ui, busy);
+                }
+
                 // Status Overview Card
                 card(ui, |ui| {
                     let (badge_text, badge_color) = match (&self.status, self.mode) {
+                        (_, StackMode::BtHost) => match &self.bthost_status {
+                            Some(b) if b.pending_confirmation.is_some() => (
+                                "BLUETOOTH — PAIRING REQUEST WAITING FOR YOUR CONFIRMATION"
+                                    .to_string(),
+                                egui::Color32::from_rgb(245, 158, 11),
+                            ),
+                            Some(_) => (
+                                "BLUETOOTH ON — nexum-bthost (CLASSIC AUDIO + BLE HID, ZERO bluetooth.ko)"
+                                    .to_string(),
+                                egui::Color32::from_rgb(167, 139, 250),
+                            ),
+                            None => (
+                                "BLUETOOTH — nexum-bthost STARTING / UNREACHABLE".to_string(),
+                                egui::Color32::from_rgb(250, 204, 21),
+                            ),
+                        },
                         (Some(st), _) if st.pairing_remaining_secs > 0 => (
                             format!("PAIRING & SCANNING ({}s left)", st.pairing_remaining_secs),
                             egui::Color32::from_rgb(245, 158, 11),
@@ -1245,6 +1403,34 @@ impl eframe::App for ControlPanelApp {
                             .size(15.0)
                             .color(badge_color),
                     );
+
+                    if self.mode == StackMode::BtHost
+                        && let Some(b) = &self.bthost_status
+                    {
+                        ui.label(format!(
+                            "Controller: {}  •  USB Port: {}",
+                            sanitize_display(&b.local_bd_addr, 24),
+                            sanitize_display(&b.usb_port, 16)
+                        ));
+                        for p in &b.connected_peers {
+                            ui.label(format!(
+                                "Audio: {} ({})  •  codec {}  •  {}",
+                                sanitize_display(&p.name, 40),
+                                sanitize_display(&p.addr, 24),
+                                sanitize_display(p.active_codec.as_deref().unwrap_or("-"), 16),
+                                if p.encrypted { "encrypted" } else { "NOT encrypted" }
+                            ));
+                        }
+                        for d in &b.ble_devices {
+                            ui.label(format!(
+                                "BLE: {} ({})  •  {}{}",
+                                sanitize_display(&d.device_name, 40),
+                                sanitize_display(&d.target_addr, 24),
+                                sanitize_display(&d.state, 24),
+                                if d.mouse_only { "  •  mouse-only" } else { "" }
+                            ));
+                        }
+                    }
 
                     if let Some(st) = &self.status {
                         let sco_desc = if !st.sco_enabled {
@@ -1661,8 +1847,16 @@ impl eframe::App for ControlPanelApp {
                     ui.label(egui::RichText::new("Bluetooth Stack Mode").strong());
                     ui.add_enabled_ui(!busy, |ui| {
                         ui.horizontal(|ui| {
+                            let bthost_active = self.mode == StackMode::BtHost;
                             let vhci_active = self.mode == StackMode::VhciFirewall;
                             let ble_active = self.mode == StackMode::KernelFreeBle;
+                            if ui
+                                .selectable_label(bthost_active, "Audio + BLE host (nexum-bthost)")
+                                .clicked()
+                                && !bthost_active
+                            {
+                                self.spawn_switch_mode(StackMode::BtHost);
+                            }
                             if ui
                                 .selectable_label(vhci_active, "Full Mode (Classic Audio + BLE)")
                                 .clicked()
@@ -1679,6 +1873,10 @@ impl eframe::App for ControlPanelApp {
                                 && !ble_active
                             {
                                 self.spawn_switch_mode(StackMode::KernelFreeBle);
+                            }
+                            let off = self.mode == StackMode::Stopped;
+                            if ui.selectable_label(off, "Off (radio off)").clicked() && !off {
+                                self.spawn_switch_mode(StackMode::Stopped);
                             }
                         });
                     });

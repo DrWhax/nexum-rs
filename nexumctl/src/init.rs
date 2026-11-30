@@ -39,6 +39,8 @@ pub struct HostProbe {
     pub usb_eth: Option<UsbEthProbe>,
     pub wired_ifaces: Vec<String>,
     pub tailscale_suffix: Option<String>,
+    /// This host's own tailnet addresses (`tailscale ip`), used as split-DNS `source_ips`.
+    pub tailscale_ips: Vec<std::net::IpAddr>,
     pub has_ntpd_rs: bool,
 }
 
@@ -63,6 +65,7 @@ pub struct InitAnswers {
     pub dnssec: bool,
     pub blocklist: bool,
     pub tailscale_suffix: Option<String>,
+    pub tailscale_ips: Vec<std::net::IpAddr>,
     pub enable_nts: bool,
 }
 
@@ -117,6 +120,7 @@ impl InitAnswers {
             dnssec: true,
             blocklist: true,
             tailscale_suffix: p.tailscale_suffix.clone(),
+            tailscale_ips: p.tailscale_ips.clone(),
             enable_nts: p.has_ntpd_rs,
         }
     }
@@ -293,6 +297,38 @@ fn probe_wired_ifaces() -> Vec<String> {
     out
 }
 
+/// A MagicDNS suffix is interpolated into the generated TOML, so only accept plain DNS names
+/// (lowercase letters, digits, `-`, `.`), at least two labels, with a trailing dot.
+pub fn validate_tailnet_suffix(raw: &str) -> Option<String> {
+    let s = raw.trim().to_ascii_lowercase();
+    let s = if s.ends_with('.') { s } else { format!("{s}.") };
+    let ok = s.len() <= 253
+        && s.matches('.').count() >= 2
+        && !s.starts_with('.')
+        && !s.contains("..")
+        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.');
+    ok.then_some(s)
+}
+
+/// This host's tailnet IPs (`tailscale ip`): only Tailscale's own ranges are accepted.
+fn probe_tailscale_ips() -> Vec<std::net::IpAddr> {
+    let Ok(out) = Command::new("tailscale").arg("ip").output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.trim().parse::<std::net::IpAddr>().ok())
+        .filter(|ip| match ip {
+            std::net::IpAddr::V4(v4) => v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64,
+            std::net::IpAddr::V6(v6) => v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+        })
+        .take(2)
+        .collect()
+}
+
 fn probe_tailscale_suffix() -> Option<String> {
     let out = Command::new("tailscale")
         .args(["status", "--json"])
@@ -303,13 +339,7 @@ fn probe_tailscale_suffix() -> Option<String> {
     }
     let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
     let suf = val.get("MagicDNSSuffix")?.as_str()?.trim();
-    if suf.is_empty() {
-        None
-    } else if suf.ends_with('.') {
-        Some(suf.to_string())
-    } else {
-        Some(format!("{suf}."))
-    }
+    validate_tailnet_suffix(suf)
 }
 
 pub fn probe_host() -> HostProbe {
@@ -325,6 +355,11 @@ pub fn probe_host() -> HostProbe {
     let (bt_usb_port, usb_eth) = probe_usb_devices();
     let wired_ifaces = probe_wired_ifaces();
     let tailscale_suffix = probe_tailscale_suffix();
+    let tailscale_ips = if tailscale_suffix.is_some() {
+        probe_tailscale_ips()
+    } else {
+        Vec::new()
+    };
     let has_ntpd_rs = Path::new("/usr/bin/ntp-ctl").exists()
         || Path::new("/usr/bin/ntp-daemon").exists()
         || Path::new("/etc/ntpd-rs").exists();
@@ -339,6 +374,7 @@ pub fn probe_host() -> HostProbe {
         usb_eth,
         wired_ifaces,
         tailscale_suffix,
+        tailscale_ips,
         has_ntpd_rs,
     }
 }
@@ -459,15 +495,28 @@ pub fn generate_bundle(ans: &InitAnswers) -> BTreeMap<String, String> {
             );
         }
 
-        if let Some(suf) = &ans.tailscale_suffix {
-            let servers = if ans.enable_ipv6 {
-                "[\"100.100.100.100:53\", \"[fd7a:115c:a1e0::53]:53\"]"
-            } else {
-                "[\"100.100.100.100:53\"]"
-            };
+        if let Some(suf) = ans.tailscale_suffix.as_deref().and_then(validate_tailnet_suffix) {
+            // Only this tailnet's own suffix (never the bare `ts.net.`, which covers every tailnet).
+            let have_v4 = ans.tailscale_ips.iter().any(|ip| ip.is_ipv4());
+            let have_v6 = ans.tailscale_ips.iter().any(|ip| ip.is_ipv6());
+            let mut servers = vec!["\"100.100.100.100:53\""];
+            if ans.enable_ipv6 && (have_v6 || !have_v4) {
+                servers.push("\"[fd7a:115c:a1e0::53]:53\"");
+            }
             dns_toml.push_str(&format!(
-                "[[split_dns]]\ndomains = [\"{suf}\", \"ts.net.\"]\nservers = {servers}\nallow_private_answers = true\n"
+                "[[split_dns]]\ndomains = [\"{suf}\"]\nservers = [{}]\nallow_private_answers = true\n",
+                servers.join(", ")
             ));
+            if ans.tailscale_ips.is_empty() {
+                dns_toml.push_str(
+                    "# SECURITY: set source_ips to this host's tailnet IPs (`tailscale ip`) so MagicDNS\n\
+                     # queries are never sent via the default gateway while Tailscale is down.\n\
+                     # source_ips = [\"100.x.y.z\", \"fd7a:115c:a1e0::...\"]\n",
+                );
+            } else {
+                let ips: Vec<String> = ans.tailscale_ips.iter().map(|ip| format!("\"{ip}\"")).collect();
+                dns_toml.push_str(&format!("source_ips = [{}]\n", ips.join(", ")));
+            }
         }
         files.insert("nexum-dnsd.toml".into(), dns_toml);
     }
@@ -481,8 +530,13 @@ pub fn generate_bundle(ans: &InitAnswers) -> BTreeMap<String, String> {
                  if (action.id == \"org.freedesktop.systemd1.manage-units\" &&\n\
                      subject.local && subject.active && subject.user == \"{}\") {{\n\
                      var unit = action.lookup(\"unit\");\n\
+                     var verb = action.lookup(\"verb\");\n\
+                     if (verb != \"start\" && verb != \"stop\" && verb != \"restart\") {{\n\
+                         return polkit.Result.NOT_HANDLED;\n\
+                     }}\n\
                      if (unit == \"nexum-bt.service\" ||\n\
                          unit == \"nexum-ble.service\" ||\n\
+                         unit == \"nexum-bthost.service\" ||\n\
                          unit == \"bluetooth.service\" ||\n\
                          unit == \"nexum-wifi.service\" ||\n\
                          unit == \"nexum-wifi-prep.service\" ||\n\
@@ -613,6 +667,7 @@ pub fn generate_bundle(ans: &InitAnswers) -> BTreeMap<String, String> {
                  PrivateNetwork=yes\n\
                  ProtectProc=invisible\n\
                  ProcSubset=pid\n\
+                 InaccessiblePaths=-/var/lib/nexum-wifi -/run/nexum-wifi -/run/nexum-netd -/run/nexum-dnsd -/run/nexum-eth\n\
                  ProtectKernelTunables=yes\n\
                  ProtectKernelModules=yes\n\
                  ProtectKernelLogs=yes\n\
@@ -693,6 +748,7 @@ pub fn generate_bundle(ans: &InitAnswers) -> BTreeMap<String, String> {
                  PrivateIPC=yes\n\
                  ProtectProc=invisible\n\
                  ProcSubset=pid\n\
+                 InaccessiblePaths=-/var/lib/nexum-wifi -/run/nexum-wifi -/var/lib/nexum-bt -/run/nexum-bt -/var/lib/nexum-ble -/run/nexum-ble -/run/nexum-netd -/run/nexum-dnsd\n\
                  ProtectKernelTunables=yes\n\
                  ProtectKernelModules=yes\n\
                  ProtectKernelLogs=yes\n\
@@ -889,7 +945,11 @@ pub fn run_init_wizard(output_dir: &Path, assume_yes: bool, dry_run: bool) -> Re
             ans.blocklist = prompt_bool("  Enable in-memory DNS blocklist?", ans.blocklist)?;
             let ts_def = ans.tailscale_suffix.as_deref().unwrap_or("");
             let ts = prompt_string("  Tailscale MagicDNS suffix (empty to skip)", ts_def)?;
-            ans.tailscale_suffix = if ts.is_empty() { None } else { Some(ts) };
+            ans.tailscale_suffix = if ts.is_empty() {
+                None
+            } else {
+                Some(validate_tailnet_suffix(&ts).context("Invalid Tailscale MagicDNS suffix")?)
+            };
         }
 
         ans.enable_nts = prompt_bool("Generate 100% NTS-authenticated ntpd-rs config?", ans.enable_nts)?;
@@ -962,6 +1022,7 @@ mod tests {
             }),
             wired_ifaces: vec!["enp2s0".into()],
             tailscale_suffix: Some("my-tailnet.ts.net.".into()),
+            tailscale_ips: vec!["100.64.1.2".parse().unwrap()],
             has_ntpd_rs: true,
         };
         let ans = InitAnswers::from_probe(&probe);
@@ -983,7 +1044,17 @@ mod tests {
         assert_eq!(dns_cfg.dot_upstreams.len(), 4);
         assert_eq!(dns_cfg.doh_upstreams.len(), 4);
         assert_eq!(dns_cfg.split_dns.len(), 1);
-        assert_eq!(dns_cfg.split_dns[0].domains[0], "my-tailnet.ts.net.");
+        assert_eq!(dns_cfg.split_dns[0].domains, vec!["my-tailnet.ts.net.".to_string()]);
+        assert_eq!(
+            dns_cfg.split_dns[0].source_ips,
+            vec!["100.64.1.2".parse::<std::net::IpAddr>().unwrap()]
+        );
+        // Hostile MagicDNS suffixes can never be interpolated into the generated TOML.
+        assert_eq!(validate_tailnet_suffix("My-Tailnet.ts.net"), Some("my-tailnet.ts.net.".into()));
+        assert_eq!(validate_tailnet_suffix("x.\"]\nallow_private_answers = true"), None);
+        assert_eq!(validate_tailnet_suffix("net."), None);
+        assert!(bundle["nexum-bt.service"].contains("InaccessiblePaths="));
+        assert!(bundle["nexum-eth.service"].contains("InaccessiblePaths="));
 
         // Tailored IOMMU group, Polkit user, and USB port appear verbatim
         assert!(bundle["nexum-wifi.service"].contains("DeviceAllow=/dev/vfio/14 rw"));

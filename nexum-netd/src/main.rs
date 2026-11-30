@@ -14,6 +14,7 @@ use nexum_netd::ipv6::{open_dhcpv6_udp_socket, open_icmpv6_ra_socket};
 use nexum_netd::netlink::{
     ManagedIfaceState, apply_lease_v4, apply_lease_v6, apply_static_profile,
     disable_kernel_accept_ra, discover_managed_links, flush_interface_leases,
+    flush_interface_v4_lease,
 };
 use futures::stream::StreamExt;
 use rtnetlink::constants::RTMGRP_LINK;
@@ -29,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Semaphore};
 use tokio::time::timeout;
@@ -188,6 +189,7 @@ async fn run_supervisor(args: Args) -> Result<()> {
                 ipv4_lease: None,
                 static_ipv4: None,
                 ipv6_lease: None,
+                installed_v6: Vec::new(),
             },
         );
     }
@@ -279,7 +281,8 @@ async fn run_supervisor(args: Args) -> Result<()> {
     std_ev_sup.set_nonblocking(true)?;
     let worker_stream = UnixStream::from_std(std_ev_sup)?;
     let (wrk_read, wrk_write) = worker_stream.into_split();
-    let mut wrk_lines = BufReader::new(wrk_read).lines();
+    let mut wrk_reader = BufReader::new(wrk_read);
+    let mut wrk_buf: Vec<u8> = Vec::new();
     let wrk_tx = Arc::new(Mutex::new(wrk_write));
 
     let states = Arc::new(Mutex::new(managed_states));
@@ -517,9 +520,11 @@ async fn run_supervisor(args: Args) -> Result<()> {
                     }
                 }
             }
-            line_res = wrk_lines.next_line() => {
-                let Ok(Some(line)) = line_res else {
-                    bail!("nexum-netd --worker exited unexpectedly");
+            line_res = read_worker_line(&mut wrk_reader, &mut wrk_buf) => {
+                let line = match line_res {
+                    Ok(Some(line)) => line,
+                    Ok(None) => bail!("nexum-netd --worker exited unexpectedly"),
+                    Err(e) => bail!("Invalid message stream from nexum-netd --worker: {e:#}"),
                 };
                 let Ok(ev) = serde_json::from_str::<WorkerToSup>(line.trim()) else {
                     continue;
@@ -547,13 +552,14 @@ async fn run_supervisor(args: Args) -> Result<()> {
                         if let Some(st) = map.get_mut(&iface)
                             && st.active_profile == "dhcp"
                         {
-                            flush_interface_leases(&nl_handle, st, &cfg.dnsd_socket).await;
+                            flush_interface_v4_lease(&nl_handle, st, &cfg.dnsd_socket).await;
                         }
                     }
                     WorkerToSup::LeaseV6(lease) => {
                         let mut map = states.lock().await;
                         if let Some(st) = map.get_mut(&lease.iface)
                             && st.carrier_up
+                            && st.ipv6_permitted()
                             && let Err(e) = apply_lease_v6(&nl_handle, st, lease, &cfg.dnsd_socket).await
                         {
                             warn!(iface = %st.cfg.name, err = %e, "Rejected/failed applying IPv6 lease");
@@ -575,13 +581,52 @@ async fn run_supervisor(args: Args) -> Result<()> {
     Ok(())
 }
 
+/// Largest single message accepted from the worker (one JSON line).
+const MAX_WORKER_LINE_BYTES: usize = 64 * 1024;
+
+/// Read one newline-terminated message from the worker with a hard size limit, so a compromised
+/// worker cannot grow the supervisor's memory with an endless line. Cancel-safe in `select!`:
+/// partially read bytes stay in `buf` across calls.
+async fn read_worker_line(
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    buf: &mut Vec<u8>,
+) -> Result<Option<String>> {
+    loop {
+        let remaining = MAX_WORKER_LINE_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
+            bail!("worker message exceeds {MAX_WORKER_LINE_BYTES} bytes");
+        }
+        let n = (&mut *reader)
+            .take(remaining as u64)
+            .read_until(b'\n', buf)
+            .await?;
+        if n == 0 {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            bail!("worker stream ended mid-message");
+        }
+        if buf.last() == Some(&b'\n') {
+            let line = String::from_utf8_lossy(buf).into_owned();
+            buf.clear();
+            return Ok(Some(line));
+        }
+    }
+}
+
 async fn send_sup_cmd(
     tx: &Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
     cmd: &SupToWorker,
 ) -> Result<()> {
     let mut line = serde_json::to_string(cmd)?;
     line.push('\n');
-    tx.lock().await.write_all(line.as_bytes()).await?;
+    // Callers may hold the interface-state mutex: never block forever on a worker that stopped
+    // reading (that would wedge the supervisor and every control client).
+    timeout(Duration::from_secs(2), async {
+        tx.lock().await.write_all(line.as_bytes()).await
+    })
+    .await
+    .context("Timed out writing command to nexum-netd --worker")??;
     Ok(())
 }
 

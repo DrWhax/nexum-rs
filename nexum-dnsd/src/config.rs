@@ -46,6 +46,12 @@ pub struct SplitDnsRule {
     pub servers: Vec<SocketAddr>,
     #[serde(default = "default_true")]
     pub allow_private_answers: bool,
+    /// Local source addresses to send queries from (one per address family used by `servers`).
+    /// For Tailscale MagicDNS set this to the host's own tailnet IP(s): when Tailscale is down
+    /// that address does not exist, so the kernel refuses to send the query instead of leaking it
+    /// in plaintext through the default gateway. Servers with no same-family source are dropped.
+    #[serde(default)]
+    pub source_ips: Vec<IpAddr>,
 }
 
 fn default_true() -> bool {
@@ -170,6 +176,7 @@ impl Default for DnsConfig {
                     53,
                 )],
                 allow_private_answers: true,
+                source_ips: Vec::new(),
             }],
         }
     }

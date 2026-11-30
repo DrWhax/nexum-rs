@@ -128,6 +128,13 @@ pub enum BredrHciEvent {
     IoCapabilityRequest {
         addr: BdAddr,
     },
+    /// The remote device's SSP IO capability (`0x00` DisplayOnly, `0x01` DisplayYesNo,
+    /// `0x02` KeyboardOnly, `0x03` NoInputNoOutput) and authentication requirements.
+    IoCapabilityResponse {
+        addr: BdAddr,
+        io_cap: u8,
+        auth_req: u8,
+    },
     UserConfirmationRequest {
         addr: BdAddr,
         numeric_value: u32,
@@ -294,6 +301,11 @@ pub fn parse_bredr_event(evt: &[u8]) -> Option<BredrHciEvent> {
         }
         EVT_IO_CAP_REQUEST if p.len() >= 6 => Some(BredrHciEvent::IoCapabilityRequest {
             addr: BdAddr([p[0], p[1], p[2], p[3], p[4], p[5]]),
+        }),
+        EVT_IO_CAP_RESPONSE if p.len() >= 9 => Some(BredrHciEvent::IoCapabilityResponse {
+            addr: BdAddr([p[0], p[1], p[2], p[3], p[4], p[5]]),
+            io_cap: p[6],
+            auth_req: p[8],
         }),
         EVT_USER_CONFIRM_REQUEST if p.len() >= 10 => Some(BredrHciEvent::UserConfirmationRequest {
             addr: BdAddr([p[0], p[1], p[2], p[3], p[4], p[5]]),
@@ -641,6 +653,23 @@ impl AclFlowControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_io_capability_response() {
+        // [code, len, addr(6), io_cap, oob, auth_req]
+        let ev = [EVT_IO_CAP_RESPONSE, 9, 1, 2, 3, 4, 5, 6, 0x03, 0x00, 0x04];
+        match parse_bredr_event(&ev) {
+            Some(BredrHciEvent::IoCapabilityResponse { addr, io_cap, auth_req }) => {
+                assert_eq!(addr.0, [1, 2, 3, 4, 5, 6]);
+                assert_eq!((io_cap, auth_req), (0x03, 0x04));
+            }
+            _ => panic!("IO_Capability_Response not parsed"),
+        }
+        assert!(!matches!(
+            parse_bredr_event(&[EVT_IO_CAP_RESPONSE, 8, 1, 2, 3, 4, 5, 6, 3, 0]),
+            Some(BredrHciEvent::IoCapabilityResponse { .. })
+        ));
+    }
 
     #[test]
     fn fragments_acl_pdu_parses_key_refresh_and_reclaims_credits_on_disconnect() {

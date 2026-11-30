@@ -38,7 +38,8 @@ struct Args {
     #[arg(long, default_value = "nexum-bt-sink")]
     sink_name: String,
 
-    /// Optional PipeWire target for HFP mic uplink stream
+    /// PipeWire target for the HFP mic uplink stream (e.g. a virtual source's input). When unset,
+    /// headset mic audio is dropped instead of being played on the default output device.
     #[arg(long)]
     mic_target: Option<String>,
 
@@ -132,7 +133,9 @@ async fn main() -> Result<()> {
                 "--latency",
                 "20ms",
                 "-P",
-                "stream.capture.sink=true media.name=nexum-bt-a2dp",
+                // Never fall back to the default sink's monitor if `--sink-name` is missing:
+                // that would silently capture ALL desktop audio for Bluetooth.
+                "stream.capture.sink=true media.name=nexum-bt-a2dp node.dont-fallback=true node.dont-reconnect=true",
                 "--target",
                 &sink_name,
                 "-",
@@ -151,26 +154,34 @@ async fn main() -> Result<()> {
         };
         let mut rec_stdout = rec_child.stdout.take().expect("piped stdout");
 
-        let mut play_cmd = Command::new(PW_CAT_BIN);
-        play_cmd.args([
-            "--playback",
-            "--raw",
-            "--format",
-            "s16",
-            "--rate",
-            "16000",
-            "--channels",
-            "1",
-            "--latency",
-            "20ms",
-            "-P",
-            "media.name=nexum-bt-hfp-mic",
-        ]);
+        // HFP uplink audio comes from the remote headset: only play it into an explicitly configured
+        // target (never the default sink, where a headset could play arbitrary audio out of the
+        // PC speakers), and never let PipeWire fall back to another node.
+        let mut play_child = None;
         if let Some(ref mt) = mic_target {
+            let mut play_cmd = Command::new(PW_CAT_BIN);
+            play_cmd.args([
+                "--playback",
+                "--raw",
+                "--format",
+                "s16",
+                "--rate",
+                "16000",
+                "--channels",
+                "1",
+                "--latency",
+                "20ms",
+                "-P",
+                "media.name=nexum-bt-hfp-mic node.dont-fallback=true node.dont-reconnect=true",
+            ]);
             play_cmd.args(["--target", mt]);
+            play_cmd
+                .arg("-")
+                .stdin(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            play_child = play_cmd.spawn().ok();
         }
-        play_cmd.arg("-").stdin(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
-        let mut play_child = play_cmd.spawn().ok();
         let mut play_stdin = play_child.as_mut().and_then(|c| c.stdin.take());
 
         // Two completely independent tasks -> `read_exact` is NEVER cancelled mid-frame!

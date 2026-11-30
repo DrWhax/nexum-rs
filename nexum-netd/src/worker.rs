@@ -57,6 +57,9 @@ enum Dhcp4State {
         rebind_at: Instant,
         expires_at: Instant,
         next_renew_tx: Option<Instant>,
+        /// Ethernet MAC of the server that ACKed the lease: renewals are unicast to it (RFC 2131
+        /// §4.4.5), so the renewal xid is never broadcast to every station on the segment.
+        server_mac: Option<[u8; 6]>,
     },
 }
 
@@ -364,6 +367,7 @@ fn poll_dhcp4(wi: &mut WorkerIface, now: Instant) -> Option<WorkerToSup> {
             rebind_at,
             expires_at,
             next_renew_tx,
+            server_mac,
         } => {
             if now >= *expires_at {
                 warn!(iface = %wi.init.name, ip = %lease.address, "DHCPv4 lease expired; restarting DISCOVER");
@@ -389,13 +393,17 @@ fn poll_dhcp4(wi: &mut WorkerIface, now: Instant) -> Option<WorkerToSup> {
                 } else {
                     lease.server_id
                 };
-                if let Ok(frame) = build_request_frame(
+                if let Ok(mut frame) = build_request_frame(
                     wi.init.mac,
                     *xid,
                     lease.address,
                     dst_server,
                     Some(lease.address),
                 ) {
+                    // RENEWING: unicast to the leasing server's MAC. REBINDING stays broadcast.
+                    if !rebinding && let Some(mac) = server_mac {
+                        frame[0..6].copy_from_slice(mac);
+                    }
                     send_raw_fd(wi.dhcp4_fd.as_raw_fd(), &frame);
                     debug!(iface = %wi.init.name, rebinding, "Sent DHCPv4 RENEW/REBIND");
                 }
@@ -419,6 +427,12 @@ fn poll_dhcp4(wi: &mut WorkerIface, now: Instant) -> Option<WorkerToSup> {
         else {
             continue;
         };
+        // Source MAC of the reply (frame length already checked by the parser); only a unicast,
+        // non-zero address is usable as a renewal destination.
+        let src_mac: Option<[u8; 6]> = pkt
+            .get(6..12)
+            .and_then(|m| <[u8; 6]>::try_from(m).ok())
+            .filter(|m| m[0] & 0x01 == 0 && *m != [0u8; 6]);
         match (&wi.dhcp4_state, reply) {
             (Dhcp4State::Discovering { xid, .. }, ParsedDhcp4Reply::Offer(offer)) => {
                 let xid = *xid;
@@ -434,10 +448,12 @@ fn poll_dhcp4(wi: &mut WorkerIface, now: Instant) -> Option<WorkerToSup> {
                     retries: 1,
                 };
             }
-            (
-                Dhcp4State::Requesting { xid, .. } | Dhcp4State::Bound { xid, .. },
-                ParsedDhcp4Reply::Ack(lease),
-            ) => {
+            // ACK for our REQUEST must come from the server whose OFFER we selected. While bound, an
+            // ACK is only accepted during an outstanding renewal and, unless rebinding, only from
+            // the leasing server: an unsolicited/foreign ACK must not reconfigure a bound lease.
+            (Dhcp4State::Requesting { xid, offer, .. }, ParsedDhcp4Reply::Ack(lease))
+                if lease.server_id == offer.server_id =>
+            {
                 let xid = *xid;
                 let renew_at = now + Duration::from_secs(lease.t1_secs as u64);
                 let rebind_at = now + Duration::from_secs(lease.t2_secs as u64);
@@ -450,6 +466,41 @@ fn poll_dhcp4(wi: &mut WorkerIface, now: Instant) -> Option<WorkerToSup> {
                     rebind_at,
                     expires_at,
                     next_renew_tx: None,
+                    server_mac: src_mac,
+                };
+                return Some(ev);
+            }
+            (
+                Dhcp4State::Bound {
+                    xid,
+                    lease: bound,
+                    rebind_at,
+                    next_renew_tx,
+                    server_mac,
+                    ..
+                },
+                ParsedDhcp4Reply::Ack(lease),
+            ) if next_renew_tx.is_some()
+                && (now >= *rebind_at || lease.server_id == bound.server_id) =>
+            {
+                let xid = *xid;
+                let server_mac = if lease.server_id == bound.server_id {
+                    server_mac.or(src_mac)
+                } else {
+                    src_mac
+                };
+                let renew_at = now + Duration::from_secs(lease.t1_secs as u64);
+                let rebind_at = now + Duration::from_secs(lease.t2_secs as u64);
+                let expires_at = now + Duration::from_secs(lease.lease_secs as u64);
+                let ev = WorkerToSup::LeaseV4(lease.clone());
+                wi.dhcp4_state = Dhcp4State::Bound {
+                    lease,
+                    xid,
+                    renew_at,
+                    rebind_at,
+                    expires_at,
+                    next_renew_tx: None,
+                    server_mac,
                 };
                 return Some(ev);
             }
@@ -538,7 +589,7 @@ fn poll_ipv6(wi: &mut WorkerIface, secret: &[u8; 32], now: Instant) -> Option<Wo
         if (ra.other_flag || ra.managed_flag) && wi.init.dhcp6 {
             let mut xid = [0u8; 3];
             rand::rngs::OsRng.fill_bytes(&mut xid);
-            if let Ok(req) = build_dhcpv6_info_request(wi.init.mac, xid) {
+            if let Ok(req) = build_dhcpv6_info_request(xid) {
                 let dst = SocketAddrV6::new(ALL_DHCPV6_RELAYS, DHCPV6_SERVER_PORT, 0, wi.init.ifindex);
                 send_to_ipv6(wi.dhcp6_fd.as_raw_fd(), &req, dst);
                 wi.dhcp6_xid = Some(xid);

@@ -279,6 +279,11 @@ pub fn is_allowed_ipv6_prefix(ip: Ipv6Addr) -> bool {
     true
 }
 
+/// Most addresses accepted from one RA/DHCPv6 lease (the worker emits at most 4).
+pub const MAX_LEASE_V6_ADDRS: usize = 4;
+/// Largest valid lifetime accepted (the worker clamps RA lifetimes to one day); rejects infinity.
+pub const MAX_LEASE_V6_LIFETIME: u32 = 86_400;
+
 /// Strict security validation for IPv6 leases — enforced in BOTH worker and supervisor!
 pub fn validate_lease_v6(lease: &ValidatedLeaseV6) -> Result<()> {
     if let Some(gw) = lease.gateway
@@ -286,14 +291,26 @@ pub fn validate_lease_v6(lease: &ValidatedLeaseV6) -> Result<()> {
     {
         bail!("Refusing non-link-local IPv6 default router {gw}");
     }
+    // Hard caps re-checked on the privileged side: a compromised worker must not be able to make
+    // the CAP_NET_ADMIN supervisor install unbounded, permanent (infinite-lifetime) or odd state.
+    if lease.addresses.len() > MAX_LEASE_V6_ADDRS {
+        bail!("Refusing IPv6 lease with {} addresses (max {MAX_LEASE_V6_ADDRS})", lease.addresses.len());
+    }
+    if lease.dns_servers.len() > 4 || lease.search_domains.len() > 4 {
+        bail!("Refusing IPv6 lease with too many DNS servers/search domains");
+    }
+    if lease.search_domains.iter().any(|d| d.len() > 253) {
+        bail!("Refusing IPv6 lease with overlong search domain");
+    }
     for &(addr, plen, pref, valid) in &lease.addresses {
         if !is_allowed_ipv6_prefix(addr) {
             bail!("Refusing reserved/Tailscale-overlapping IPv6 address {addr}");
         }
-        if !(48..=128).contains(&plen) {
+        // SLAAC addresses are /64; DHCPv6 IA_NA addresses are /128.
+        if plen != 64 && plen != 128 {
             bail!("Refusing invalid IPv6 prefix length /{plen}");
         }
-        if valid == 0 || pref > valid {
+        if valid == 0 || pref > valid || valid > MAX_LEASE_V6_LIFETIME {
             bail!("Invalid IPv6 lifetimes pref={pref} valid={valid}");
         }
     }
@@ -306,14 +323,13 @@ pub fn validate_lease_v6(lease: &ValidatedLeaseV6) -> Result<()> {
 }
 
 /// Build a stateless DHCPv6 `Information-Request` (RFC 8415) asking for DNS servers & search domains.
-pub fn build_dhcpv6_info_request(our_mac: [u8; 6], xid: [u8; 3]) -> Result<Vec<u8>> {
+///
+/// Sent **without a Client Identifier** (RFC 7844 §4.3, DHCP anonymity profile): a stateless
+/// request needs no client identity, and a DUID-LL would carry the interface's hardware MAC on the
+/// wire, defeating per-network MAC randomization (the TAP keeps the OTP MAC; only 802.11 headers
+/// and known L2-address fields are rewritten to the random MAC).
+pub fn build_dhcpv6_info_request(xid: [u8; 3]) -> Result<Vec<u8>> {
     let mut msg = Message::new_with_id(MessageType::InformationRequest, xid);
-    // DUID-LL (type 3, hwtype 1 = Ethernet, 6-byte MAC)
-    let mut duid_bytes = Vec::with_capacity(10);
-    duid_bytes.extend_from_slice(&3u16.to_be_bytes());
-    duid_bytes.extend_from_slice(&1u16.to_be_bytes());
-    duid_bytes.extend_from_slice(&our_mac);
-    msg.opts_mut().insert(DhcpOption::ClientId(duid_bytes));
     msg.opts_mut().insert(DhcpOption::ORO(dhcproto::v6::ORO {
         opts: vec![OptionCode::DomainNameServers, OptionCode::DomainSearchList],
     }));
@@ -541,6 +557,33 @@ pub fn recv_icmpv6_with_hoplimit(fd: std::os::fd::RawFd) -> std::io::Result<(Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supervisor_side_v6_validator_caps_count_lifetime_and_prefix() {
+        let base = ValidatedLeaseV6 {
+            iface: "wlan-rs0".into(),
+            addresses: vec![("2001:db8:1::1".parse().unwrap(), 64, 3600, 7200)],
+            gateway: Some("fe80::1".parse().unwrap()),
+            router_lifetime_secs: 1800,
+            dns_servers: vec![],
+            search_domains: vec![],
+            mtu: None,
+            captive_portal_url: None,
+        };
+        assert!(validate_lease_v6(&base).is_ok());
+        let mut infinite = base.clone();
+        infinite.addresses[0].2 = u32::MAX;
+        infinite.addresses[0].3 = u32::MAX;
+        assert!(validate_lease_v6(&infinite).is_err());
+        let mut wide = base.clone();
+        wide.addresses[0].1 = 48;
+        assert!(validate_lease_v6(&wide).is_err());
+        let mut many = base.clone();
+        many.addresses = (0..5u16)
+            .map(|i| (Ipv6Addr::new(0x2001, 0xdb8, i, 0, 0, 0, 0, 1), 64, 60, 60))
+            .collect();
+        assert!(validate_lease_v6(&many).is_err());
+    }
 
     #[test]
     fn ra_parses_rfc7217_slaac_rdnss_dnssl_and_blocks_forged_hoplimit_or_zero_opt() {

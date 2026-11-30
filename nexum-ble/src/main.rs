@@ -34,7 +34,7 @@ struct Args {
     device_name: Option<String>,
 
     /// Path to 0600 JSON file for persisting BLE SMP bond keys (LTK/IRK) & pinned HID Report Map hash
-    #[arg(long, default_value = "nexum-ble-bonds.json")]
+    #[arg(long, default_value = "/var/lib/nexum-ble/bonds.json")]
     bond_file: PathBuf,
 
     /// Import an existing BlueZ LE Secure Connections bond file (`/var/lib/bluetooth/<ADAPTER>/<PEER>/info`) and exit

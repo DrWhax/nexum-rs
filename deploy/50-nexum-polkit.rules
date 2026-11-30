@@ -8,8 +8,16 @@ polkit.addRule(function(action, subject) {
     if (action.id == "org.freedesktop.systemd1.manage-units" &&
         subject.local && subject.active && subject.user == "jurre") {
         var unit = action.lookup("unit");
+        // Only start/stop/restart: `manage-units` also covers `set-property` (e.g. DeviceAllow=,
+        // IPAddressDeny=) and `kill` (SIGUSR1 opens the BT pairing window), which must not be
+        // available to every process in the desktop session without authentication.
+        var verb = action.lookup("verb");
+        if (verb != "start" && verb != "stop" && verb != "restart") {
+            return polkit.Result.NOT_HANDLED;
+        }
         if (unit == "nexum-bt.service" ||
             unit == "nexum-ble.service" ||
+            unit == "nexum-bthost.service" ||
             unit == "bluetooth.service" ||
             unit == "nexum-wifi.service" ||
             unit == "nexum-wifi-prep.service" ||

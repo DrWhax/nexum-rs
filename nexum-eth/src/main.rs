@@ -445,13 +445,23 @@ async fn main() -> Result<()> {
         .endpoint(layout.ep_bulk_out)
         .with_context(|| format!("Failed opening Bulk OUT 0x{:02x}", layout.ep_bulk_out))?;
 
-    let intr_mps = intr_in.max_packet_size().max(16);
+    // IN transfer lengths MUST be a multiple of the endpoint's max packet size: nusb rejects other
+    // lengths with an immediately-completed InvalidArgument transfer, which (resubmitted in a loop)
+    // would spin the single-threaded runtime. Device-reported sizes (`dwNtbInMaxSize`, odd
+    // interrupt MPS) are therefore always rounded up.
+    let round_up = |n: usize, mps: usize| n.div_ceil(mps) * mps;
+    let intr_raw_mps = intr_in.max_packet_size().max(1);
+    let intr_mps = round_up(intr_raw_mps.max(16), intr_raw_mps);
+    let bulk_in_raw_mps = bulk_in.max_packet_size().max(1);
     let bulk_in_mps = bulk_in.max_packet_size().max(64);
     let bulk_out_mps = bulk_out.max_packet_size().max(64);
-    let rx_buf_len = match ntb_params {
-        Some(p) => (p.ntb_in_max_size as usize).max(bulk_in_mps),
-        None => compute_bulk_rx_buf_len(layout.func_info.max_segment_size, bulk_in_mps),
-    };
+    let rx_buf_len = round_up(
+        match ntb_params {
+            Some(p) => (p.ntb_in_max_size as usize).max(bulk_in_mps),
+            None => compute_bulk_rx_buf_len(layout.func_info.max_segment_size, bulk_in_mps),
+        },
+        bulk_in_raw_mps,
+    );
 
     let tap = TapDevice::open(&args.tap)?;
     let _ = tap.set_carrier(false);
@@ -567,6 +577,8 @@ async fn main() -> Result<()> {
                 Err(TransferError::Cancelled) => return,
                 Err(e) => {
                     debug!(err = ?e, "CDC Interrupt IN error; resubmitting");
+                    // Back off so a device that fails every transfer cannot spin the runtime.
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                     let mut buf = comp.buffer;
                     buf.clear();
                     intr_in.submit(buf);
@@ -628,6 +640,8 @@ async fn main() -> Result<()> {
                 Err(TransferError::Cancelled) => return,
                 Err(e) => {
                     debug!(err = ?e, "CDC Bulk IN error; resubmitting");
+                    // Back off so a device that fails every transfer cannot spin the runtime.
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                     let mut buf = comp.buffer;
                     buf.clear();
                     bulk_in.submit(buf);

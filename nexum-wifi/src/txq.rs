@@ -27,9 +27,12 @@ const TX_CMD_OFFLD_PAD_BIT: u16 = 1 << 13;
 
 // `fw_rates_ver = 2` rate_n_flags for AX201 (`QuZ-77`, TX_CMD API v9):
 // bits [10:8] = MOD_TYPE (0 = CCK, 1 = Legacy OFDM), bits [3:0] = rate index, bit 14 = ANT_A
-pub const RATE_6M_5GHZ_ANT_A: u32 = (1 << 8) | 0 | (1 << 14);
-pub const RATE_24M_OFDM_ANT_A: u32 = (1 << 8) | 4 | (1 << 14);
-pub const RATE_1M_24GHZ_ANT_A: u32 = (0 << 8) | 0 | (1 << 14);
+const RATE_MOD_CCK: u32 = 0 << 8;
+const RATE_MOD_OFDM: u32 = 1 << 8;
+const RATE_ANT_A: u32 = 1 << 14;
+pub const RATE_6M_5GHZ_ANT_A: u32 = RATE_MOD_OFDM | RATE_ANT_A; // rate index 0
+pub const RATE_24M_OFDM_ANT_A: u32 = RATE_MOD_OFDM | 4 | RATE_ANT_A;
+pub const RATE_1M_24GHZ_ANT_A: u32 = RATE_MOD_CCK | RATE_ANT_A; // rate index 0
 
 const TXQ_RING_SIZE: usize = 256;
 const TXQ_BUF_SLOTS: usize = 256;

@@ -8,9 +8,10 @@ use nexum_bt::control::{ControlRequest, DEFAULT_CONTROL_SOCKET, DaemonStatus};
 use clap::Parser;
 use client::{
     BleUhidStatus, StackMode, detect_stack_mode, finish_captive_portal, open_captive_portal,
-    read_ble_status, read_wifi_status, send_dnsd_request, send_netd_request, send_request,
-    switch_mode,
+    is_service_active, read_ble_status, read_wifi_status, send_bthost_request, send_dnsd_request,
+    send_netd_request, send_request, set_bluetooth, set_wifi_service, switch_mode,
 };
+use nexum_bthost::control::{BtHostRequest, BtHostStatus};
 use nexum_dnsd::control::{DnsControlRequest, DnsDaemonStatus};
 use nexum_netd::ipc::{
     NetControlRequest, NetDaemonStatus, captive_portal_host, sanitize_captive_portal_url,
@@ -54,8 +55,41 @@ struct SharedState {
     wifi_status: Option<WifiDaemonStatus>,
     netd_status: Option<NetDaemonStatus>,
     dnsd_status: Option<DnsDaemonStatus>,
+    bthost_status: Option<BtHostStatus>,
+    wifi_active: bool,
     mode: StackMode,
     child_window: Option<Child>,
+}
+
+/// One-line summary of what `nexum-bthost` has connected (audio peers + BLE HID devices).
+fn bthost_summary(b: &BtHostStatus) -> String {
+    let mut parts: Vec<String> = b
+        .connected_peers
+        .iter()
+        .map(|p| sanitize_display(&p.name, 32))
+        .collect();
+    parts.extend(
+        b.ble_devices
+            .iter()
+            .filter(|d| d.connected)
+            .map(|d| sanitize_display(&d.device_name, 32)),
+    );
+    if parts.is_empty() {
+        "no devices connected".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// State that, when it changes, requires the tray menu/icon to be re-rendered.
+fn bthost_fingerprint(b: &Option<BtHostStatus>) -> Option<(String, u64, Option<String>)> {
+    b.as_ref().map(|s| {
+        (
+            bthost_summary(s),
+            s.pairing_remaining_secs,
+            s.pending_confirmation.as_ref().map(|p| p.addr.clone()),
+        )
+    })
 }
 
 impl SharedState {
@@ -67,12 +101,31 @@ impl SharedState {
         } else {
             None
         };
-        self.wifi_status = read_wifi_status();
+        self.wifi_active = is_service_active("nexum-wifi.service");
+        self.wifi_status = if self.wifi_active {
+            read_wifi_status()
+        } else {
+            None
+        };
         self.netd_status = send_netd_request(&NetControlRequest::Status).ok();
         self.dnsd_status = send_dnsd_request(&DnsControlRequest::Status).ok();
+        self.bthost_status = if self.mode == StackMode::BtHost {
+            send_bthost_request(&BtHostRequest::Status).ok()
+        } else {
+            None
+        };
     }
 
     fn badge(&self) -> TrayBadge {
+        if self.mode == StackMode::BtHost {
+            return match &self.bthost_status {
+                Some(b) if b.pending_confirmation.is_some() || b.pairing_remaining_secs > 0 => {
+                    TrayBadge::PairingOpen
+                }
+                Some(_) => TrayBadge::BtHost,
+                None => TrayBadge::Offline,
+            };
+        }
         match (&self.status, self.mode) {
             (Some(st), _) if st.pairing_remaining_secs > 0 => TrayBadge::PairingOpen,
             (Some(_), _) => TrayBadge::Protected,
@@ -136,6 +189,15 @@ impl ksni::Tray for NexumTray {
 
     fn title(&self) -> String {
         let st = self.state.lock().unwrap();
+        if st.mode == StackMode::BtHost {
+            return match &st.bthost_status {
+                Some(b) if b.pending_confirmation.is_some() => {
+                    "nexum: Bluetooth pairing request — open panel to confirm".into()
+                }
+                Some(b) => format!("nexum: Bluetooth ({})", bthost_summary(b)),
+                None => "nexum: Bluetooth host starting…".into(),
+            };
+        }
         match (&st.status, &st.ble_status, st.mode) {
             (Some(s), _, _) if s.pairing_remaining_secs > 0 => {
                 format!("nexum: PAIRING OPEN ({}s)", s.pairing_remaining_secs)
@@ -161,6 +223,7 @@ impl ksni::Tray for NexumTray {
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::*;
 
+        let bthost_opt = self.state.lock().unwrap().bthost_status.clone();
         let (status_opt, ble_opt, wifi_opt, portal_opt, captive_rem, mode) = {
             let st = self.state.lock().unwrap();
             let portal = st.netd_status.as_ref().and_then(|n| {
@@ -186,6 +249,10 @@ impl ksni::Tray for NexumTray {
         };
 
         let header = match (&status_opt, &ble_opt, mode) {
+            (_, _, StackMode::BtHost) => match &bthost_opt {
+                Some(b) => format!("Bluetooth (nexum-bthost) • {}", bthost_summary(b)),
+                None => "Bluetooth (nexum-bthost) • starting…".into(),
+            },
             (Some(s), _, _) if s.pairing_remaining_secs > 0 => {
                 format!("Pairing Open ({}s remaining)", s.pairing_remaining_secs)
             }
@@ -325,7 +392,10 @@ impl ksni::Tray for NexumTray {
                             let mut st = this.state.lock().unwrap();
                             if let Ok(new_s) = send_request(
                                 &st.sock_path,
-                                &ControlRequest::OpenPairing { secs: 60 },
+                                &ControlRequest::OpenPairing {
+                                    secs: 60,
+                                    addr: None,
+                                },
                             ) {
                                 st.status = Some(new_s);
                             }
@@ -363,26 +433,55 @@ impl ksni::Tray for NexumTray {
             items.push(MenuItem::Separator);
         }
 
-        items.push(
-            StandardItem {
-                label: if mode == StackMode::VhciFirewall {
-                    "Enter Travel Mode (Zero bluetooth.ko)"
-                } else {
-                    "Exit Travel Mode (Classic Audio + BLE)"
+        // nexum-bthost: surface a pending SSP pairing confirmation right in the menu.
+        if let Some(p) = bthost_opt.as_ref().and_then(|b| b.pending_confirmation.clone()) {
+            let addr = sanitize_display(&p.addr, 24);
+            let label = if p.remote_has_display {
+                format!("Pairing request: {addr} — code {:06}", p.numeric_value)
+            } else {
+                format!("Pairing request: {addr} (no display on device)")
+            };
+            items.push(
+                StandardItem {
+                    label,
+                    enabled: false,
+                    ..Default::default()
                 }
                 .into(),
+            );
+            for (label, accept) in [("Accept pairing", true), ("Reject pairing", false)] {
+                let addr = p.addr.clone();
+                items.push(
+                    StandardItem {
+                        label: label.into(),
+                        activate: Box::new(move |this: &mut Self| {
+                            let mut st = this.state.lock().unwrap();
+                            if let Ok(s) = send_bthost_request(&BtHostRequest::ConfirmPairing {
+                                addr: addr.clone(),
+                                accept,
+                            }) {
+                                st.bthost_status = Some(s);
+                            }
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+            items.push(MenuItem::Separator);
+        }
+
+        // Radio power switches (also available as `nexumctl wifi on|off` / `nexumctl bt on|off`).
+        let wifi_on = self.state.lock().unwrap().wifi_active;
+        items.push(
+            CheckmarkItem {
+                label: "Wi-Fi".into(),
+                checked: wifi_on,
                 activate: Box::new(|this: &mut Self| {
                     let state = Arc::clone(&this.state);
-                    let target = {
-                        let st = state.lock().unwrap();
-                        if st.mode == StackMode::VhciFirewall {
-                            StackMode::KernelFreeBle
-                        } else {
-                            StackMode::VhciFirewall
-                        }
-                    };
+                    let turn_on = !state.lock().unwrap().wifi_active;
                     std::thread::spawn(move || {
-                        let _ = switch_mode(target);
+                        let _ = set_wifi_service(turn_on);
                         state.lock().unwrap().refresh();
                     });
                 }),
@@ -390,6 +489,49 @@ impl ksni::Tray for NexumTray {
             }
             .into(),
         );
+        items.push(
+            CheckmarkItem {
+                label: "Bluetooth".into(),
+                checked: mode != StackMode::Stopped,
+                activate: Box::new(|this: &mut Self| {
+                    let state = Arc::clone(&this.state);
+                    let turn_on = state.lock().unwrap().mode == StackMode::Stopped;
+                    std::thread::spawn(move || {
+                        let _ = set_bluetooth(turn_on);
+                        state.lock().unwrap().refresh();
+                    });
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+        items.push(MenuItem::Separator);
+
+        // Bluetooth stack mode (radio-style; switching stops the other stacks).
+        for (label, target) in [
+            ("Bluetooth: Audio + BLE host (nexum-bthost)", StackMode::BtHost),
+            ("Bluetooth: Full Mode (nexum-bt + BlueZ)", StackMode::VhciFirewall),
+            ("Bluetooth: Travel Mode (mouse only, nexum-ble)", StackMode::KernelFreeBle),
+        ] {
+            items.push(
+                CheckmarkItem {
+                    label: label.into(),
+                    checked: mode == target,
+                    activate: Box::new(move |this: &mut Self| {
+                        let state = Arc::clone(&this.state);
+                        if state.lock().unwrap().mode == target {
+                            return;
+                        }
+                        std::thread::spawn(move || {
+                            let _ = switch_mode(target);
+                            state.lock().unwrap().refresh();
+                        });
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
 
         items.push(MenuItem::Separator);
         items.push(
@@ -421,6 +563,8 @@ fn main() -> Result<()> {
         wifi_status: None,
         netd_status: None,
         dnsd_status: None,
+        bthost_status: None,
+        wifi_active: false,
         mode: StackMode::Stopped,
         child_window: None,
     }));
@@ -445,6 +589,8 @@ fn main() -> Result<()> {
                 .map(|s| s.pairing_remaining_secs)
                 .unwrap_or(0);
             let old_ble_conn = st.ble_status.as_ref().map(|b| b.connected);
+            let old_bthost = bthost_fingerprint(&st.bthost_status);
+            let old_power = (st.wifi_active, st.mode);
             let old_wifi = st.wifi_status.as_ref().map(|w| (w.connected, w.state.clone()));
             let old_portal = st.netd_status.as_ref().and_then(|n| {
                 n.interfaces.iter().find_map(|i| i.captive_portal_url.clone())
@@ -462,6 +608,8 @@ fn main() -> Result<()> {
                 .map(|s| s.pairing_remaining_secs)
                 .unwrap_or(0);
             let new_ble_conn = st.ble_status.as_ref().map(|b| b.connected);
+            let new_bthost = bthost_fingerprint(&st.bthost_status);
+            let new_power = (st.wifi_active, st.mode);
             let new_wifi = st.wifi_status.as_ref().map(|w| (w.connected, w.state.clone()));
             let new_portal = st.netd_status.as_ref().and_then(|n| {
                 n.interfaces.iter().find_map(|i| i.captive_portal_url.clone())
@@ -474,6 +622,8 @@ fn main() -> Result<()> {
             old_badge != new_badge
                 || old_rem != new_rem
                 || old_ble_conn != new_ble_conn
+                || old_bthost != new_bthost
+                || old_power != new_power
                 || old_wifi != new_wifi
                 || old_portal != new_portal
                 || old_cap != new_cap

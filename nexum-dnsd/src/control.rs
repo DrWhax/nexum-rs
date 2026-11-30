@@ -235,7 +235,9 @@ async fn handle_request(
                     message: "Only desktop/root may toggle Captive Portal mode".into(),
                 };
             }
-            engine.enable_captive_portal(secs).await;
+            if let Err(message) = engine.enable_captive_portal(secs).await {
+                return DnsControlResponse::Error { message };
+            }
             DnsControlResponse::Status(engine.status_snapshot().await)
         }
         DnsControlRequest::DisableCaptivePortal => {

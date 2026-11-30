@@ -26,7 +26,9 @@ pub enum LandlockAccess {
 pub enum SeccompProfile {
     /// Strictest profile: `nexum-netd --worker` (single-threaded untrusted DHCP/IPv6 parser).
     /// Kills `execve`, `execveat`, `fork`, `vfork`, `clone`, `clone3`, `open`, `openat`,
-    /// `openat2`, `ioctl`, `socket`, `connect`, `bind`, `accept*`, `ptrace`, `mount`, `bpf`, etc.
+    /// `openat2`, `ioctl`, `socket`, `connect`, `bind`, `accept*`, `setsockopt`, `ptrace`, `mount`,
+    /// `bpf`, etc. Killing `setsockopt` stops a compromised worker from detaching/replacing the
+    /// inherited sockets' BPF/ICMPv6 filters or enabling promiscuous mode (`PACKET_ADD_MEMBERSHIP`).
     NetWorkerStrict,
     /// `nexum-dnsd` (encrypted DoT/DoH stub resolver after config, CAs, and control socket are ready).
     /// Kills `execve`, `execveat`, `fork`, `vfork`, `clone`, `clone3`, `ptrace`, `open`, `openat`,
@@ -240,8 +242,16 @@ pub fn apply_landlock(allowed_paths: &[(&Path, LandlockAccess)]) -> Result<u32> 
     };
     if abi < 0 {
         let err = std::io::Error::last_os_error();
-        warn!(err = %err, "Landlock LSM not available on this kernel; skipping Landlock");
-        return Ok(0);
+        // Fail closed: running without the filesystem sandbox must be an explicit decision, not
+        // something a kernel without Landlock (or `lsm=` without it) silently causes.
+        if std::env::var_os("NEXUM_ALLOW_NO_LANDLOCK").is_some_and(|v| v == "1") {
+            warn!(err = %err, "Landlock LSM not available; continuing WITHOUT Landlock (NEXUM_ALLOW_NO_LANDLOCK=1)");
+            return Ok(0);
+        }
+        bail!(
+            "Landlock LSM is not available on this kernel ({err}); refusing to run unconfined. \
+             Enable Landlock (lsm=...,landlock) or set NEXUM_ALLOW_NO_LANDLOCK=1 to override."
+        );
     }
     let abi = abi as u32;
 
@@ -542,6 +552,7 @@ pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
                 43,  // accept
                 49,  // bind
                 50,  // listen
+                54,  // setsockopt (no filter detach / PACKET_MR_PROMISC / ICMP6_FILTER reset)
                 56,  // clone
                 257, // openat
                 288, // accept4
@@ -968,6 +979,30 @@ mod tests {
         assert!(
             libc::WIFSIGNALED(status3) && libc::WTERMSIG(status3) == libc::SIGSYS,
             "x32 syscall bit must be killed with SIGSYS (status={status3})"
+        );
+
+        // Test 3b: NetWorkerStrict kills setsockopt() with SIGSYS (inherited socket filters stay put)
+        let pid3b = unsafe { libc::fork() };
+        assert!(pid3b >= 0);
+        if pid3b == 0 {
+            let _ = apply_seccomp(SeccompProfile::NetWorkerStrict);
+            let one: libc::c_int = 1;
+            unsafe {
+                libc::setsockopt(
+                    0,
+                    libc::SOL_SOCKET,
+                    libc::SO_REUSEADDR,
+                    (&one as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            unsafe { libc::_exit(99) };
+        }
+        let mut status3b = 0;
+        unsafe { libc::waitpid(pid3b, &mut status3b, 0) };
+        assert!(
+            libc::WIFSIGNALED(status3b) && libc::WTERMSIG(status3b) == libc::SIGSYS,
+            "setsockopt under NetWorkerStrict must be killed with SIGSYS (status={status3b})"
         );
 
         // Test 4: BleHost kills socket() with SIGSYS (zero networking)

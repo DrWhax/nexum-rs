@@ -3,6 +3,9 @@
 
 use anyhow::{Context, Result, bail};
 use nexum_bt::control::{ControlRequest, ControlResponse, DaemonStatus};
+use nexum_bthost::control::{
+    BtHostRequest, BtHostResponse, BtHostStatus, DEFAULT_BTHOST_CONTROL_SOCKET,
+};
 use nexum_dnsd::config::DEFAULT_DNS_CONTROL_SOCKET;
 use nexum_dnsd::control::{DnsControlRequest, DnsControlResponse, DnsDaemonStatus};
 use nexum_eth::control::{
@@ -53,8 +56,12 @@ fn read_bounded_file(path: &str, max_bytes: u64) -> Option<String> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StackMode {
+    /// `nexum-bt` firewall + kernel BlueZ (Full Mode)
     VhciFirewall,
+    /// `nexum-ble` kernel-free BLE HID host (Travel Mode)
     KernelFreeBle,
+    /// `nexum-bthost` kernel-free dual-mode host: Classic audio (A2DP/HFP) + BLE HID
+    BtHost,
     Stopped,
 }
 
@@ -108,7 +115,10 @@ pub fn read_ble_status() -> Option<BleUhidStatus> {
 }
 
 pub fn detect_stack_mode() -> StackMode {
-    if is_service_active("nexum-bt.service") {
+    // `nexum-bthost` conflicts with the other stacks, so check it first.
+    if is_service_active("nexum-bthost.service") {
+        StackMode::BtHost
+    } else if is_service_active("nexum-bt.service") {
         StackMode::VhciFirewall
     } else if is_service_active("nexum-ble.service") {
         StackMode::KernelFreeBle
@@ -149,15 +159,57 @@ fn run_systemctl(args: &[&str]) -> Result<()> {
 /// Travel Mode (`nexum-ble`, zero `bluetooth.ko` / zero `bluetoothd`).
 /// Authorized seamlessly via `/etc/polkit-1/rules.d/50-nexum-polkit.rules`
 /// with zero `pkexec` root shells or password prompts.
+fn is_service_enabled(unit: &str) -> bool {
+    Command::new("/usr/bin/systemctl")
+        .args(["is-enabled", "--quiet", unit])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// The Bluetooth stack to start when Bluetooth is switched on: the one enabled at boot
+/// (`nexum-bthost`, else `nexum-bt`, else `nexum-ble`), defaulting to `nexum-bthost`.
+pub fn preferred_bt_mode() -> StackMode {
+    if is_service_enabled("nexum-bthost.service") {
+        StackMode::BtHost
+    } else if is_service_enabled("nexum-bt.service") {
+        StackMode::VhciFirewall
+    } else if is_service_enabled("nexum-ble.service") {
+        StackMode::KernelFreeBle
+    } else {
+        StackMode::BtHost
+    }
+}
+
+/// Switch Bluetooth on (preferred stack) or completely off (all stacks stopped; the host daemon
+/// resets the controller on exit so the radio stops scanning and drops all links).
+pub fn set_bluetooth(on: bool) -> Result<()> {
+    switch_mode(if on { preferred_bt_mode() } else { StackMode::Stopped })
+}
+
 pub fn switch_mode(target: StackMode) -> Result<()> {
     match target {
         StackMode::VhciFirewall => {
-            let _ = run_systemctl(&["stop", "nexum-ble.service"]);
+            let _ = run_systemctl(&["stop", "nexum-ble.service", "nexum-bthost.service"]);
             run_systemctl(&["start", "nexum-bt.service", "bluetooth.service"])?;
         }
         StackMode::KernelFreeBle => {
-            let _ = run_systemctl(&["stop", "bluetooth.service", "nexum-bt.service"]);
+            let _ = run_systemctl(&[
+                "stop",
+                "bluetooth.service",
+                "nexum-bt.service",
+                "nexum-bthost.service",
+            ]);
             run_systemctl(&["start", "nexum-ble.service"])?;
+        }
+        StackMode::BtHost => {
+            let _ = run_systemctl(&[
+                "stop",
+                "bluetooth.service",
+                "nexum-bt.service",
+                "nexum-ble.service",
+            ]);
+            run_systemctl(&["start", "nexum-bthost.service"])?;
         }
         StackMode::Stopped => {
             let _ = run_systemctl(&[
@@ -165,6 +217,7 @@ pub fn switch_mode(target: StackMode) -> Result<()> {
                 "bluetooth.service",
                 "nexum-bt.service",
                 "nexum-ble.service",
+                "nexum-bthost.service",
             ]);
         }
     }
@@ -266,6 +319,38 @@ pub fn send_netd_request(req: &NetControlRequest) -> Result<NetDaemonStatus> {
     })? {
         NetControlResponse::Status(s) => Ok(s),
         NetControlResponse::Error { message } => bail!("{}", sanitize_display(&message, 160)),
+    }
+}
+
+/// Whether the Classic audio host (`nexum-bthost`) control socket exists.
+pub fn bthost_available() -> bool {
+    Path::new(DEFAULT_BTHOST_CONTROL_SOCKET).exists()
+}
+
+pub fn send_bthost_request(req: &BtHostRequest) -> Result<BtHostStatus> {
+    let sock = Path::new(DEFAULT_BTHOST_CONTROL_SOCKET);
+    let mut stream = UnixStream::connect(sock)
+        .with_context(|| format!("Cannot connect to {}", sock.display()))?;
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+
+    let mut wire = serde_json::to_string(req)?;
+    wire.push('\n');
+    stream.write_all(wire.as_bytes())?;
+    stream.flush()?;
+
+    let mut reader = BufReader::new(stream).take(MAX_IPC_RESPONSE_BYTES);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+
+    match serde_json::from_str::<BtHostResponse>(line.trim()).with_context(|| {
+        format!(
+            "Invalid nexum-bthost response: '{}'",
+            sanitize_display(line.trim(), 120)
+        )
+    })? {
+        BtHostResponse::Status(s) => Ok(s),
+        BtHostResponse::Error { message } => bail!("{}", sanitize_display(&message, 160)),
     }
 }
 

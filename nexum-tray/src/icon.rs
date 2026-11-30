@@ -10,6 +10,8 @@ pub enum TrayBadge {
     PairingOpen,
     /// `nexum-ble` kernel-free pure-Rust BLE mode active
     KernelFreeBle,
+    /// `nexum-bthost` kernel-free Classic audio + BLE HID host active
+    BtHost,
     /// No Rust Bluetooth daemon currently running
     Offline,
 }
@@ -22,6 +24,7 @@ pub fn render_tray_icon(badge: TrayBadge) -> Icon {
         TrayBadge::Protected => (34u8, 197u8, 94u8),      // Emerald green
         TrayBadge::PairingOpen => (245u8, 158u8, 11u8),   // Warm amber
         TrayBadge::KernelFreeBle => (56u8, 189u8, 248u8), // Sky cyan
+        TrayBadge::BtHost => (167u8, 139u8, 250u8),       // Violet
         TrayBadge::Offline => (148u8, 163u8, 184u8),      // Slate gray
     };
 

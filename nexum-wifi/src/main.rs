@@ -186,6 +186,26 @@ fn aps_to_info(aps: &[ScannedAp], profiles: &WifiProfileStore) -> Vec<WifiApInfo
         .collect()
 }
 
+/// Marker context on errors from a failed SAE / 4-way handshake attempt (as opposed to e.g. the SSID
+/// not being found), used to drive the authentication-failure backoff.
+#[derive(Debug)]
+struct AuthAttemptFailed;
+
+impl std::fmt::Display for AuthAttemptFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Wi-Fi authentication attempt failed")
+    }
+}
+
+/// Delay before retrying after `failures` consecutive authentication failures.
+fn auth_failure_backoff(failures: u32) -> Duration {
+    if failures <= 1 {
+        return Duration::from_secs(3);
+    }
+    let secs = 3u64.saturating_mul(1u64 << (failures - 1).min(10));
+    Duration::from_secs(secs.min(300))
+}
+
 fn security_rank(sec: &WifiSecurity) -> u8 {
     match sec {
         WifiSecurity::Wpa3Sae => 4,
@@ -258,6 +278,19 @@ fn select_target_aps<'a>(
     }
 
     matching.retain(|ap| ap_satisfies_security_policy(&ap.security, has_passphrase, min_security));
+    // Never fall back from SAE to WPA2-PSK within one connect cycle: if any BSS for this SSID offers
+    // SAE (WPA3 or WPA2/WPA3 transition), only SAE-capable candidates are tried. Otherwise an
+    // attacker could spoof a WPA2-only beacon, make SAE fail, and capture the WPA2 4-way handshake
+    // (M2) to crack the shared WPA3/WPA2 passphrase offline.
+    if has_passphrase
+        && matching
+            .iter()
+            .any(|ap| matches!(ap.security, WifiSecurity::Wpa3Sae | WifiSecurity::Wpa2Wpa3Transition))
+    {
+        matching.retain(|ap| {
+            matches!(ap.security, WifiSecurity::Wpa3Sae | WifiSecurity::Wpa2Wpa3Transition)
+        });
+    }
     if matching.is_empty() {
         bail!(
             "Refusing evil-twin security downgrade on SSID '{}' (min_security={min_security:?}, passphrase={has_passphrase})",
@@ -1371,12 +1404,14 @@ fn connect_and_bridge(
                             }
                         }
                         RxFrame::Beacon { rssi_dbm, .. } => {
-                            // Do NOT reset `last_rx_activity` from unauthenticated Beacons on encrypted links
+                            // Beacons are unauthenticated (no BIP/beacon protection): on encrypted links
+                            // they must not drive liveness OR the roam decision, or spoofed weak beacons
+                            // could force a deauth/rescan loop that sidesteps 802.11w PMF.
                             if !encrypted {
                                 last_rx_activity = Instant::now();
+                                current_rssi_dbm =
+                                    ((current_rssi_dbm as i16 * 3 + rssi_dbm as i16) / 4) as i8;
                             }
-                            current_rssi_dbm =
-                                ((current_rssi_dbm as i16 * 3 + rssi_dbm as i16) / 4) as i8;
                         }
                         RxFrame::Data {
                             dst,
@@ -1384,6 +1419,7 @@ fn connect_and_bridge(
                             ethertype,
                             protected: rx_prot,
                             payload,
+                            rssi_dbm,
                             ..
                         } => {
                             // Block plaintext frame injection (FragAttacks / CVE-2020-24588 class) on encrypted links
@@ -1392,6 +1428,11 @@ fn connect_and_bridge(
                                 continue;
                             }
                             last_rx_activity = Instant::now();
+                            // On encrypted links RSSI is taken only from MIC-verified protected frames.
+                            if encrypted && rx_prot {
+                                current_rssi_dbm =
+                                    ((current_rssi_dbm as i16 * 3 + rssi_dbm as i16) / 4) as i8;
+                            }
                             let (rx_dst, rx_payload) = translate_rx_mac_for_tap(
                                 dst,
                                 ethertype,
@@ -2193,6 +2234,8 @@ fn run_daemon(
         });
 
     let mut pending_cmd: Option<DaemonCmd> = None;
+    // Consecutive authentication (SAE / 4-way) failures, for exponential retry backoff.
+    let mut auth_failures: u32 = 0;
 
     while !SHUTDOWN.load(Ordering::Relaxed) {
         // Apply any queued command from Unix control socket
@@ -2498,7 +2541,7 @@ fn run_daemon(
                     }
                 }
                 if let Some(e) = last_err {
-                    return Err(e);
+                    return Err(e.context(AuthAttemptFailed));
                 }
             }
 
@@ -2509,6 +2552,12 @@ fn run_daemon(
             Ok(None)
         })();
 
+        match &cycle_res {
+            Err(e) if e.downcast_ref::<AuthAttemptFailed>().is_some() => {
+                auth_failures = auth_failures.saturating_add(1);
+            }
+            _ => auth_failures = 0,
+        }
         match cycle_res {
             Ok(Some(cmd)) => pending_cmd = Some(cmd),
             Ok(None) => {
@@ -2538,7 +2587,18 @@ fn run_daemon(
                     s.last_error = Some(format!("{e}"));
                     write_status_file(&args.status_file, &s);
                 }
-                let until = Instant::now() + Duration::from_secs(3);
+                // Authentication failures back off exponentially (3s, 6s, 12s, ... capped at 5 min)
+                // so a rogue AP for a saved SSID gets at most a handful of online password guesses
+                // per hour without user interaction. A user command still interrupts the wait.
+                let backoff = auth_failure_backoff(auth_failures);
+                if auth_failures > 1 {
+                    warn!(
+                        failures = auth_failures,
+                        secs = backoff.as_secs(),
+                        "Repeated Wi-Fi authentication failures; backing off before retrying"
+                    );
+                }
+                let until = Instant::now() + backoff;
                 while Instant::now() < until && !SHUTDOWN.load(Ordering::Relaxed) {
                     if let Ok(cmd) = cmd_rx.recv_timeout(Duration::from_millis(150)) {
                         pending_cmd = Some(cmd);
@@ -2807,11 +2867,31 @@ mod tests {
         assert!(select_target_ap(&[wep_ap], "LegacyWep", "auto", false, None).is_err());
         assert!(select_target_ap(&[eap_ap], "CorpEap", "auto", false, None).is_err());
 
-        // 5. select_target_aps returns ranked candidates (WPA3 first, WPA2 fallback if unpinned)
+        // 5. Even unpinned, once any SAE-capable BSS is seen for the SSID there is NO WPA2-PSK
+        //    fallback candidate (a failed SAE must never lead to sending a WPA2 M2).
         let cands = select_target_aps(&aps, "CorpNet", "auto", true, None).unwrap();
-        assert_eq!(cands.len(), 2);
+        assert_eq!(cands.len(), 1);
         assert_eq!(cands[0].security, WifiSecurity::Wpa3Sae);
-        assert_eq!(cands[1].security, WifiSecurity::Wpa2Psk);
+        let transition = mock_ap("CorpNet", 0x06, 40, -50, WifiSecurity::Wpa2Wpa3Transition);
+        let mixed = [aps[1].clone(), transition];
+        let cands = select_target_aps(&mixed, "CorpNet", "auto", true, None).unwrap();
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].security, WifiSecurity::Wpa2Wpa3Transition);
+        // A WPA2-only network (no SAE BSS seen) still works.
+        let wpa2_only = [aps[1].clone()];
+        assert_eq!(select_target_aps(&wpa2_only, "CorpNet", "auto", true, None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn auth_failure_backoff_grows_exponentially_and_caps() {
+        assert_eq!(auth_failure_backoff(0), Duration::from_secs(3));
+        assert_eq!(auth_failure_backoff(1), Duration::from_secs(3));
+        assert_eq!(auth_failure_backoff(2), Duration::from_secs(6));
+        assert_eq!(auth_failure_backoff(3), Duration::from_secs(12));
+        assert_eq!(auth_failure_backoff(8), Duration::from_secs(300));
+        assert_eq!(auth_failure_backoff(u32::MAX), Duration::from_secs(300));
+        let e = anyhow::anyhow!("SAE timeout").context(AuthAttemptFailed);
+        assert!(e.downcast_ref::<AuthAttemptFailed>().is_some());
     }
 
     #[test]
