@@ -4,4 +4,5 @@
 # Install to: /etc/udev/rules.d/99-nexum-eth.rules
 SUBSYSTEM=="usb", ATTR{idVendor}=="0bda", ATTR{idProduct}=="8153", GROUP="nexum-eth", MODE="0660", TAG+="systemd", ENV{SYSTEMD_WANTS}="nexum-eth.service"
 SUBSYSTEM=="usb", ATTR{idVendor}=="0bda", ATTR{idProduct}=="8156", GROUP="nexum-eth", MODE="0660", TAG+="systemd", ENV{SYSTEMD_WANTS}="nexum-eth.service"
-SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{bDeviceClass}=="02", GROUP="nexum-eth", MODE="0660", TAG+="systemd", ENV{SYSTEMD_WANTS}="nexum-eth.service"
+# Match only USB CDC-NCM (02/0d/00) or CDC-ECM (02/06/00) Ethernet adapters — NOT CDC-ACM serial modems!
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{ID_USB_INTERFACES}=="*:020d00:*|*:020600:*", GROUP="nexum-eth", MODE="0660", TAG+="systemd", ENV{SYSTEMD_WANTS}="nexum-eth.service"

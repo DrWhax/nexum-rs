@@ -431,6 +431,11 @@ pub fn validate_lease_v4(lease: &ValidatedLeaseV4) -> Result<()> {
     if lease.lease_secs < 60 || lease.lease_secs > 86_400 {
         bail!("Lease duration {} out of bounds", lease.lease_secs);
     }
+    if let Some(ref url) = lease.captive_portal_url
+        && sanitize_captive_portal_url(url).as_deref() != Some(url.as_str())
+    {
+        bail!("Refusing invalid RFC 8910 captive portal URL in DHCPv4 lease");
+    }
     Ok(())
 }
 

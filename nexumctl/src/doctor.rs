@@ -8,19 +8,20 @@ use anyhow::{Result, bail};
 use nexum_bt::control::ControlRequest;
 use nexum_dnsd::control::DnsControlRequest;
 use nexum_eth::control::EthControlRequest;
-use nexum_netd::ipc::NetControlRequest;
+use nexum_netd::ipc::{NetControlRequest, sanitize_display};
 use nexum_wifi::control::WifiControlRequest;
 use serde::Serialize;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Read};
 use std::net::UdpSocket;
 use std::path::Path;
 use std::process::Command;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{bt_call, dns_call, eth_call, net_call, wifi_call};
 
 const BLE_STATUS_PATH: &str = "/run/nexum-ble/status.json";
-const BLOCKLIST_PATH: &str = "/etc/nexum-dnsd/blocklist.txt";
+const BLOCKLIST_PATH: &str = "/var/lib/nexum-dnsd/blocklist.txt";
+const LEGACY_BLOCKLIST_PATH: &str = "/etc/nexum-dnsd/blocklist.txt";
 const RESOLV_CONF_PATH: &str = "/etc/resolv.conf";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -167,7 +168,7 @@ fn parse_proc_status_cap_eff(status_txt: &str) -> Option<String> {
 }
 
 fn service_main_pid(unit: &str) -> Option<u32> {
-    let out = Command::new("systemctl")
+    let out = Command::new("/usr/bin/systemctl")
         .args(["show", "-p", "MainPID", "--value", unit])
         .output()
         .ok()?;
@@ -178,11 +179,15 @@ fn service_main_pid(unit: &str) -> Option<u32> {
     (pid > 0).then_some(pid)
 }
 
+fn is_zero_cap_hex(cap: &str) -> bool {
+    !cap.is_empty() && cap.chars().all(|c| c == '0')
+}
+
 fn check_service_zero_cap(unit: &str) -> Option<(u32, bool, String)> {
     let pid = service_main_pid(unit)?;
     let txt = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     let cap = parse_proc_status_cap_eff(&txt)?;
-    let is_zero = cap.chars().all(|c| c == '0');
+    let is_zero = is_zero_cap_hex(&cap);
     Some((pid, is_zero, cap))
 }
 
@@ -191,26 +196,20 @@ fn check_daemons_and_sandboxes(checks: &mut Vec<CheckItem>) {
     match wifi_call(&WifiControlRequest::Status) {
         Ok(w) => {
             let cap_info = check_service_zero_cap("nexum-wifi.service");
-            let cap_ok = cap_info.as_ref().map(|(_, z, _)| *z).unwrap_or(true);
-            let cap_str = match &cap_info {
-                Some((_, true, _)) => "CapEff=0".to_string(),
-                Some((_, false, c)) => format!("CapEff={c}"),
-                None => "CapEff=?".to_string(),
-            };
-            let status = if cap_ok {
-                CheckStatus::Pass
-            } else {
-                CheckStatus::Fail
+            let (status, cap_str) = match &cap_info {
+                Some((_, true, _)) => (CheckStatus::Pass, "CapEff=0".to_string()),
+                Some((_, false, c)) => (CheckStatus::Fail, format!("CapEff={c}")),
+                None => (CheckStatus::Warn, "CapEff=unverified".to_string()),
             };
             let state_desc = if w.connected {
                 format!(
                     "CONNECTED {} ({} dBm, {})",
-                    w.ssid.as_deref().unwrap_or("?"),
+                    sanitize_display(w.ssid.as_deref().unwrap_or("?"), 48),
                     w.rssi_dbm.unwrap_or(0),
-                    w.phy_mode.as_deref().unwrap_or("-")
+                    sanitize_display(w.phy_mode.as_deref().unwrap_or("-"), 24)
                 )
             } else {
-                w.state.clone()
+                sanitize_display(&w.state, 48)
             };
             checks.push(CheckItem {
                 category: "daemon",
@@ -259,23 +258,24 @@ fn check_daemons_and_sandboxes(checks: &mut Vec<CheckItem>) {
     // 3. nexum-dnsd
     match dns_call(&DnsControlRequest::Status) {
         Ok(d) => {
-            let cap_ok = check_service_zero_cap("nexum-dnsd.service")
-                .map(|(_, z, _)| z)
-                .unwrap_or(true);
-            let sandbox_ok = cap_ok && d.landlock_abi > 0 && d.seccomp_active;
+            let cap_info = check_service_zero_cap("nexum-dnsd.service");
+            let sandbox_base = d.landlock_abi > 0 && d.seccomp_active;
+            let (status, cap_desc) = match &cap_info {
+                Some((_, true, _)) if sandbox_base => (CheckStatus::Pass, "CapEff=0".to_string()),
+                Some((_, true, _)) => (CheckStatus::Fail, "CapEff=0".to_string()),
+                Some((_, false, c)) => (CheckStatus::Fail, format!("CapEff={c}")),
+                None if sandbox_base => (CheckStatus::Warn, "CapEff=unverified".to_string()),
+                None => (CheckStatus::Fail, "CapEff=unverified".to_string()),
+            };
             checks.push(CheckItem {
                 category: "daemon",
                 name: "nexum-dnsd".into(),
-                status: if sandbox_ok {
-                    CheckStatus::Pass
-                } else {
-                    CheckStatus::Fail
-                },
+                status,
                 detail: format!(
-                    "CapEff=0={cap_ok}, Landlock v{}, Seccomp={}, mode={}",
+                    "{cap_desc}, Landlock v{}, Seccomp={}, mode={}",
                     d.landlock_abi,
                     if d.seccomp_active { "ON" } else { "OFF" },
-                    d.mode
+                    sanitize_display(&d.mode, 32)
                 ),
             });
         }
@@ -295,7 +295,10 @@ fn check_daemons_and_sandboxes(checks: &mut Vec<CheckItem>) {
             status: CheckStatus::Pass,
             detail: format!(
                 "hci{}, port {}, allowlist={}, enforced={}",
-                b.hci_id, b.usb_port, b.allowlist.len(), b.allowlist_enforced
+                b.hci_id,
+                sanitize_display(&b.usb_port, 24),
+                b.allowlist.len(),
+                b.allowlist_enforced
             ),
         });
     } else if Path::new(BLE_STATUS_PATH).exists() {
@@ -321,21 +324,23 @@ fn check_daemons_and_sandboxes(checks: &mut Vec<CheckItem>) {
         } else {
             e.protocol.as_str()
         };
-        let cap_ok = check_service_zero_cap("nexum-eth.service")
-            .map(|(_, z, _)| z)
-            .unwrap_or(true);
-        let ok = cap_ok && e.landlock_abi > 0 && e.seccomp_active;
+        let cap_info = check_service_zero_cap("nexum-eth.service");
+        let sandbox_base = e.landlock_abi > 0 && e.seccomp_active;
+        let (status, cap_desc) = match &cap_info {
+            Some((_, true, _)) if sandbox_base => (CheckStatus::Pass, "CapEff=0".to_string()),
+            Some((_, true, _)) => (CheckStatus::Fail, "CapEff=0".to_string()),
+            Some((_, false, c)) => (CheckStatus::Fail, format!("CapEff={c}")),
+            None if sandbox_base => (CheckStatus::Warn, "CapEff=unverified".to_string()),
+            None => (CheckStatus::Fail, "CapEff=unverified".to_string()),
+        };
         checks.push(CheckItem {
             category: "daemon",
             name: "nexum-eth".into(),
-            status: if ok {
-                CheckStatus::Pass
-            } else {
-                CheckStatus::Fail
-            },
+            status,
             detail: format!(
-                "{} [{proto}] {} Mbps, CapEff=0={cap_ok}, Landlock v{}, Seccomp={}",
+                "{} [{}] {} Mbps, {cap_desc}, Landlock v{}, Seccomp={}",
                 e.tap_iface,
+                sanitize_display(proto, 16),
                 e.speed_mbps,
                 e.landlock_abi,
                 if e.seccomp_active { "ON" } else { "OFF" }
@@ -352,7 +357,7 @@ fn check_daemons_and_sandboxes(checks: &mut Vec<CheckItem>) {
 }
 
 fn check_systemd_health(checks: &mut Vec<CheckItem>) {
-    match Command::new("systemctl")
+    match Command::new("/usr/bin/systemctl")
         .args(["--failed", "--no-legend", "--plain"])
         .output()
     {
@@ -386,7 +391,7 @@ fn check_systemd_health(checks: &mut Vec<CheckItem>) {
         }),
     }
 
-    let timer_active = Command::new("systemctl")
+    let timer_active = Command::new("/usr/bin/systemctl")
         .args(["is-active", "--quiet", "nexum-dnsd-blocklist-update.timer"])
         .status()
         .map(|s| s.success())
@@ -456,7 +461,11 @@ fn check_l3_connectivity(checks: &mut Vec<CheckItem>) {
             category: "network",
             name: "Captive portal".into(),
             status: CheckStatus::Warn,
-            detail: format!("Detected on {ifname}: {url} (run `nexumctl net portal`)"),
+            detail: format!(
+                "Detected on {}: {} (run `nexumctl net portal`)",
+                sanitize_display(ifname, 24),
+                sanitize_display(url, 128)
+            ),
         });
     } else {
         checks.push(CheckItem {
@@ -514,14 +523,53 @@ fn parse_dns_response_flags(resp: &[u8], expected_txid: u16) -> Option<(u8, bool
     Some((rcode, ad, ancount))
 }
 
+fn random_dns_txid() -> u16 {
+    let mut b = [0u8; 2];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+        && f.read_exact(&mut b).is_ok()
+    {
+        return u16::from_be_bytes(b);
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    ((nanos ^ (std::process::id().wrapping_mul(0x9E37))) & 0xFFFF) as u16
+}
+
+fn check_resolv_conf_text(txt: &str) -> (bool, bool, Vec<String>) {
+    let mut nameservers = Vec::new();
+    let mut has_trust_ad = false;
+    for raw_line in txt.lines() {
+        let line = raw_line.split(['#', ';']).next().unwrap_or("").trim();
+        let mut toks = line.split_whitespace();
+        match toks.next() {
+            Some("nameserver") => {
+                if let Some(ns) = toks.next() {
+                    nameservers.push(ns.to_string());
+                }
+            }
+            Some("options") => {
+                if toks.any(|opt| opt == "trust-ad") {
+                    has_trust_ad = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    let only_local_stub = nameservers.len() == 1 && nameservers[0] == "127.0.0.53";
+    (only_local_stub, has_trust_ad, nameservers)
+}
+
 fn probe_live_dnssec(domain: &str) -> Result<(u8, bool, u16, u128)> {
     let sock = UdpSocket::bind("127.0.0.1:0")?;
+    sock.connect("127.0.0.53:53")?;
     sock.set_read_timeout(Some(Duration::from_secs(4)))?;
     sock.set_write_timeout(Some(Duration::from_secs(2)))?;
-    let txid: u16 = 0x5A3C;
+    let txid = random_dns_txid();
     let query = build_dnssec_query_packet(txid, domain);
     let started = Instant::now();
-    sock.send_to(&query, "127.0.0.53:53")?;
+    sock.send(&query)?;
     let mut buf = [0u8; 2048];
     let n = sock.recv(&mut buf)?;
     let elapsed_ms = started.elapsed().as_millis();
@@ -534,19 +582,19 @@ fn check_dns_and_dnssec(checks: &mut Vec<CheckItem>) {
     // /etc/resolv.conf
     match std::fs::read_to_string(RESOLV_CONF_PATH) {
         Ok(txt) => {
-            let has_stub = txt.lines().any(|l| l.trim() == "nameserver 127.0.0.53");
-            let has_trust_ad = txt
-                .lines()
-                .any(|l| l.trim().starts_with("options") && l.contains("trust-ad"));
+            let (only_stub, has_trust_ad, nameservers) = check_resolv_conf_text(&txt);
             checks.push(CheckItem {
                 category: "dns",
                 name: "/etc/resolv.conf".into(),
-                status: if has_stub && has_trust_ad {
+                status: if only_stub && has_trust_ad {
                     CheckStatus::Pass
                 } else {
                     CheckStatus::Fail
                 },
-                detail: format!("nameserver 127.0.0.53={has_stub}, trust-ad={has_trust_ad}"),
+                detail: format!(
+                    "nameservers=[{}], trust-ad={has_trust_ad}",
+                    nameservers.join(", ")
+                ),
             });
         }
         Err(e) => checks.push(CheckItem {
@@ -581,7 +629,9 @@ fn check_dns_and_dnssec(checks: &mut Vec<CheckItem>) {
 
     // Blocklist loaded + freshness
     if let Ok(d) = dns_call(&DnsControlRequest::Status) {
-        let age_days = std::fs::metadata(BLOCKLIST_PATH)
+        let meta = std::fs::metadata(BLOCKLIST_PATH)
+            .or_else(|_| std::fs::metadata(LEGACY_BLOCKLIST_PATH));
+        let age_days = meta
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| SystemTime::now().duration_since(t).ok())
@@ -611,7 +661,7 @@ fn check_dns_and_dnssec(checks: &mut Vec<CheckItem>) {
 }
 
 fn check_nts_time(checks: &mut Vec<CheckItem>) {
-    let Ok(out) = Command::new("ntp-ctl").arg("status").output() else {
+    let Ok(out) = Command::new("/usr/bin/ntp-ctl").arg("status").output() else {
         checks.push(CheckItem {
             category: "time",
             name: "NTS (ntpd-rs)".into(),
@@ -693,5 +743,24 @@ mod tests {
         ];
         assert_eq!(parse_dns_response_flags(&resp, 0x1234), Some((0, true, 2)));
         assert_eq!(parse_dns_response_flags(&resp, 0x9999), None);
+
+        // CapEff empty string must NOT evaluate to zero-cap!
+        assert!(is_zero_cap_hex("0000000000000000"));
+        assert!(!is_zero_cap_hex(""));
+        assert!(!is_zero_cap_hex("0000000000001000"));
+
+        // /etc/resolv.conf strict validation: reject extra nameservers & commented-out trust-ad
+        assert_eq!(
+            check_resolv_conf_text("nameserver 127.0.0.53\noptions edns0 trust-ad\n"),
+            (true, true, vec!["127.0.0.53".to_string()])
+        );
+        let (only_stub, trust_ad, _) = check_resolv_conf_text(
+            "nameserver 127.0.0.53\nnameserver 8.8.8.8\noptions edns0 # trust-ad\n",
+        );
+        assert!(!only_stub, "extra rogue nameserver must fail resolv.conf check");
+        assert!(!trust_ad, "commented-out trust-ad must fail resolv.conf check");
+        let (_, trust_ad_sub, _) =
+            check_resolv_conf_text("nameserver 127.0.0.53\noptions not-trust-ad\n");
+        assert!(!trust_ad_sub, "substring match for trust-ad must not pass");
     }
 }

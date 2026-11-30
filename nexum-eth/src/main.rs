@@ -654,6 +654,7 @@ async fn main() -> Result<()> {
                 .map(|p| p.ntb_out_max_datagrams as usize)
                 .unwrap_or(1),
         );
+        let mut carry_frame: Option<Vec<u8>> = None;
 
         loop {
             // Reap any completed TX URBs non-blockingly first
@@ -690,12 +691,17 @@ async fn main() -> Result<()> {
                 continue;
             }
 
-            let mut guard = match tx_tap.readable().await {
-                Ok(g) => g,
-                Err(_) => return,
-            };
-
             if let Some(params) = ntb_params {
+                // If we carried a frame from a saturated queue, don't block waiting for TAP readability
+                let mut guard = if carry_frame.is_none() {
+                    match tx_tap.readable().await {
+                        Ok(g) => Some(g),
+                        Err(_) => return,
+                    }
+                } else {
+                    None
+                };
+
                 // CDC-NCM multi-frame NTB16 TX batching loop
                 let max_dg = params.ntb_out_max_datagrams as usize;
                 let max_ntb = params.ntb_out_max_size as usize;
@@ -708,50 +714,57 @@ async fn main() -> Result<()> {
                     }
                     batch.clear();
                     let mut est_bytes = header_slack;
-                    let mut batch_payload_bytes: u64 = 0;
                     let mut hit_would_block = false;
+                    let mut queue_full = false;
+
+                    if let Some(cf) = carry_frame.take() {
+                        est_bytes += cf.len() + align_slack;
+                        batch.push(cf);
+                    }
 
                     while batch.len() < max_dg {
                         match tx_tap.get_ref().read_frame(&mut frame_buf) {
                             Ok(n) if (14..=1522).contains(&n) => {
                                 let frame_cost = n + align_slack;
                                 if !batch.is_empty() && est_bytes + frame_cost > max_ntb {
-                                    // Flush current NTB16 first, then start next batch with this frame
-                                    let slices: Vec<&[u8]> = batch.iter().map(|v| v.as_slice()).collect();
-                                    if let Ok(ntb) = pack_ntb16(&slices, tx_seq, &params) {
-                                        tx_seq = tx_seq.wrapping_add(1);
-                                        let mut usb_buf = free_bufs
-                                            .pop()
-                                            .unwrap_or_else(|| Buffer::new(tx_buf_cap));
-                                        usb_buf.clear();
-                                        usb_buf.extend_from_slice(&ntb);
-                                        let ntb_len = ntb.len();
-                                        bulk_out.submit(usb_buf);
-                                        if ntb_len < max_ntb && needs_tx_zlp(ntb_len, bulk_out_mps) {
-                                            bulk_out.submit(Buffer::new(0));
-                                        }
-                                        tx_metrics.tx_frames.fetch_add(batch.len() as u64, Ordering::Relaxed);
-                                        tx_metrics.tx_bytes.fetch_add(batch_payload_bytes, Ordering::Relaxed);
-                                    }
+                                    // Flush current NTB16 first, then enforce queue depth bound!
+                                    submit_ncm_batch(
+                                        &batch,
+                                        &params,
+                                        &mut tx_seq,
+                                        &mut free_bufs,
+                                        tx_buf_cap,
+                                        max_ntb,
+                                        bulk_out_mps,
+                                        &mut bulk_out,
+                                        &tx_metrics,
+                                    );
                                     batch.clear();
                                     est_bytes = header_slack;
-                                    batch_payload_bytes = 0;
+                                    if bulk_out.pending() >= BULK_OUT_QUEUE_DEPTH {
+                                        carry_frame = Some(frame_buf[..n].to_vec());
+                                        queue_full = true;
+                                        break;
+                                    }
                                 }
                                 batch.push(frame_buf[..n].to_vec());
                                 est_bytes += frame_cost;
-                                batch_payload_bytes += n as u64;
                             }
                             Ok(_) => {
                                 tx_metrics.tx_drops.fetch_add(1, Ordering::Relaxed);
                             }
                             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                                guard.clear_ready();
+                                if let Some(ref mut g) = guard {
+                                    g.clear_ready();
+                                }
                                 hit_would_block = true;
                                 break;
                             }
                             Err(e) => {
                                 warn!(err = %e, "TAP read error on eth-rs0");
-                                guard.clear_ready();
+                                if let Some(ref mut g) = guard {
+                                    g.clear_ready();
+                                }
                                 hit_would_block = true;
                                 break;
                             }
@@ -759,29 +772,28 @@ async fn main() -> Result<()> {
                     }
 
                     if !batch.is_empty() {
-                        let slices: Vec<&[u8]> = batch.iter().map(|v| v.as_slice()).collect();
-                        if let Ok(ntb) = pack_ntb16(&slices, tx_seq, &params) {
-                            tx_seq = tx_seq.wrapping_add(1);
-                            let mut usb_buf = free_bufs
-                                .pop()
-                                .unwrap_or_else(|| Buffer::new(tx_buf_cap));
-                            usb_buf.clear();
-                            usb_buf.extend_from_slice(&ntb);
-                            let ntb_len = ntb.len();
-                            bulk_out.submit(usb_buf);
-                            if ntb_len < max_ntb && needs_tx_zlp(ntb_len, bulk_out_mps) {
-                                bulk_out.submit(Buffer::new(0));
-                            }
-                            tx_metrics.tx_frames.fetch_add(batch.len() as u64, Ordering::Relaxed);
-                            tx_metrics.tx_bytes.fetch_add(batch_payload_bytes, Ordering::Relaxed);
-                        }
+                        submit_ncm_batch(
+                            &batch,
+                            &params,
+                            &mut tx_seq,
+                            &mut free_bufs,
+                            tx_buf_cap,
+                            max_ntb,
+                            bulk_out_mps,
+                            &mut bulk_out,
+                            &tx_metrics,
+                        );
                     }
 
-                    if hit_would_block {
+                    if hit_would_block || queue_full {
                         break;
                     }
                 }
             } else {
+                let mut guard = match tx_tap.readable().await {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
                 // CDC-ECM single-frame TX path
                 loop {
                     if bulk_out.pending() >= BULK_OUT_QUEUE_DEPTH {
@@ -843,6 +855,54 @@ async fn main() -> Result<()> {
     // Keep `device`, `comm_iface`, `data_iface` alive until tasks are aborted
     drop((comm_iface, data_iface, device));
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_ncm_batch(
+    batch: &[Vec<u8>],
+    params: &NtbParameters,
+    tx_seq: &mut u16,
+    free_bufs: &mut Vec<Buffer>,
+    tx_buf_cap: usize,
+    max_ntb: usize,
+    bulk_out_mps: usize,
+    bulk_out: &mut Endpoint<Bulk, Out>,
+    tx_metrics: &EthRuntimeMetrics,
+) {
+    let slices: Vec<&[u8]> = batch.iter().map(|v| v.as_slice()).collect();
+    match pack_ntb16(&slices, *tx_seq, params) {
+        Ok((ntb, packed)) => {
+            *tx_seq = tx_seq.wrapping_add(1);
+            let mut usb_buf = free_bufs
+                .pop()
+                .unwrap_or_else(|| Buffer::new(tx_buf_cap));
+            usb_buf.clear();
+            usb_buf.extend_from_slice(&ntb);
+            let ntb_len = ntb.len();
+            bulk_out.submit(usb_buf);
+            if ntb_len < max_ntb && needs_tx_zlp(ntb_len, bulk_out_mps) {
+                bulk_out.submit(Buffer::new(0));
+            }
+            let packed_bytes: u64 = batch.iter().take(packed).map(|f| f.len() as u64).sum();
+            tx_metrics
+                .tx_frames
+                .fetch_add(packed as u64, Ordering::Relaxed);
+            tx_metrics
+                .tx_bytes
+                .fetch_add(packed_bytes, Ordering::Relaxed);
+            let dropped = batch.len().saturating_sub(packed);
+            if dropped > 0 {
+                tx_metrics
+                    .tx_drops
+                    .fetch_add(dropped as u64, Ordering::Relaxed);
+            }
+        }
+        Err(_) => {
+            tx_metrics
+                .tx_drops
+                .fetch_add(batch.len() as u64, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Zero-dependency single-poll helper (`now_or_never`) for reaping already-ready USB completions.

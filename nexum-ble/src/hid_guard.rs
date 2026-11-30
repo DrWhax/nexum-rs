@@ -130,6 +130,11 @@ pub fn validate_report_map(report_map: &[u8], mouse_only: bool) -> Result<()> {
             1 => match tag {
                 // Usage Page
                 0x00 => {
+                    if val > 0xffff {
+                        bail!(
+                            "Blocked HID Report Map: invalid >16-bit Global Usage Page 0x{val:08x} (truncation bypass defense)"
+                        );
+                    }
                     usage_page = val;
                     if mouse_only && usage_page == USAGE_PAGE_KEYBOARD {
                         bail!(
@@ -251,5 +256,9 @@ mod tests {
     fn blocks_truncated_hid_report_map() {
         let trunc: &[u8] = &[0x05, 0x01, 0x06, 0x43]; // 2-byte Usage Page missing 2nd byte
         assert!(validate_report_map(trunc, false).is_err());
+        // 4-byte Global Usage Page `0x0001_0007` MUST be blocked (Linux hid-core truncates to 16 bits = Keyboard!)
+        let trunc_bypass = [0x07, 0x07, 0x00, 0x01, 0x00, 0x09, 0x04, 0x81, 0x02];
+        assert!(validate_report_map(&trunc_bypass, true).is_err());
+        assert!(validate_report_map(&trunc_bypass, false).is_err());
     }
 }

@@ -433,7 +433,7 @@ pub fn generate_bundle(ans: &InitAnswers) -> BTreeMap<String, String> {
         dns_toml.push_str("block_dns_rebinding = true\n");
         dns_toml.push_str(&format!("blocklist_enabled = {}\n", ans.blocklist));
         if ans.blocklist {
-            dns_toml.push_str("blocklist_files = [\"/etc/nexum-dnsd/blocklist.txt\"]\n");
+            dns_toml.push_str("blocklist_files = [\"/var/lib/nexum-dnsd/blocklist.txt\"]\n");
         }
         dns_toml.push_str("captive_portal_max_secs = 900\n\n");
 

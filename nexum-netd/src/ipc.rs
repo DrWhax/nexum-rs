@@ -86,12 +86,201 @@ pub struct ValidatedLeaseV6 {
     pub captive_portal_url: Option<String>,
 }
 
+/// Strip ASCII/Unicode control characters (including ANSI ESC / 8-bit C1 CSI) and BiDi/invisible
+/// formatting codepoints from untrusted over-the-air strings (SSIDs, BT/BLE names, USB product
+/// strings, RFC 8910 portal URLs, split-DNS domains) before rendering to a terminal or GUI.
+pub fn sanitize_display(s: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max_chars));
+    let mut count = 0usize;
+    for c in s.chars() {
+        let forbidden = c.is_control()
+            || matches!(
+                c,
+                '\u{00AD}'
+                    | '\u{061C}'
+                    | '\u{180E}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{2028}'..='\u{202F}'
+                    | '\u{2060}'..='\u{206F}'
+                    | '\u{FEFF}'
+            );
+        if forbidden {
+            continue;
+        }
+        if count >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(c);
+        count += 1;
+    }
+    out
+}
+
+fn is_forbidden_portal_ipv4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_loopback()
+        || v4.is_unspecified()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || o[0] == 0
+        || o[0] >= 224
+        || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10 Tailscale / CGNAT
+}
+
+fn is_forbidden_portal_ipv6(v6: Ipv6Addr) -> bool {
+    if let Some(mapped) = v6.to_ipv4_mapped() {
+        return is_forbidden_portal_ipv4(mapped);
+    }
+    let seg = v6.segments();
+    // Reject deprecated IPv4-compatible IPv6 addresses (::a.b.c.d), unspecified (::), and loopback (::1)
+    if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
+        return true;
+    }
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        || (seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0) // Tailscale fd7a:115c:a1e0::/48
+}
+
+/// Returns `true` if `label` looks like a numeric (decimal, octal, or `0x` hex) IPv4 component
+/// accepted by legacy `inet_aton` / browser parsers (e.g. `127`, `0177`, `0x7f000001`, `2130706433`).
+fn is_numeric_or_hex_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if label.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(hex) = label.strip_prefix("0x").or_else(|| label.strip_prefix("0X")) {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
+}
+
+/// Parse and validate the authority host of an RFC 8910 Captive Portal URL, returning the
+/// validated host string (without port) if safe, or `None` if it targets loopback, link-local,
+/// multicast, unspecified, Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `*.ts.net`),
+/// contains `@` userinfo, or uses shorthand/hex/octal/integer IPv4 obfuscation.
+pub fn captive_portal_host(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return None;
+    }
+
+    if let Some(after_open) = authority.strip_prefix('[') {
+        // Bracketed IPv6 literal (no zone IDs permitted)
+        let close = after_open.find(']')?;
+        let host_inner = &after_open[..close];
+        let port_part = &after_open[close + 1..];
+        if !port_part.is_empty() {
+            let p_str = port_part.strip_prefix(':')?;
+            let port: u16 = p_str.parse().ok()?;
+            if port == 0 {
+                return None;
+            }
+        }
+        if host_inner.contains('%') {
+            return None;
+        }
+        let v6: Ipv6Addr = host_inner.parse().ok()?;
+        if is_forbidden_portal_ipv6(v6) {
+            return None;
+        }
+        return Some(format!("[{v6}]"));
+    }
+
+    // Hostname or IPv4 literal with optional :port
+    let host_raw = match authority.rfind(':') {
+        Some(idx) => {
+            let p_str = &authority[idx + 1..];
+            let port: u16 = p_str.parse().ok()?;
+            if port == 0 {
+                return None;
+            }
+            &authority[..idx]
+        }
+        None => authority,
+    };
+    if host_raw.is_empty() || host_raw.contains(':') {
+        return None;
+    }
+
+    let lower = host_raw.to_ascii_lowercase();
+    let trimmed_dot = lower.strip_suffix('.').unwrap_or(&lower);
+    if trimmed_dot.is_empty()
+        || trimmed_dot.starts_with('.')
+        || trimmed_dot.ends_with('.')
+        || trimmed_dot.contains("..")
+    {
+        return None;
+    }
+
+    // Reject localhost / Tailnet MagicDNS names outright
+    if trimmed_dot == "localhost"
+        || trimmed_dot.ends_with(".localhost")
+        || trimmed_dot == "ip6-localhost"
+        || trimmed_dot == "ip6-loopback"
+        || trimmed_dot == "ts.net"
+        || trimmed_dot.ends_with(".ts.net")
+    {
+        return None;
+    }
+
+    let labels: Vec<&str> = trimmed_dot.split('.').collect();
+    // If all labels are numeric/hex (or 1..=4 labels ending in numeric/hex), require canonical dotted-quad IPv4!
+    // This blocks `127.1`, `0177.0.0.1`, `0x7f000001`, `2130706433`, etc.
+    if labels.len() <= 4 && labels.iter().all(|l| is_numeric_or_hex_label(l)) {
+        if labels.len() != 4 {
+            return None;
+        }
+        // Reject octal / leading-zero octets like `0177.0.0.1` or `0x7f.0.0.1`
+        for l in &labels {
+            if !l.bytes().all(|b| b.is_ascii_digit()) || (l.len() > 1 && l.starts_with('0')) {
+                return None;
+            }
+        }
+        let v4: Ipv4Addr = trimmed_dot.parse().ok()?;
+        if is_forbidden_portal_ipv4(v4) {
+            return None;
+        }
+        return Some(v4.to_string());
+    }
+
+    // Standard DNS hostname validation (RFC 1123): TLD must not be all-numeric
+    if labels
+        .last()
+        .is_none_or(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    for l in &labels {
+        if l.is_empty()
+            || l.len() > 63
+            || l.starts_with('-')
+            || l.ends_with('-')
+            || !l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return None;
+        }
+    }
+
+    Some(trimmed_dot.to_string())
+}
+
 /// Strictly validate and sanitize an untrusted RFC 8910 Captive Portal URI from DHCPv4 Option 114
 /// or IPv6 RA Option 37.
 ///
 /// - Returns `None` for `"urn:ietf:params:capport:unrestricted"` (RFC 8910 §2: no captive portal).
-/// - Accepts ONLY `https://` or `http://` ASCII URIs up to 256 bytes containing no control,
-///   whitespace, or shell metacharacters.
+/// - Accepts ONLY `https://` or `http://` ASCII URIs up to 256 bytes with no control characters,
+///   whitespace, or shell metacharacters, no `@` userinfo in authority, and a validated host that
+///   cannot target loopback, link-local, unspecified, multicast, Tailscale, or obfuscated numeric IPs.
 pub fn sanitize_captive_portal_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim_end_matches('\0').trim();
     if trimmed.is_empty() || trimmed.len() > 256 {
@@ -113,6 +302,8 @@ pub fn sanitize_captive_portal_url(raw: &str) -> Option<String> {
     }) {
         return None;
     }
+    // Validate authority & host strictly (rejects `@` userinfo, loopback, link-local, Tailnet, shorthand IPs)
+    captive_portal_host(trimmed)?;
     Some(trimmed.to_string())
 }
 
@@ -232,4 +423,82 @@ pub fn recv_msg_with_fds(sock: RawFd, max_fds: usize) -> Result<(Vec<u8>, Vec<Ra
         }
     }
     Ok((data_buf, fds))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn captive_portal_url_validator_blocks_loopback_tailnet_userinfo_and_obfuscated_ips() {
+        // Legitimate portals allowed
+        assert_eq!(
+            sanitize_captive_portal_url("https://portal.hotel.example/login?id=42").as_deref(),
+            Some("https://portal.hotel.example/login?id=42")
+        );
+        assert_eq!(
+            captive_portal_host("https://portal.hotel.example:8443/login").as_deref(),
+            Some("portal.hotel.example")
+        );
+        assert_eq!(
+            sanitize_captive_portal_url("http://192.168.10.1/captive").as_deref(),
+            Some("http://192.168.10.1/captive")
+        );
+        assert_eq!(
+            sanitize_captive_portal_url("https://[2001:db8::1]/login").as_deref(),
+            Some("https://[2001:db8::1]/login")
+        );
+        // RFC 8910 unrestricted sentinel -> None
+        assert_eq!(
+            sanitize_captive_portal_url("urn:ietf:params:capport:unrestricted"),
+            None
+        );
+
+        // Dangerous schemes & control chars
+        assert_eq!(sanitize_captive_portal_url("file:///etc/passwd"), None);
+        assert_eq!(sanitize_captive_portal_url("javascript:alert(1)"), None);
+        assert_eq!(sanitize_captive_portal_url("https://portal.example/a\nb"), None);
+        assert_eq!(sanitize_captive_portal_url("https://portal.example/a b"), None);
+
+        // Userinfo phishing (`@` in authority)
+        assert_eq!(
+            sanitize_captive_portal_url("https://hotel.com@127.0.0.1:8080/admin"),
+            None
+        );
+        assert_eq!(
+            sanitize_captive_portal_url("https://user:pass@portal.example/login"),
+            None
+        );
+
+        // Loopback, localhost, link-local, unspecified, broadcast, multicast
+        assert_eq!(sanitize_captive_portal_url("http://127.0.0.1:631/admin"), None);
+        assert_eq!(sanitize_captive_portal_url("http://localhost:8080/"), None);
+        assert_eq!(sanitize_captive_portal_url("http://foo.localhost./"), None);
+        assert_eq!(sanitize_captive_portal_url("http://[::1]:8080/"), None);
+        assert_eq!(sanitize_captive_portal_url("http://[::ffff:127.0.0.1]/"), None);
+        assert_eq!(sanitize_captive_portal_url("http://[::127.0.0.1]/"), None);
+        assert_eq!(sanitize_captive_portal_url("http://0.0.0.0/"), None);
+        assert_eq!(sanitize_captive_portal_url("http://169.254.169.254/latest/meta-data"), None);
+        assert_eq!(sanitize_captive_portal_url("http://[fe80::1]/"), None);
+        assert_eq!(sanitize_captive_portal_url("http://255.255.255.255/"), None);
+
+        // Obfuscated numeric/hex/octal/shorthand IPv4 forms
+        assert_eq!(sanitize_captive_portal_url("http://127.1/"), None);
+        assert_eq!(sanitize_captive_portal_url("http://2130706433/"), None);
+        assert_eq!(sanitize_captive_portal_url("http://0x7f000001/"), None);
+        assert_eq!(sanitize_captive_portal_url("http://0177.0.0.1/"), None);
+
+        // Tailscale IPv4 CGNAT, IPv6 ULA, and MagicDNS names
+        assert_eq!(sanitize_captive_portal_url("http://100.64.0.1/"), None);
+        assert_eq!(sanitize_captive_portal_url("http://100.100.100.100/"), None);
+        assert_eq!(sanitize_captive_portal_url("http://[fd7a:115c:a1e0::1]/"), None);
+        assert_eq!(sanitize_captive_portal_url("https://box.tailnet.ts.net/"), None);
+    }
+
+    #[test]
+    fn sanitize_display_strips_ansi_c1_and_bidi_controls() {
+        let hostile = "\x1b[31mEvil\u{202E}SSID\u{009B}2J\r\n\u{200B}OK";
+        assert_eq!(sanitize_display(hostile, 64), "[31mEvilSSID2JOK");
+        assert_eq!(sanitize_display("abcdef", 4), "abcd…");
+    }
 }

@@ -58,14 +58,47 @@ impl NtbParameters {
             bail!("Invalid NTB parameters wLength={len}");
         }
         let ntb_formats_supported = u16::from_le_bytes([raw[2], raw[3]]);
+        if (ntb_formats_supported & 1) == 0 {
+            bail!(
+                "USB CDC-NCM device does not support NTB-16 format (bmNtbFormatsSupported=0x{ntb_formats_supported:04x})"
+            );
+        }
         let ntb_in_max_size = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]).clamp(2048, 16_384);
         let ndp_in_divisor = u16::from_le_bytes([raw[8], raw[9]]).max(1);
         let ndp_in_payload_remainder = u16::from_le_bytes([raw[10], raw[11]]);
         let ndp_in_alignment = u16::from_le_bytes([raw[12], raw[13]]).max(4);
         let ntb_out_max_size = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]).clamp(2048, 16_384);
-        let ndp_out_divisor = u16::from_le_bytes([raw[20], raw[21]]).max(1);
+        let ndp_out_divisor = u16::from_le_bytes([raw[20], raw[21]]);
         let ndp_out_payload_remainder = u16::from_le_bytes([raw[22], raw[23]]);
-        let ndp_out_alignment = u16::from_le_bytes([raw[24], raw[25]]).max(4);
+        let ndp_out_alignment = u16::from_le_bytes([raw[24], raw[25]]);
+
+        // CDC-NCM 1.0 §6.2.1: alignment must be a power of two >= 4, divisor a power of two >= 1,
+        // and remainder < divisor. Cap at 64 so a hostile USB descriptor cannot waste NTB budget.
+        if !(4..=64).contains(&ndp_out_alignment) || !ndp_out_alignment.is_power_of_two() {
+            bail!("Invalid CDC-NCM wNdpOutAlignment={ndp_out_alignment}");
+        }
+        if !(1..=64).contains(&ndp_out_divisor) || !ndp_out_divisor.is_power_of_two() {
+            bail!("Invalid CDC-NCM wNdpOutDivisor={ndp_out_divisor}");
+        }
+        if ndp_out_payload_remainder >= ndp_out_divisor {
+            bail!(
+                "Invalid CDC-NCM wNdpOutPayloadRemainder={ndp_out_payload_remainder} >= divisor={ndp_out_divisor}"
+            );
+        }
+
+        // Verify at least one max-size Ethernet frame (1522 B) fits inside ntb_out_max_size.
+        let min_ndp_off = align_up(12, ndp_out_alignment as usize);
+        let min_payload_off = align_payload(
+            min_ndp_off + 16, // 8B NDP header + 1 entry (4B) + terminator (4B)
+            ndp_out_divisor as usize,
+            ndp_out_payload_remainder as usize,
+        );
+        if min_payload_off + 1522 > ntb_out_max_size as usize {
+            bail!(
+                "CDC-NCM ntb_out_max_size={ntb_out_max_size} too small for 1522B frame with alignment overhead ({min_payload_off})"
+            );
+        }
+
         let max_dg = u16::from_le_bytes([raw[26], raw[27]]);
         let ntb_out_max_datagrams = if max_dg == 0 {
             16
@@ -107,7 +140,8 @@ fn align_payload(val: usize, divisor: usize, remainder: usize) -> usize {
 }
 
 /// Unpack all validated Ethernet frames (`14..=1522` bytes) from a single USB CDC-NCM NTB16 transfer.
-/// Bounds-checks every header, NDP chain pointer (capped against cycles), and datagram slice.
+/// Bounds-checks every header, NDP chain pointer (capped against cycles), and datagram slice,
+/// and rejects overlapping datagrams or header-aliasing ranges (blocking ~54x RX amplification DoS).
 pub fn unpack_ntb16(buf: &[u8]) -> Vec<&[u8]> {
     let mut frames = Vec::new();
     if buf.len() < 12 || buf[0..4] != NTH16_SIG {
@@ -120,17 +154,20 @@ pub fn unpack_ntb16(buf: &[u8]) -> Vec<&[u8]> {
         return frames;
     }
     let block = &buf[..block_len];
+    let max_payload_bytes = block.len().saturating_sub(12);
+    let mut total_payload_bytes: usize = 0;
+    let mut accepted_ranges: Vec<(usize, usize)> = Vec::new();
 
     let mut visited_ndps = [0usize; MAX_NDP_CHAIN_HOPS];
     let mut hop = 0usize;
     while ndp_idx != 0 && hop < MAX_NDP_CHAIN_HOPS {
-        if visited_ndps[..hop].contains(&ndp_idx) {
-            break; // Guard against cyclic NDP pointer attack
+        if ndp_idx < 12 || visited_ndps[..hop].contains(&ndp_idx) {
+            break; // Guard against NTH16 overlap or cyclic NDP pointer attack
         }
         visited_ndps[hop] = ndp_idx;
         hop += 1;
 
-        if ndp_idx + 12 > block.len() {
+        if ndp_idx.checked_add(12).is_none_or(|end| end > block.len()) {
             break;
         }
         let sig = &block[ndp_idx..ndp_idx + 4];
@@ -139,7 +176,7 @@ pub fn unpack_ntb16(buf: &[u8]) -> Vec<&[u8]> {
         }
         let ndp_len = u16::from_le_bytes([block[ndp_idx + 4], block[ndp_idx + 5]]) as usize;
         let next_ndp = u16::from_le_bytes([block[ndp_idx + 6], block[ndp_idx + 7]]) as usize;
-        if ndp_len < 12 || ndp_idx + ndp_len > block.len() {
+        if ndp_len < 12 || ndp_idx.checked_add(ndp_len).is_none_or(|end| end > block.len()) {
             break;
         }
 
@@ -152,9 +189,31 @@ pub fn unpack_ntb16(buf: &[u8]) -> Vec<&[u8]> {
             if dg_idx == 0 && dg_len == 0 {
                 break;
             }
-            if (14..=1522).contains(&dg_len) && dg_idx + dg_len <= block.len() {
-                frames.push(&block[dg_idx..dg_idx + dg_len]);
+            if dg_idx < 12 || !(14..=1522).contains(&dg_len) {
+                continue;
             }
+            let Some(dg_end) = dg_idx.checked_add(dg_len) else {
+                continue;
+            };
+            if dg_end > block.len() {
+                continue;
+            }
+            // Reject datagrams overlapping the NTH16 header, current NDP, or any prior datagram
+            if dg_idx < ndp_end && ndp_idx < dg_end {
+                continue;
+            }
+            if accepted_ranges
+                .iter()
+                .any(|&(s, e)| dg_idx < e && s < dg_end)
+            {
+                continue;
+            }
+            if total_payload_bytes.saturating_add(dg_len) > max_payload_bytes {
+                continue;
+            }
+            total_payload_bytes += dg_len;
+            accepted_ranges.push((dg_idx, dg_end));
+            frames.push(&block[dg_idx..dg_end]);
         }
         ndp_idx = next_ndp;
     }
@@ -163,7 +222,8 @@ pub fn unpack_ntb16(buf: &[u8]) -> Vec<&[u8]> {
 }
 
 /// Pack 1..N Ethernet frames into a single aligned USB CDC-NCM NTB16 transfer.
-pub fn pack_ntb16(frames: &[&[u8]], seq: u16, params: &NtbParameters) -> Result<Vec<u8>> {
+/// Returns `(ntb_bytes, packed_frame_count)` so callers can account exact TX frames & drops.
+pub fn pack_ntb16(frames: &[&[u8]], seq: u16, params: &NtbParameters) -> Result<(Vec<u8>, usize)> {
     if frames.is_empty() {
         bail!("Cannot pack empty NTB16");
     }
@@ -211,7 +271,8 @@ pub fn pack_ntb16(frames: &[&[u8]], seq: u16, params: &NtbParameters) -> Result<
         out[off..off + len].copy_from_slice(frames[i]);
     }
 
-    Ok(out)
+    let packed_count = placements.len();
+    Ok((out, packed_count))
 }
 
 #[cfg(test)]
@@ -229,7 +290,8 @@ mod tests {
         let f1 = vec![0xaa; 60];
         let f2 = vec![0xbb; 1514];
         let f3 = vec![0xcc; 64];
-        let ntb = pack_ntb16(&[&f1, &f2, &f3], 7, &params).unwrap();
+        let (ntb, packed) = pack_ntb16(&[&f1, &f2, &f3], 7, &params).unwrap();
+        assert_eq!(packed, 3);
         let unpacked = unpack_ntb16(&ntb);
         assert_eq!(unpacked.len(), 3);
         assert_eq!(unpacked[0], f1.as_slice());
@@ -250,5 +312,48 @@ mod tests {
         let mut oob_len = ntb;
         oob_len[8..10].copy_from_slice(&u16::MAX.to_le_bytes());
         assert!(unpack_ntb16(&oob_len).is_empty());
+    }
+
+    #[test]
+    fn ntb16_blocks_overlapping_datagram_amplification_and_invalid_ntb_parameters() {
+        // Adversarial: 32 NDP entries all pointing to the same 1500-byte payload (~32x amplification)
+        let mut pkt = vec![0u8; 12 + 8 + 33 * 4 + 1500];
+        pkt[0..4].copy_from_slice(&NTH16_SIG);
+        pkt[4..6].copy_from_slice(&12u16.to_le_bytes());
+        let pkt_len = pkt.len() as u16;
+        pkt[8..10].copy_from_slice(&pkt_len.to_le_bytes());
+        pkt[10..12].copy_from_slice(&12u16.to_le_bytes());
+        let ndp_len = (8 + 33 * 4) as u16;
+        pkt[12..16].copy_from_slice(&NDP16_SIG_NOCRC);
+        pkt[16..18].copy_from_slice(&ndp_len.to_le_bytes());
+        let payload_off = (12 + ndp_len) as u16;
+        for i in 0..32 {
+            let p = 12 + 8 + i * 4;
+            pkt[p..p + 2].copy_from_slice(&payload_off.to_le_bytes());
+            pkt[p + 2..p + 4].copy_from_slice(&1500u16.to_le_bytes());
+        }
+        let unpacked = unpack_ntb16(&pkt);
+        assert_eq!(unpacked.len(), 1, "overlapping datagrams must be dropped");
+
+        // Adversarial NtbParameters: missing NTB-16 support, non-power-of-two alignment, remainder >= divisor
+        let mut raw = [0u8; 28];
+        raw[0..2].copy_from_slice(&28u16.to_le_bytes());
+        raw[2..4].copy_from_slice(&0x0002u16.to_le_bytes()); // NTB-32 only, no NTB-16
+        raw[4..8].copy_from_slice(&16384u32.to_le_bytes());
+        raw[16..20].copy_from_slice(&16384u32.to_le_bytes());
+        raw[20..22].copy_from_slice(&4u16.to_le_bytes());
+        raw[24..26].copy_from_slice(&4u16.to_le_bytes());
+        assert!(NtbParameters::parse(&raw).is_err());
+
+        raw[2..4].copy_from_slice(&0x0001u16.to_le_bytes()); // NTB-16 supported
+        raw[24..26].copy_from_slice(&12u16.to_le_bytes()); // alignment not power of two
+        assert!(NtbParameters::parse(&raw).is_err());
+
+        raw[24..26].copy_from_slice(&4u16.to_le_bytes());
+        raw[22..24].copy_from_slice(&4u16.to_le_bytes()); // remainder == divisor (invalid)
+        assert!(NtbParameters::parse(&raw).is_err());
+
+        raw[22..24].copy_from_slice(&2u16.to_le_bytes()); // valid remainder < divisor
+        assert!(NtbParameters::parse(&raw).is_ok());
     }
 }

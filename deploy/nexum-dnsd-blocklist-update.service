@@ -5,18 +5,30 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+User=nexum-dns
+Group=nexum-dns
+StateDirectory=nexum-dnsd
+StateDirectoryMode=0755
 ExecStart=/usr/local/libexec/nexum-dnsd-blocklist-update.sh
+# Privileged static post-hook restarts socket-activated nexum-dnsd (zero dropped queries)
+# while curl + validator execute completely unprivileged as `nexum-dns` with zero capabilities!
+ExecStartPost=+/usr/bin/systemctl restart nexum-dnsd.service
 Environment=BLOCKLIST_URL=https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/light-onlydomains.txt
+Environment=BLOCKLIST_DEST=/var/lib/nexum-dnsd/blocklist.txt
 
 # Strict systemd hardening (nexum-dnsd itself remains zero-FS-access behind Landlock!)
+# Note: /etc/nexum-dnsd/config.toml stays strictly READ-ONLY to this updater.
 CapabilityBoundingSet=
 AmbientCapabilities=
 NoNewPrivileges=yes
 PrivateTmp=yes
 PrivateDevices=yes
+PrivateIPC=yes
 ProtectSystem=strict
-ReadWritePaths=/etc/nexum-dnsd
 ProtectHome=yes
+ProtectProc=invisible
+ProcSubset=pid
+InaccessiblePaths=-/run/nexum-dnsd -/run/nexum-netd -/run/nexum-wifi -/run/nexum-eth -/run/nexum-bt -/run/nexum-ble -/run/nexum-bthost -/var/lib/nexum-wifi -/var/lib/nexum-bt -/var/lib/nexum-ble
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
@@ -29,8 +41,11 @@ RestrictSUIDSGID=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
+DevicePolicy=closed
+LimitCORE=0
+UMask=0022
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources @mount @module @raw-io @reboot @swap @clock @cpu-emulation @obsolete
 MemoryMax=128M
-TimeoutStartSec=60s
+TimeoutStartSec=90s

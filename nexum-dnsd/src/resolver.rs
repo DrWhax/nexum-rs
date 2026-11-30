@@ -37,62 +37,164 @@ const DOT_FALLBACK_INITIAL_SECS: u64 = 60;
 const DOT_FALLBACK_MAX_SECS: u64 = 300;
 const DOT_PROBE_TIMEOUT_SECS: u64 = 3;
 const MAX_BLOCKLIST_ENTRIES: usize = 500_000;
+pub const MAX_BLOCKLIST_FILE_BYTES: usize = 20 * 1024 * 1024;
 
-/// Parse a local DNS blocklist file supporting plain domains, hosts format (`0.0.0.0 domain`),
+/// Critical infrastructure domains that MUST NEVER be blocked by any downloaded or local blocklist
+/// (including via a parent suffix such as `quad9.net.` or `githubusercontent.com.`).
+pub const PROTECTED_INFRA_DOMAINS: &[&str] = &[
+    "dns.quad9.net.",
+    "cloudflare-dns.com.",
+    "time.cloudflare.com.",
+    "nts.netnod.se.",
+    "ntppool1.time.nl.",
+    "ptbtime1.ptb.de.",
+    "github.com.",
+    "raw.githubusercontent.com.",
+    "archlinux.org.",
+    "tailscale.com.",
+];
+
+/// Returns `true` if blocking `entry` (normalized lowercase with trailing dot) would also block
+/// any protected infrastructure domain via exact or parent-suffix match.
+pub fn is_protected_infra_domain(entry: &str) -> bool {
+    PROTECTED_INFRA_DOMAINS
+        .iter()
+        .any(|protected| domain_matches_suffix(protected, entry))
+}
+
+/// Parse a single blocklist line (plain domain, hosts format, or AdGuard `||domain^`) into a
+/// normalized lowercase FQDN with trailing dot, rejecting TLDs, localhost entries, and any domain
+/// that matches or is a parent suffix of [`PROTECTED_INFRA_DOMAINS`].
+fn parse_blocklist_line(raw_line: &str) -> Option<String> {
+    let line = raw_line.split('#').next().unwrap_or("").trim();
+    if line.is_empty()
+        || line.starts_with('!')
+        || line.starts_with('[')
+        || line.starts_with("@@")
+    {
+        return None;
+    }
+    let candidate = if let Some(rest) = line.strip_prefix("||") {
+        // AdGuard / ABP syntax: `||tracker.example.com^` (ignore regex/path/option filters)
+        let dom = rest.split('^').next().unwrap_or("");
+        if dom.contains('/') || dom.contains('*') || dom.contains('$') {
+            return None;
+        }
+        dom
+    } else {
+        let mut parts = line.split_whitespace();
+        let first = parts.next().unwrap_or("");
+        match parts.next() {
+            // Hosts format (`0.0.0.0 ads.example.com` or `127.0.0.1 ads.example.com`)
+            Some(second)
+                if first == "0.0.0.0" || first == "127.0.0.1" || first == "::" || first == "::1" =>
+            {
+                second
+            }
+            None => first,
+            _ => return None,
+        }
+    };
+    let norm = normalize_dns_suffix(candidate);
+    if norm.is_empty()
+        || !norm.contains('.')
+        || matches!(
+            norm.as_str(),
+            "localhost."
+                | "localhost.localdomain."
+                | "local."
+                | "broadcasthost."
+                | "ip6-localhost."
+                | "ip6-loopback."
+        )
+    {
+        return None;
+    }
+    // Require at least 2 labels (`a.b.`) so nobody accidentally blocks an entire TLD like `com.`
+    if norm.matches('.').count() < 2 {
+        return None;
+    }
+    if is_protected_infra_domain(&norm) {
+        return None;
+    }
+    Some(norm)
+}
+
+/// Parse a local DNS blocklist string supporting plain domains, hosts format (`0.0.0.0 domain`),
 /// and AdGuard/ABP rules (`||domain^`). Loaded into memory BEFORE Landlock locks out the FS!
 pub fn parse_blocklist_str(text: &str, out: &mut HashSet<String>) {
     for raw_line in text.lines() {
         if out.len() >= MAX_BLOCKLIST_ENTRIES {
             break;
         }
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty()
-            || line.starts_with('!')
-            || line.starts_with('[')
-            || line.starts_with("@@")
-        {
-            continue;
+        if let Some(norm) = parse_blocklist_line(raw_line) {
+            out.insert(norm);
         }
-        let candidate = if let Some(rest) = line.strip_prefix("||") {
-            // AdGuard / ABP syntax: `||tracker.example.com^` (ignore regex/path/option filters)
-            let dom = rest.split('^').next().unwrap_or("");
-            if dom.contains('/') || dom.contains('*') || dom.contains('$') {
-                continue;
-            }
-            dom
-        } else {
-            let mut parts = line.split_whitespace();
-            let first = parts.next().unwrap_or("");
-            match parts.next() {
-                // Hosts format (`0.0.0.0 ads.example.com` or `127.0.0.1 ads.example.com`)
-                Some(second) if first == "0.0.0.0" || first == "127.0.0.1" || first == "::" || first == "::1" => {
-                    second
-                }
-                None => first,
-                _ => continue,
-            }
-        };
-        let norm = normalize_dns_suffix(candidate);
-        if norm.is_empty()
-            || !norm.contains('.')
-            || matches!(
-                norm.as_str(),
-                "localhost."
-                    | "localhost.localdomain."
-                    | "local."
-                    | "broadcasthost."
-                    | "ip6-localhost."
-                    | "ip6-loopback."
-            )
-        {
-            continue;
-        }
-        // Require at least 2 labels (`a.b.`) so nobody accidentally blocks an entire TLD like `com.`
-        if norm.matches('.').count() < 2 {
-            continue;
-        }
-        out.insert(norm);
     }
+}
+
+/// Stream-parse a blocklist file safely using `O_NOFOLLOW`, rejecting non-regular files and
+/// files exceeding [`MAX_BLOCKLIST_FILE_BYTES`] (20 MiB), and capping entries at `max_entries`.
+pub fn load_blocklist_file(
+    path: &std::path::Path,
+    out: &mut HashSet<String>,
+    max_entries: usize,
+) -> std::io::Result<()> {
+    use std::io::{BufRead, BufReader, Error, ErrorKind, Read};
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "blocklist path is not a regular file",
+        ));
+    }
+    if meta.len() > MAX_BLOCKLIST_FILE_BYTES as u64 {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "blocklist file exceeds {} byte limit",
+                MAX_BLOCKLIST_FILE_BYTES
+            ),
+        ));
+    }
+
+    let cap = max_entries.min(MAX_BLOCKLIST_ENTRIES);
+    let mut reader = BufReader::new(file.take(MAX_BLOCKLIST_FILE_BYTES as u64 + 1));
+    let mut total_bytes: usize = 0;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(n);
+        if total_bytes > MAX_BLOCKLIST_FILE_BYTES {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "blocklist stream exceeds {} byte limit",
+                    MAX_BLOCKLIST_FILE_BYTES
+                ),
+            ));
+        }
+        if out.len() >= cap {
+            break;
+        }
+        if let Some(norm) = parse_blocklist_line(&line) {
+            out.insert(norm);
+        }
+    }
+    Ok(())
 }
 
 /// O(label-depth) subdomain match: blocking `doubleclick.net.` blocks `ad.doubleclick.net.` too.
@@ -442,10 +544,9 @@ impl DnsEngine {
 
         let mut blocklist = HashSet::new();
         for path in &cfg.blocklist_files {
-            match std::fs::read_to_string(path) {
-                Ok(text) => {
-                    let before = blocklist.len();
-                    parse_blocklist_str(&text, &mut blocklist);
+            let before = blocklist.len();
+            match load_blocklist_file(path, &mut blocklist, MAX_BLOCKLIST_ENTRIES) {
+                Ok(()) => {
                     info!(
                         path = %path.display(),
                         added = blocklist.len().saturating_sub(before),
@@ -1219,5 +1320,30 @@ com
         assert!(!is_domain_blocked("notdoubleclick.net.", &set));
         assert!(!is_domain_blocked("localhost.", &set));
         assert!(!is_domain_blocked("example.com.", &set));
+    }
+
+    #[test]
+    fn blocklist_rejects_protected_infra_domains_and_their_parent_suffixes() {
+        let adversarial = "\
+dns.quad9.net
+quad9.net
+raw.githubusercontent.com
+githubusercontent.com
+time.cloudflare.com
+cloudflare.com
+github.com
+tailscale.com
+evilgithub.com
+ads.doubleclick.net
+";
+        let mut set = HashSet::new();
+        parse_blocklist_str(adversarial, &mut set);
+        assert!(!is_domain_blocked("dns.quad9.net.", &set));
+        assert!(!is_domain_blocked("raw.githubusercontent.com.", &set));
+        assert!(!is_domain_blocked("time.cloudflare.com.", &set));
+        assert!(!is_domain_blocked("github.com.", &set));
+        assert!(!is_domain_blocked("tailscale.com.", &set));
+        assert!(is_domain_blocked("evilgithub.com.", &set));
+        assert!(is_domain_blocked("ads.doubleclick.net.", &set));
     }
 }

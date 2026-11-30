@@ -297,6 +297,11 @@ pub fn validate_lease_v6(lease: &ValidatedLeaseV6) -> Result<()> {
             bail!("Invalid IPv6 lifetimes pref={pref} valid={valid}");
         }
     }
+    if let Some(ref url) = lease.captive_portal_url
+        && sanitize_captive_portal_url(url).as_deref() != Some(url.as_str())
+    {
+        bail!("Refusing invalid RFC 8910 captive portal URL in IPv6 RA lease");
+    }
     Ok(())
 }
 

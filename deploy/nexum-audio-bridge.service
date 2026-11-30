@@ -14,6 +14,13 @@ RestartSec=2
 # nexum-bt) to overflow UID 65534 in SO_PEERCRED.
 NoNewPrivileges=yes
 RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+UMask=0077
 LimitCORE=0
 MemoryMax=64M
 

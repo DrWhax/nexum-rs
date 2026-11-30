@@ -159,7 +159,7 @@ impl Default for DnsConfig {
             dnssec: true,
             block_dns_rebinding: true,
             blocklist_enabled: true,
-            blocklist_files: vec![PathBuf::from("/etc/nexum-dnsd/blocklist.txt")],
+            blocklist_files: vec![PathBuf::from("/var/lib/nexum-dnsd/blocklist.txt")],
             captive_portal_max_secs: 900,
             dot_upstreams: default_dot_upstreams(),
             doh_upstreams: default_doh_upstreams(),

@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
@@ -14,6 +14,7 @@ use tracing::{debug, warn};
 
 pub const DEFAULT_ETH_CONTROL_SOCKET: &str = "/run/nexum-eth/control.sock";
 const MAX_CONCURRENT_CLIENTS: usize = 8;
+const MAX_CONTROL_LINE_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -148,10 +149,11 @@ pub fn spawn_control_server(
             tokio::spawn(async move {
                 let _permit = permit;
                 let (r, mut w) = stream.into_split();
-                let mut reader = BufReader::new(r);
+                let mut reader = BufReader::new(r.take((MAX_CONTROL_LINE_BYTES + 1) as u64));
                 let mut line = String::new();
                 if let Ok(Ok(n)) = timeout(Duration::from_secs(2), reader.read_line(&mut line)).await
                     && n > 0
+                    && n <= MAX_CONTROL_LINE_BYTES
                 {
                     let resp = match serde_json::from_str::<EthControlRequest>(line.trim()) {
                         Ok(EthControlRequest::Status) => {

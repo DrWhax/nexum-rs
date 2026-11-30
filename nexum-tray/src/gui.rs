@@ -14,7 +14,9 @@ use eframe::egui;
 use nexum_bt::control::{ControlRequest, DaemonStatus};
 use nexum_dnsd::control::{DnsControlRequest, DnsDaemonStatus};
 use nexum_eth::control::EthDaemonStatus;
-use nexum_netd::ipc::{NetControlRequest, NetDaemonStatus};
+use nexum_netd::ipc::{
+    NetControlRequest, NetDaemonStatus, sanitize_captive_portal_url, sanitize_display,
+};
 use nexum_wifi::control::{WifiControlRequest, WifiDaemonStatus};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -508,7 +510,7 @@ impl ControlPanelApp {
 
                         if !d.split_dns_domains.is_empty() {
                             ui.label("Split-DNS:");
-                            ui.monospace(d.split_dns_domains.join(", "));
+                            ui.monospace(sanitize_display(&d.split_dns_domains.join(", "), 128));
                             ui.end_row();
                         }
 
@@ -555,11 +557,15 @@ impl ControlPanelApp {
                             .map(|u| (i.name.clone(), u.clone()))
                     })
                 });
-                if let Some((portal_iface, portal_url)) = &detected_portal {
+                if let Some((portal_iface, portal_url)) = &detected_portal
+                    && let Some(clean_portal) = sanitize_captive_portal_url(portal_url)
+                {
+                    let clean_disp = sanitize_display(&clean_portal, 128);
+                    let iface_disp = sanitize_display(portal_iface, 24);
                     ui.add_space(6.0);
                     ui.colored_label(
                         egui::Color32::from_rgb(250, 204, 21),
-                        format!("⚠ Captive Portal detected on {portal_iface}: {portal_url}"),
+                        format!("⚠ Captive Portal detected on {iface_disp}: {clean_disp}"),
                     );
                     ui.add_enabled_ui(!busy, |ui| {
                         ui.horizontal(|ui| {
@@ -571,11 +577,11 @@ impl ControlPanelApp {
                                 )
                                 .clicked()
                             {
-                                match open_captive_portal(portal_url, 300) {
+                                match open_captive_portal(&clean_portal, 300) {
                                     Ok(st) => {
                                         self.dnsd_status = Some(st);
                                         self.banner_msg = Some((
-                                            format!("Opened portal {portal_url} (captive DNS active 5m)"),
+                                            format!("Opened portal {clean_disp} (captive DNS active 5m)"),
                                             false,
                                         ));
                                     }
@@ -680,7 +686,12 @@ impl ControlPanelApp {
                     .spacing([16.0, 4.0])
                     .show(ui, |ui| {
                         ui.label("Hardware:");
-                        ui.monospace(format!("{} ({}) on USB {}", eth.product, eth.vid_pid, eth.usb_port));
+                        ui.monospace(format!(
+                            "{} ({}) on USB {}",
+                            sanitize_display(&eth.product, 64),
+                            sanitize_display(&eth.vid_pid, 16),
+                            sanitize_display(&eth.usb_port, 24)
+                        ));
                         ui.end_row();
                         ui.label("MAC / Driver:");
                         let proto = if eth.protocol.is_empty() {
@@ -826,7 +837,7 @@ impl ControlPanelApp {
                 Some(w) if w.connected => (
                     format!(
                         "CONNECTED — {} (ZERO iwlwifi/mac80211)",
-                        w.ssid.as_deref().unwrap_or("Wi-Fi")
+                        sanitize_display(w.ssid.as_deref().unwrap_or("Wi-Fi"), 48)
                     ),
                     egui::Color32::from_rgb(34, 197, 94),
                 ),
@@ -1037,7 +1048,13 @@ impl ControlPanelApp {
                             } else {
                                 "  "
                             };
-                            ui.label(egui::RichText::new(format!("{badge}{}", ap.ssid)).strong());
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{badge}{}",
+                                    sanitize_display(&ap.ssid, 48)
+                                ))
+                                .strong(),
+                            );
                             ui.label(
                                 egui::RichText::new(format!(
                                     "{} dBm • {} CH {} • {}",
@@ -1153,7 +1170,7 @@ impl eframe::App for ControlPanelApp {
                     let wifi_tab_label = match &self.wifi_status {
                         Some(w) if w.connected => format!(
                             "Wi-Fi (VFIO • {})",
-                            w.ssid.as_deref().unwrap_or("Connected")
+                            sanitize_display(w.ssid.as_deref().unwrap_or("Connected"), 32)
                         ),
                         _ if self.wifi_service_active => "Wi-Fi (VFIO • Active)".to_string(),
                         _ => "Wi-Fi (VFIO)".to_string(),
@@ -1271,8 +1288,11 @@ impl eframe::App for ControlPanelApp {
                                 (b.state.as_str(), egui::Color32::from_rgb(245, 158, 11))
                             };
                             ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(&b.device_name).strong());
-                                ui.colored_label(st_color, st_label);
+                                ui.label(
+                                    egui::RichText::new(sanitize_display(&b.device_name, 48))
+                                        .strong(),
+                                );
+                                ui.colored_label(st_color, sanitize_display(st_label, 32));
                             });
                             ui.label(
                                 egui::RichText::new(format!(
@@ -1418,7 +1438,11 @@ impl eframe::App for ControlPanelApp {
                                     ui.vertical(|ui| {
                                         ui.horizontal(|ui| {
                                             ui.label(
-                                                egui::RichText::new(dev.display_name()).strong(),
+                                                egui::RichText::new(sanitize_display(
+                                                    dev.display_name(),
+                                                    48,
+                                                ))
+                                                .strong(),
                                             );
                                             if dev.connected {
                                                 ui.colored_label(

@@ -12,7 +12,10 @@ use client::{
     switch_mode,
 };
 use nexum_dnsd::control::{DnsControlRequest, DnsDaemonStatus};
-use nexum_netd::ipc::{NetControlRequest, NetDaemonStatus};
+use nexum_netd::ipc::{
+    NetControlRequest, NetDaemonStatus, captive_portal_host, sanitize_captive_portal_url,
+    sanitize_display,
+};
 use nexum_wifi::control::WifiDaemonStatus;
 use icon::{TrayBadge, render_tray_icon};
 use ksni::blocking::TrayMethods;
@@ -139,7 +142,7 @@ impl ksni::Tray for NexumTray {
             }
             (Some(s), _, _) => format!("nexum: Protected (hci{})", s.hci_id),
             (None, Some(b), StackMode::KernelFreeBle) if b.connected => {
-                format!("nexum: Travel Mode ({})", b.device_name)
+                format!("nexum: Travel Mode ({})", sanitize_display(&b.device_name, 48))
             }
             (None, _, StackMode::KernelFreeBle) => "nexum: Travel Mode (Scanning…)".into(),
             (None, _, _) => "nexum: Offline".into(),
@@ -193,10 +196,17 @@ impl ksni::Tray for NexumTray {
                 s.stats.dropped_unallowlisted + s.stats.dropped_a2mp
             ),
             (None, Some(b), StackMode::KernelFreeBle) if b.connected => {
-                format!("Travel Mode • {} (zero bluetooth.ko)", b.device_name)
+                format!(
+                    "Travel Mode • {} (zero bluetooth.ko)",
+                    sanitize_display(&b.device_name, 48)
+                )
             }
             (None, Some(b), StackMode::KernelFreeBle) => {
-                format!("Travel Mode • {} ({})", b.device_name, b.state)
+                format!(
+                    "Travel Mode • {} ({})",
+                    sanitize_display(&b.device_name, 48),
+                    sanitize_display(&b.state, 32)
+                )
             }
             (None, None, StackMode::KernelFreeBle) => {
                 "Travel Mode • Kernel-Free BLE (zero bluetooth.ko)".into()
@@ -221,12 +231,12 @@ impl ksni::Tray for NexumTray {
                     .unwrap_or_default();
                 format!(
                     "Wi-Fi (VFIO) • {} • {} dBm{phy} ({})",
-                    w.ssid.as_deref().unwrap_or("Connected"),
+                    sanitize_display(w.ssid.as_deref().unwrap_or("Connected"), 48),
                     w.rssi_dbm.unwrap_or(0),
                     w.tap_iface
                 )
             } else {
-                format!("Wi-Fi (VFIO) • {}", w.state)
+                format!("Wi-Fi (VFIO) • {}", sanitize_display(&w.state, 32))
             };
             items.push(
                 StandardItem {
@@ -237,11 +247,16 @@ impl ksni::Tray for NexumTray {
                 .into(),
             );
         }
-        if let Some((ref iface, ref url)) = portal_opt {
-            let url_clone = url.clone();
+        if let Some((ref iface, ref url)) = portal_opt
+            && let Some(clean_url) = sanitize_captive_portal_url(url)
+            && let Some(host) = captive_portal_host(&clean_url)
+        {
+            let url_clone = clean_url;
+            let host_disp = sanitize_display(&host, 48);
+            let iface_disp = sanitize_display(iface, 24);
             items.push(
                 StandardItem {
-                    label: format!("⚠ Open Captive Portal Login ({iface}, 5m)…"),
+                    label: format!("⚠ Open Captive Portal ({host_disp} on {iface_disp}, 5m)…"),
                     activate: Box::new(move |this: &mut Self| {
                         let state = Arc::clone(&this.state);
                         let u = url_clone.clone();

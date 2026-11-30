@@ -993,39 +993,87 @@ async fn run_hid_device_worker<'a, 'stack, C>(
             warn!(%target, "request_security failed: {e:?}");
         }
 
-        let requires_auth = bond_lock.lock().await.requires_auth_for(target_addr);
+        let (requires_auth, expected_bond) = {
+            let bs = bond_lock.lock().await;
+            let req_auth = bs.requires_auth_for(target_addr);
+            let stored = bs
+                .bonds
+                .iter()
+                .find(|b| b.identity.addr == target_addr)
+                .cloned();
+            (req_auth, stored)
+        };
         let mut encrypted = false;
         let auth_res = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 match conn.next().await {
+                    ConnectionEvent::BondLost => {
+                        if !pairing_allowed {
+                            warn!(
+                                %target,
+                                "SECURITY: BLE BondLost while not in --pair mode (possible spoof/downgrade) — disconnecting!"
+                            );
+                            conn.disconnect();
+                            break;
+                        }
+                        debug!(%target, "BLE BondLost during authorized --pair mode");
+                    }
                     ConnectionEvent::PairingComplete {
                         security_level,
                         bond,
                     } => {
                         if matches!(security_level, SecurityLevel::NoEncryption) {
                             warn!(%target, "SECURITY: Rejecting unencrypted BLE connection (NoEncryption)!");
+                            conn.disconnect();
                             break;
                         }
                         if requires_auth
                             && !matches!(security_level, SecurityLevel::EncryptedAuthenticated)
                         {
                             warn!(%target, ?security_level, "SECURITY: Rejecting BLE security downgrade!");
+                            conn.disconnect();
                             break;
                         }
-                        info!(%target, ?security_level, "BLE SMP encryption verified!");
-                        if let Some(new_bond) = bond {
-                            if !pairing_allowed {
-                                warn!(%target, "SECURITY: Ignoring unexpected new bond while not in --pair mode");
+                        if !pairing_allowed {
+                            if bond.is_some() {
+                                warn!(%target, "SECURITY: Rejecting unexpected new bond while not in --pair mode");
+                                conn.disconnect();
                                 break;
                             }
+                            // Verify trouble-host did NOT fall back to unauthenticated NoBonding
+                            // Just Works pairing (e.g. via BondLost or SecurityRequest(MITM=1))!
+                            let bond_intact = expected_bond.as_ref().is_some_and(|exp| {
+                                stack.with_bond_information(|bonds| {
+                                    bonds.iter().any(|b| {
+                                        b.is_bonded
+                                            && b.identity.addr == exp.identity.addr
+                                            && b.ltk == exp.ltk
+                                    })
+                                })
+                            });
+                            if !bond_intact {
+                                warn!(
+                                    %target,
+                                    "SECURITY: Rejecting BLE fallback unbonded pairing / LTK mismatch — disconnecting & restoring pinned bond!"
+                                );
+                                conn.disconnect();
+                                break;
+                            }
+                        } else if let Some(new_bond) = bond {
                             let mut bs = bond_lock.lock().await;
+                            let prev_bonds = bs.bonds.clone();
                             bs.bonds.retain(|b| b.identity != new_bond.identity);
                             bs.bonds.push(new_bond);
                             if let Err(e) = save_bond_store(&cfg.bond_file, &bs) {
-                                warn!("Failed saving BLE bond file: {e}");
+                                warn!("SECURITY: Failed saving new BLE bond file ({e}) — rolling back & disconnecting!");
+                                bs.bonds = prev_bonds;
+                                conn.disconnect();
+                                break;
                             }
                             pairing_allowed = false;
+                            let _ = conn.set_bondable(false);
                         }
+                        info!(%target, ?security_level, "BLE SMP encryption verified!");
                         encrypted = true;
                         break;
                     }
@@ -1039,6 +1087,7 @@ async fn run_hid_device_worker<'a, 'stack, C>(
                             |d| d.state = format!("auth_failed: {err:?}"),
                         )
                         .await;
+                        conn.disconnect();
                         break;
                     }
                     ConnectionEvent::Disconnected { reason } => {
@@ -1068,6 +1117,14 @@ async fn run_hid_device_worker<'a, 'stack, C>(
         }
 
         if !encrypted {
+            conn.disconnect();
+            drop(conn);
+            // Restore original pinned bond into trouble-host RAM in case an attacker triggered
+            // fallback pairing eviction!
+            if let Some(ref exp) = expected_bond {
+                let _ = stack.remove_bond_information(exp.identity);
+                let _ = stack.add_bond_information(exp.clone());
+            }
             tokio::time::sleep(Duration::from_secs(2)).await;
             continue;
         }
@@ -1247,7 +1304,18 @@ where
                     info!(%target, sha256 = %rmap_hash, bytes = rmap_len, "Pinning HID Report Map SHA-256 (TOFU)");
                     bs.set_device_pin(target_str, rmap_hash.clone());
                     if let Err(e) = save_bond_store(&cfg.bond_file, &bs) {
-                        warn!("Failed saving pinned Report Map hash: {e}");
+                        // Fail closed: revert in-memory TOFU pin if persistence fails!
+                        for d in &mut bs.devices {
+                            if d.addr.eq_ignore_ascii_case(target_str) {
+                                d.report_map_sha256 = None;
+                            }
+                        }
+                        if let Some(first) = bs.devices.first()
+                            && first.addr.eq_ignore_ascii_case(target_str)
+                        {
+                            bs.report_map_sha256 = None;
+                        }
+                        bail!("SECURITY: Failed persisting TOFU HID Report Map pin to {}: {e}", cfg.bond_file.display());
                     }
                 }
             }
@@ -1342,15 +1410,49 @@ where
                         info!(%target, ?reason, "BLE HID peripheral disconnected");
                         break;
                     }
-                    ConnectionEvent::PairingComplete {
-                        security_level: SecurityLevel::NoEncryption,
-                        ..
-                    } => {
-                        warn!(%target, "SECURITY: BLE link dropped to NoEncryption mid-session — tearing down /dev/uhid!");
+                    ConnectionEvent::BondLost => {
+                        warn!(%target, "SECURITY: BLE BondLost mid-session — tearing down /dev/uhid!");
+                        conn.disconnect();
                         break;
+                    }
+                    ConnectionEvent::PairingComplete {
+                        security_level,
+                        bond,
+                    } => {
+                        // Any mid-session re-pairing/re-encryption that drops security, introduces an
+                        // unbonded key, or alters our pinned bond triggers immediate /dev/uhid teardown!
+                        if matches!(security_level, SecurityLevel::NoEncryption) || bond.is_some() {
+                            warn!(%target, ?security_level, "SECURITY: Unexpected/downgraded BLE PairingComplete mid-session — tearing down /dev/uhid!");
+                            conn.disconnect();
+                            break;
+                        }
+                        let still_valid = {
+                            let bs = bond_lock.lock().await;
+                            let target_addr_check = bs.bonds.iter().find(|b| {
+                                b.identity.addr.addr.raw() == target.0
+                            });
+                            target_addr_check.is_some_and(|exp| {
+                                let auth_ok = !matches!(exp.security_level, SecurityLevel::EncryptedAuthenticated)
+                                    || matches!(security_level, SecurityLevel::EncryptedAuthenticated);
+                                auth_ok
+                                    && stack.with_bond_information(|bonds| {
+                                        bonds.iter().any(|b| {
+                                            b.is_bonded
+                                                && b.identity.addr == exp.identity.addr
+                                                && b.ltk == exp.ltk
+                                        })
+                                    })
+                            })
+                        };
+                        if !still_valid {
+                            warn!(%target, "SECURITY: Mid-session BLE bond/LTK verification failed — tearing down /dev/uhid!");
+                            conn.disconnect();
+                            break;
+                        }
                     }
                     ConnectionEvent::PairingFailed(err) => {
                         warn!(%target, ?err, "SECURITY: BLE SMP failure mid-session — tearing down /dev/uhid!");
+                        conn.disconnect();
                         break;
                     }
                     ConnectionEvent::RequestConnectionParams(req) => {

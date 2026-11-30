@@ -9,7 +9,10 @@ use nexum_eth::control::{
     DEFAULT_ETH_CONTROL_SOCKET, EthControlRequest, EthControlResponse, EthDaemonStatus,
 };
 use nexum_netd::config::DEFAULT_NET_CONTROL_SOCKET;
-use nexum_netd::ipc::{NetControlRequest, NetControlResponse, NetDaemonStatus};
+use nexum_netd::ipc::{
+    NetControlRequest, NetControlResponse, NetDaemonStatus, sanitize_captive_portal_url,
+    sanitize_display,
+};
 use nexum_wifi::control::{
     DEFAULT_WIFI_CONTROL_SOCKET, DEFAULT_WIFI_STATUS_FILE, WifiControlRequest, WifiControlResponse,
     WifiDaemonStatus,
@@ -22,7 +25,31 @@ use std::process::Command;
 use std::time::Duration;
 
 const IO_TIMEOUT: Duration = Duration::from_millis(1500);
+const MAX_IPC_RESPONSE_BYTES: u64 = 262_144;
+const MAX_STATUS_FILE_BYTES: u64 = 65_536;
 pub const DEFAULT_BLE_STATUS_FILE: &str = "/run/nexum-ble/status.json";
+
+/// Safely read a small local status JSON file using `O_NOFOLLOW`, regular-file check, and hard byte cap.
+fn read_bounded_file(path: &str, max_bytes: u64) -> Option<String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut buf = String::new();
+    file.take(max_bytes + 1).read_to_string(&mut buf).ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StackMode {
@@ -60,20 +87,23 @@ pub fn send_request(sock_path: &Path, req: &ControlRequest) -> Result<DaemonStat
     }
     write_res?;
 
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream).take(MAX_IPC_RESPONSE_BYTES);
     let mut line = String::new();
     reader.read_line(&mut line)?;
 
-    match serde_json::from_str::<ControlResponse>(line.trim())
-        .with_context(|| format!("Invalid response from daemon: '{}'", line.trim()))?
-    {
+    match serde_json::from_str::<ControlResponse>(line.trim()).with_context(|| {
+        format!(
+            "Invalid response from daemon: '{}'",
+            sanitize_display(line.trim(), 120)
+        )
+    })? {
         ControlResponse::Status(s) => Ok(s),
-        ControlResponse::Error { message } => bail!("{message}"),
+        ControlResponse::Error { message } => bail!("{}", sanitize_display(&message, 160)),
     }
 }
 
 pub fn read_ble_status() -> Option<BleUhidStatus> {
-    let txt = std::fs::read_to_string(DEFAULT_BLE_STATUS_FILE).ok()?;
+    let txt = read_bounded_file(DEFAULT_BLE_STATUS_FILE, MAX_STATUS_FILE_BYTES)?;
     serde_json::from_str(&txt).ok()
 }
 
@@ -88,7 +118,7 @@ pub fn detect_stack_mode() -> StackMode {
 }
 
 pub fn is_service_active(unit: &str) -> bool {
-    Command::new("systemctl")
+    Command::new("/usr/bin/systemctl")
         .args(["is-active", "--quiet", unit])
         .status()
         .map(|s| s.success())
@@ -96,10 +126,10 @@ pub fn is_service_active(unit: &str) -> bool {
 }
 
 fn run_systemctl(args: &[&str]) -> Result<()> {
-    let out = Command::new("systemctl")
+    let out = Command::new("/usr/bin/systemctl")
         .args(args)
         .output()
-        .with_context(|| format!("Failed executing systemctl {:?}", args))?;
+        .with_context(|| format!("Failed executing /usr/bin/systemctl {:?}", args))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         bail!(
@@ -108,7 +138,7 @@ fn run_systemctl(args: &[&str]) -> Result<()> {
             if stderr.is_empty() {
                 format!("exit {:?}", out.status.code())
             } else {
-                stderr
+                sanitize_display(&stderr, 160)
             }
         );
     }
@@ -159,14 +189,24 @@ pub fn send_wifi_request(req: &WifiControlRequest) -> Result<WifiDaemonStatus> {
     }
     write_res?;
 
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream).take(MAX_IPC_RESPONSE_BYTES);
     let mut line = String::new();
     reader.read_line(&mut line)?;
 
-    let resp: WifiControlResponse = serde_json::from_str(line.trim())
-        .with_context(|| format!("Invalid Wi-Fi daemon response: '{}'", line.trim()))?;
+    let resp: WifiControlResponse = serde_json::from_str(line.trim()).with_context(|| {
+        format!(
+            "Invalid Wi-Fi daemon response: '{}'",
+            sanitize_display(line.trim(), 120)
+        )
+    })?;
     if !resp.ok {
-        bail!("{}", resp.error.unwrap_or_else(|| "Wi-Fi command failed".into()));
+        bail!(
+            "{}",
+            resp.error
+                .as_deref()
+                .map(|e| sanitize_display(e, 160))
+                .unwrap_or_else(|| "Wi-Fi command failed".into())
+        );
     }
     Ok(resp.status)
 }
@@ -175,7 +215,7 @@ pub fn read_wifi_status() -> Option<WifiDaemonStatus> {
     if let Ok(st) = send_wifi_request(&WifiControlRequest::Status) {
         return Some(st);
     }
-    let txt = std::fs::read_to_string(DEFAULT_WIFI_STATUS_FILE).ok()?;
+    let txt = read_bounded_file(DEFAULT_WIFI_STATUS_FILE, MAX_STATUS_FILE_BYTES)?;
     serde_json::from_str(&txt).ok()
 }
 
@@ -188,7 +228,7 @@ pub fn set_wifi_service(enable: bool) -> Result<()> {
 }
 
 pub fn read_iface_ipv4(iface: &str) -> Option<String> {
-    let out = Command::new("ip")
+    let out = Command::new("/usr/bin/ip")
         .args(["-4", "-o", "addr", "show", "dev", iface])
         .output()
         .ok()?;
@@ -218,11 +258,14 @@ pub fn send_netd_request(req: &NetControlRequest) -> Result<NetDaemonStatus> {
     let mut line = String::new();
     reader.read_line(&mut line)?;
 
-    match serde_json::from_str::<NetControlResponse>(line.trim())
-        .with_context(|| format!("Invalid nexum-netd response: '{}'", line.trim()))?
-    {
+    match serde_json::from_str::<NetControlResponse>(line.trim()).with_context(|| {
+        format!(
+            "Invalid nexum-netd response: '{}'",
+            sanitize_display(line.trim(), 120)
+        )
+    })? {
         NetControlResponse::Status(s) => Ok(s),
-        NetControlResponse::Error { message } => bail!("{message}"),
+        NetControlResponse::Error { message } => bail!("{}", sanitize_display(&message, 160)),
     }
 }
 
@@ -242,11 +285,14 @@ pub fn send_dnsd_request(req: &DnsControlRequest) -> Result<DnsDaemonStatus> {
     let mut line = String::new();
     reader.read_line(&mut line)?;
 
-    match serde_json::from_str::<DnsControlResponse>(line.trim())
-        .with_context(|| format!("Invalid nexum-dnsd response: '{}'", line.trim()))?
-    {
+    match serde_json::from_str::<DnsControlResponse>(line.trim()).with_context(|| {
+        format!(
+            "Invalid nexum-dnsd response: '{}'",
+            sanitize_display(line.trim(), 120)
+        )
+    })? {
         DnsControlResponse::Status(s) => Ok(s),
-        DnsControlResponse::Error { message } => bail!("{message}"),
+        DnsControlResponse::Error { message } => bail!("{}", sanitize_display(&message, 160)),
     }
 }
 
@@ -269,33 +315,27 @@ pub fn read_eth_status() -> Option<EthDaemonStatus> {
 }
 
 /// Strictly validate an untrusted RFC 8910 Captive Portal URL before passing it to `xdg-open`.
-/// Allows ONLY `https://` or `http://` with no control characters or whitespace.
-pub fn validate_portal_url(url: &str) -> Result<&str> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.len() > 2048 {
-        bail!("Invalid captive portal URL length");
-    }
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-        bail!("Refusing non-HTTP(S) captive portal URL scheme");
-    }
-    if trimmed
-        .chars()
-        .any(|c| c.is_control() || c.is_whitespace())
-    {
-        bail!("Refusing captive portal URL containing control characters or whitespace");
-    }
-    Ok(trimmed)
+/// Reuses `nexum_netd::ipc::sanitize_captive_portal_url` (blocks non-HTTP(S), `@` userinfo,
+/// loopback, link-local, Tailscale, and obfuscated numeric IPs).
+pub fn validate_portal_url(url: &str) -> Result<String> {
+    sanitize_captive_portal_url(url)
+        .ok_or_else(|| anyhow::anyhow!("Refusing unsafe or malformed RFC 8910 captive portal URL"))
 }
 
 /// One-click Captive Portal login helper: validates the RFC 8910 URL, enables time-bounded
-/// `nexum-dnsd` captive portal mode, and opens the login page via `xdg-open` (zero shell).
+/// `nexum-dnsd` captive portal mode, and opens the login page via `/usr/bin/xdg-open` (zero shell).
 pub fn open_captive_portal(url: &str, secs: u64) -> Result<DnsDaemonStatus> {
     let clean = validate_portal_url(url)?;
     let st = send_dnsd_request(&DnsControlRequest::EnableCaptivePortal { secs })?;
-    Command::new("xdg-open")
-        .arg(clean)
+    Command::new("/usr/bin/xdg-open")
+        .arg(&clean)
         .spawn()
-        .with_context(|| format!("Enabled captive DNS mode, but failed launching xdg-open for {clean}"))?;
+        .with_context(|| {
+            format!(
+                "Enabled captive DNS mode, but failed launching /usr/bin/xdg-open for {}",
+                sanitize_display(&clean, 128)
+            )
+        })?;
     Ok(st)
 }
 
@@ -330,6 +370,10 @@ mod tests {
         assert!(validate_portal_url("javascript:alert(1)").is_err());
         assert!(validate_portal_url("https://portal.example/a\nb").is_err());
         assert!(validate_portal_url("https://portal.example/a b").is_err());
+        assert!(validate_portal_url("http://127.0.0.1:631/admin").is_err());
+        assert!(validate_portal_url("http://100.64.0.1/").is_err());
+        assert!(validate_portal_url("https://hotel.com@127.0.0.1/").is_err());
+        assert!(validate_portal_url("http://2130706433/").is_err());
         assert!(validate_portal_url("").is_err());
     }
 }

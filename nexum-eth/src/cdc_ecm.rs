@@ -73,8 +73,8 @@ pub fn parse_ecm_mac_string(s: &str) -> Result<[u8; 6]> {
         .chars()
         .filter(|c| *c != ':' && *c != '-')
         .collect();
-    if clean.len() != 12 {
-        bail!("Expected 12 hex digits in CDC-ECM MAC string, got '{}'", s);
+    if !clean.is_ascii() || clean.len() != 12 {
+        bail!("Expected 12 ASCII hex digits in CDC-ECM MAC string");
     }
     let mut mac = [0u8; 6];
     for i in 0..6 {
@@ -161,6 +161,7 @@ mod tests {
         assert_eq!(format_mac(mac), "00:e0:4c:33:69:b8");
         assert!(parse_ecm_mac_string("01005E000001").is_err(), "multicast MAC rejected");
         assert!(parse_ecm_mac_string("000000000000").is_err(), "all-zero MAC rejected");
+        assert!(parse_ecm_mac_string("éééééé").is_err(), "multi-byte UTF-8 12-byte MAC must not panic");
 
         // NETWORK_CONNECTION = 1 (link up)
         assert_eq!(

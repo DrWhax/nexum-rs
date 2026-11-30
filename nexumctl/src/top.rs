@@ -13,7 +13,7 @@ use crossterm::terminal::{
 use nexum_bt::control::{ControlRequest, DaemonStatus};
 use nexum_dnsd::control::{DnsControlRequest, DnsDaemonStatus};
 use nexum_eth::control::{EthControlRequest, EthDaemonStatus};
-use nexum_netd::ipc::{NetControlRequest, NetDaemonStatus};
+use nexum_netd::ipc::{NetControlRequest, NetDaemonStatus, sanitize_display};
 use nexum_wifi::control::{WifiControlRequest, WifiDaemonStatus};
 use ratatui::backend::{CrosstermBackend, TestBackend};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -23,7 +23,7 @@ use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Sparkline, Table, W
 use ratatui::{Frame, Terminal};
 use serde::Deserialize;
 use std::collections::VecDeque;
-use std::io;
+use std::io::{self, Read};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,27 @@ use crate::{bt_call, dns_call, eth_call, net_call, wifi_call};
 
 const HISTORY_LEN: usize = 48;
 const BLE_STATUS_PATH: &str = "/run/nexum-ble/status.json";
+const MAX_STATUS_FILE_BYTES: u64 = 65_536;
+
+fn read_bounded_status_file(path: &str) -> Option<String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_STATUS_FILE_BYTES {
+        return None;
+    }
+    let mut buf = String::new();
+    file.take(MAX_STATUS_FILE_BYTES + 1)
+        .read_to_string(&mut buf)
+        .ok()?;
+    (buf.len() as u64 <= MAX_STATUS_FILE_BYTES).then_some(buf)
+}
 
 #[derive(Debug, Clone, Default)]
 struct NtsSummary {
@@ -77,8 +98,7 @@ impl TopState {
         self.wifi = wifi_call(&WifiControlRequest::Status).ok();
         self.eth = eth_call(&EthControlRequest::Status).ok();
         self.bt = bt_call(&ControlRequest::Status).ok();
-        self.ble_travel = std::fs::read_to_string(BLE_STATUS_PATH)
-            .ok()
+        self.ble_travel = read_bounded_status_file(BLE_STATUS_PATH)
             .and_then(|s| serde_json::from_str(&s).ok());
         self.net = net_call(&NetControlRequest::Status).ok();
         self.dns = dns_call(&DnsControlRequest::Status).ok();
@@ -148,7 +168,7 @@ fn parse_nts_status_text(txt: &str) -> NtsSummary {
 }
 
 fn query_nts_status() -> NtsSummary {
-    let Ok(output) = Command::new("ntp-ctl").arg("status").output() else {
+    let Ok(output) = Command::new("/usr/bin/ntp-ctl").arg("status").output() else {
         return NtsSummary::default();
     };
     if !output.status.success() {
@@ -373,7 +393,7 @@ fn draw_wifi_pane(f: &mut Frame, area: Rect, state: &TopState) {
             ),
             Span::raw(format!(
                 "  {}  ch {} ({})  {} dBm",
-                w.ssid.as_deref().unwrap_or("-"),
+                sanitize_display(w.ssid.as_deref().unwrap_or("-"), 32),
                 w.channel.unwrap_or(0),
                 w.band.as_deref().unwrap_or("-"),
                 w.rssi_dbm.unwrap_or(0),
@@ -500,7 +520,7 @@ fn draw_eth_bt_pane(f: &mut Frame, area: Rect, state: &TopState) {
             )),
             Line::from(format!(
                 "Firmware: {}  Enforced: {}",
-                b.firmware,
+                sanitize_display(&b.firmware, 32),
                 if b.allowlist_enforced { "STRICT" } else { "OPEN" }
             )),
         ]
@@ -517,11 +537,14 @@ fn draw_eth_bt_pane(f: &mut Frame, area: Rect, state: &TopState) {
                     "TRAVEL MODE",
                     Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
                 ),
-                Span::raw(format!("  {conn_count}/{dev_count} connected ({})", ble.state)),
+                Span::raw(format!(
+                    "  {conn_count}/{dev_count} connected ({})",
+                    sanitize_display(&ble.state, 24)
+                )),
             ]),
             Line::from(format!(
                 "Devices: {}  Mouse-only: {}  HID reports: {}",
-                ble.device_name,
+                sanitize_display(&ble.device_name, 36),
                 if ble.mouse_only { "ALL" } else { "MIXED" },
                 ble.reports_forwarded
             )),
@@ -579,7 +602,7 @@ fn draw_net_pane(f: &mut Frame, area: Rect, state: &TopState) {
                 iface.ipv6_addrs.join(", ")
             };
             if let Some(portal) = &iface.captive_portal_url {
-                v6.push_str(&format!("  [CAPTIVE: {portal}]"));
+                v6.push_str(&format!("  [CAPTIVE: {}]", sanitize_display(portal, 96)));
             }
             Row::new([
                 Cell::from(iface.name.clone()),
@@ -667,7 +690,7 @@ fn draw_dns_pane(f: &mut Frame, area: Rect, state: &TopState) {
             "Upstreams: {} DoT / {} DoH   Split-DNS: {}   Active LAN: {}",
             d.dot_upstreams.len(),
             d.doh_upstreams.len(),
-            d.split_dns_domains.join(", "),
+            sanitize_display(&d.split_dns_domains.join(", "), 80),
             d.active_lan_iface.as_deref().unwrap_or("none")
         )),
     ];

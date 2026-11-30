@@ -16,7 +16,10 @@ use nexum_eth::control::{
     DEFAULT_ETH_CONTROL_SOCKET, EthControlRequest, EthControlResponse, EthDaemonStatus,
 };
 use nexum_netd::config::DEFAULT_NET_CONTROL_SOCKET;
-use nexum_netd::ipc::{NetControlRequest, NetControlResponse, NetDaemonStatus};
+use nexum_netd::ipc::{
+    NetControlRequest, NetControlResponse, NetDaemonStatus, sanitize_captive_portal_url,
+    sanitize_display,
+};
 use nexum_wifi::control::{
     DEFAULT_WIFI_CONTROL_SOCKET, WifiControlRequest, WifiControlResponse, WifiDaemonStatus,
 };
@@ -197,11 +200,15 @@ fn ipc_call<Req: Serialize, Resp: DeserializeOwned>(sock: &str, req: &Req) -> Re
     }
     write_res?;
 
-    let mut reader = BufReader::new(stream).take(65_536);
+    let mut reader = BufReader::new(stream).take(262_144);
     let mut line = String::new();
     reader.read_line(&mut line)?;
-    serde_json::from_str(line.trim())
-        .with_context(|| format!("Invalid response from {sock}: '{}'", line.trim()))
+    serde_json::from_str(line.trim()).with_context(|| {
+        format!(
+            "Invalid response from {sock}: '{}'",
+            sanitize_display(line.trim(), 120)
+        )
+    })
 }
 
 fn wifi_call(req: &WifiControlRequest) -> Result<WifiDaemonStatus> {
@@ -241,13 +248,17 @@ fn bt_call(req: &ControlRequest) -> Result<DaemonStatus> {
 }
 
 fn run_systemctl(args: &[&str]) -> Result<()> {
-    let out = Command::new("systemctl")
+    let out = Command::new("/usr/bin/systemctl")
         .args(args)
         .output()
-        .with_context(|| format!("Failed executing systemctl {:?}", args))?;
+        .with_context(|| format!("Failed executing /usr/bin/systemctl {:?}", args))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        bail!("systemctl {} failed: {stderr}", args.join(" "));
+        bail!(
+            "systemctl {} failed: {}",
+            args.join(" "),
+            sanitize_display(&stderr, 160)
+        );
     }
     Ok(())
 }
@@ -257,7 +268,7 @@ fn print_wifi(w: &WifiDaemonStatus) {
     if w.connected {
         println!(
             "Wi-Fi (VFIO): CONNECTED  ssid={}  bssid={}  ch={} ({})  rssi={} dBm  sec={}  mac={}{mac_tag}",
-            w.ssid.as_deref().unwrap_or("?"),
+            sanitize_display(w.ssid.as_deref().unwrap_or("?"), 64),
             w.bssid.as_deref().unwrap_or("?"),
             w.channel.unwrap_or(0),
             w.band.as_deref().unwrap_or("?"),
@@ -267,14 +278,21 @@ fn print_wifi(w: &WifiDaemonStatus) {
         );
         if let Some(phy) = &w.phy_mode {
             println!(
-                "              phy={phy}  rx_ba={}  rx={:.2} Mbps  tx={:.2} Mbps  up={}s",
-                w.rx_ba_active, w.rx_mbps, w.tx_mbps, w.uptime_secs
+                "              phy={}  rx_ba={}  rx={:.2} Mbps  tx={:.2} Mbps  up={}s",
+                sanitize_display(phy, 32),
+                w.rx_ba_active,
+                w.rx_mbps,
+                w.tx_mbps,
+                w.uptime_secs
             );
         }
     } else {
         println!(
             "Wi-Fi (VFIO): {}  tap={}  mac={}{mac_tag}  iommu_group={}",
-            w.state, w.tap_iface, w.mac_addr, w.iommu_group
+            sanitize_display(&w.state, 48),
+            w.tap_iface,
+            w.mac_addr,
+            w.iommu_group
         );
     }
 }
@@ -325,7 +343,7 @@ fn print_net(n: &NetDaemonStatus) {
         let portal = iface
             .captive_portal_url
             .as_deref()
-            .map(|u| format!("  captive_portal={u}"))
+            .map(|u| format!("  captive_portal={}", sanitize_display(u, 128)))
             .unwrap_or_default();
         println!(
             "              {:<10} carrier={}  profile={}  metric={}  v4={}  v6={}{portal}",
@@ -371,8 +389,8 @@ fn print_bt(b: &DaemonStatus) {
     println!(
         "Bluetooth:    hci{}  usb={}  fw={}  pairing={pairing}  allowlist={}  blocked={}",
         b.hci_id,
-        b.usb_port,
-        b.firmware,
+        sanitize_display(&b.usb_port, 24),
+        sanitize_display(&b.firmware, 48),
         b.allowlist.len(),
         b.stats.dropped_unallowlisted + b.stats.dropped_a2mp
     );
@@ -463,7 +481,12 @@ fn main() -> Result<()> {
                         let star = if ap.saved { "*" } else { " " };
                         println!(
                             "  {star} {:<32}  {}  {:>4} dBm  {:>4} CH {:<3}  {}",
-                            ap.ssid, ap.bssid, ap.rssi_dbm, band, ap.channel, ap.security
+                            sanitize_display(&ap.ssid, 32),
+                            ap.bssid,
+                            ap.rssi_dbm,
+                            band,
+                            ap.channel,
+                            sanitize_display(&ap.security, 24)
                         );
                     }
                 }
@@ -579,15 +602,12 @@ fn main() -> Result<()> {
                         }
                         return Ok(());
                     };
-                    let clean_url = url.trim();
-                    if !(clean_url.starts_with("https://") || clean_url.starts_with("http://"))
-                        || clean_url.chars().any(|c| c.is_control() || c.is_whitespace())
-                    {
-                        bail!("Refusing invalid captive portal URL '{clean_url}'");
-                    }
+                    let Some(clean_url) = sanitize_captive_portal_url(&url) else {
+                        bail!("Refusing unsafe or malformed RFC 8910 captive portal URL");
+                    };
                     let dns_st = dns_call(&DnsControlRequest::EnableCaptivePortal { secs })?;
                     if !no_open {
-                        let _ = Command::new("xdg-open").arg(clean_url).spawn();
+                        let _ = Command::new("/usr/bin/xdg-open").arg(&clean_url).spawn();
                     }
                     if cli.json {
                         println!(
@@ -600,7 +620,11 @@ fn main() -> Result<()> {
                             }))?
                         );
                     } else {
-                        println!("Captive portal on {iface}: {clean_url}");
+                        println!(
+                            "Captive portal on {}: {}",
+                            sanitize_display(&iface, 24),
+                            sanitize_display(&clean_url, 160)
+                        );
                         println!(
                             "Enabled temporary captive DNS for {secs}s{}.",
                             if no_open { "" } else { " and launched browser via xdg-open" }

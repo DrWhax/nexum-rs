@@ -2,30 +2,20 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use nexum_dnsd::config::{DEFAULT_DNS_CONFIG_PATH, DnsConfig};
 use nexum_dnsd::control::{bind_control_socket, spawn_control_server};
-use nexum_dnsd::resolver::{DnsEngine, parse_blocklist_str, serve_tcp, serve_udp};
+use nexum_dnsd::resolver::{DnsEngine, load_blocklist_file, serve_tcp, serve_udp};
 use nexum_dnsd::sandbox::{
     SeccompProfile, apply_landlock, apply_seccomp, harden_process_dumpable,
 };
 use std::collections::HashSet;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::os::fd::FromRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, UdpSocket};
 use tracing::{info, warn};
 
-const PROTECTED_INFRA_DOMAINS: &[&str] = &[
-    "dns.quad9.net.",
-    "cloudflare-dns.com.",
-    "time.cloudflare.com.",
-    "nts.netnod.se.",
-    "ntppool1.time.nl.",
-    "ptbtime1.ptb.de.",
-    "github.com.",
-    "raw.githubusercontent.com.",
-    "archlinux.org.",
-    "tailscale.com.",
-];
+const DEFAULT_MAX_VALIDATED_ENTRIES: usize = 200_000;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -49,6 +39,10 @@ struct Args {
     #[arg(long, default_value_t = 100)]
     min_entries: usize,
 
+    /// Maximum valid domain count accepted by --validate-blocklist (guards against memory exhaustion)
+    #[arg(long, default_value_t = DEFAULT_MAX_VALIDATED_ENTRIES)]
+    max_entries: usize,
+
     /// Skip Landlock/Seccomp (only for debugging; never use in production)
     #[arg(long)]
     no_sandbox: bool,
@@ -58,52 +52,105 @@ struct Args {
     verbose: u8,
 }
 
-fn run_validate_blocklist(input: &Path, output: Option<&Path>, min_entries: usize) -> Result<()> {
-    let raw = std::fs::read_to_string(input)
-        .with_context(|| format!("Failed reading blocklist input {}", input.display()))?;
-    let mut set = HashSet::new();
-    parse_blocklist_str(&raw, &mut set);
-    for protected in PROTECTED_INFRA_DOMAINS {
-        set.remove(*protected);
+fn create_unique_temp_file(out_path: &Path) -> Result<(PathBuf, std::fs::File)> {
+    let parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base_name = out_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("blocklist");
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+
+    for attempt in 0u32..32 {
+        let candidate = parent.join(format!(".{base_name}.tmp.{pid}.{nanos}.{attempt}"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o644).custom_flags(libc::O_NOFOLLOW);
+        }
+        match opts.open(&candidate) {
+            Ok(f) => return Ok((candidate, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("Failed creating temp blocklist {}", candidate.display())
+                });
+            }
+        }
     }
+    bail!("Exhausted unique temp file attempts next to {}", out_path.display());
+}
+
+fn run_validate_blocklist(
+    input: &Path,
+    output: Option<&Path>,
+    min_entries: usize,
+    max_entries: usize,
+) -> Result<()> {
+    let mut set = HashSet::new();
+    load_blocklist_file(input, &mut set, max_entries)
+        .with_context(|| format!("Failed reading blocklist input {}", input.display()))?;
     if set.len() < min_entries {
         bail!(
             "Sanitized blocklist has only {} valid domains (minimum required: {min_entries}); aborting update",
             set.len()
         );
     }
-    let mut sorted: Vec<String> = set
-        .into_iter()
-        .map(|d| d.trim_end_matches('.').to_string())
-        .collect();
+    let mut sorted: Vec<String> = Vec::with_capacity(set.len());
+    for mut dom in set {
+        while dom.ends_with('.') {
+            dom.pop();
+        }
+        sorted.push(dom);
+    }
     sorted.sort_unstable();
 
     if let Some(out_path) = output {
-        let tmp_path = out_path.with_extension(format!("tmp.{}", std::process::id()));
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o644).custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut f = opts
-            .open(&tmp_path)
-            .with_context(|| format!("Failed creating temp blocklist {}", tmp_path.display()))?;
-        writeln!(f, "# Sanitized by nexum-dnsd --validate-blocklist ({} domains)", sorted.len())?;
-        for dom in &sorted {
-            writeln!(f, "{dom}")?;
-        }
-        f.sync_all()?;
+        let (tmp_path, f) = create_unique_temp_file(out_path)?;
+        let write_result: Result<()> = (|| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                // fchmod on the open FD: overrides process umask without any path race
+                f.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+            }
+            let mut writer = BufWriter::new(&f);
+            writeln!(
+                writer,
+                "# Sanitized by nexum-dnsd --validate-blocklist ({} domains)",
+                sorted.len()
+            )?;
+            for dom in &sorted {
+                writeln!(writer, "{dom}")?;
+            }
+            writer.flush()?;
+            f.sync_all()?;
+            Ok(())
+        })();
         drop(f);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o644));
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
         }
-        std::fs::rename(&tmp_path, out_path).with_context(|| {
-            format!("Failed atomically swapping blocklist {}", out_path.display())
-        })?;
+        if let Err(e) = std::fs::rename(&tmp_path, out_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e).with_context(|| {
+                format!("Failed atomically swapping blocklist {}", out_path.display())
+            });
+        }
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty())
+            && let Ok(dir) = std::fs::File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
         println!("Wrote {} validated domains to {}", sorted.len(), out_path.display());
     } else {
         println!("Validated {} domains from {}", sorted.len(), input.display());
@@ -167,7 +214,12 @@ fn main() -> Result<()> {
     let args = Args::parse();
 
     if let Some(input) = &args.validate_blocklist {
-        return run_validate_blocklist(input, args.write_sanitized.as_deref(), args.min_entries);
+        return run_validate_blocklist(
+            input,
+            args.write_sanitized.as_deref(),
+            args.min_entries,
+            args.max_entries,
+        );
     }
 
     let default_level = match args.verbose {

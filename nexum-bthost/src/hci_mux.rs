@@ -18,10 +18,10 @@
 //!   bounded/non-blocking dispatch so neither subsystem can AB-BA deadlock `HciMux`.
 
 use crate::hci_bredr::{
-    EVT_CMD_COMPLETE, EVT_CMD_STATUS, EVT_DISCONN_COMPLETE, EVT_ENCRYPTION_CHANGE,
-    EVT_ENCRYPTION_CHANGE_V2, EVT_ENCRYPTION_KEY_REFRESH_COMPLETE, EVT_HARDWARE_ERROR,
-    EVT_LINK_KEY_NOTIFICATION, EVT_NUM_COMPLETED_PACKETS, OP_HOST_BUFFER_SIZE, OP_RESET,
-    OP_SET_EVENT_MASK, OP_SET_EVENT_MASK_PAGE_2,
+    EVT_CMD_COMPLETE, EVT_CMD_STATUS, EVT_CONN_COMPLETE, EVT_DISCONN_COMPLETE,
+    EVT_ENCRYPTION_CHANGE, EVT_ENCRYPTION_CHANGE_V2, EVT_ENCRYPTION_KEY_REFRESH_COMPLETE,
+    EVT_HARDWARE_ERROR, EVT_LINK_KEY_NOTIFICATION, EVT_NUM_COMPLETED_PACKETS, OP_HOST_BUFFER_SIZE,
+    OP_RESET, OP_SET_EVENT_MASK, OP_SET_EVENT_MASK_PAGE_2,
 };
 use bt_hci::transport::{PacketKind, PacketToController, PacketToHost, Transport};
 use bt_hci::{FromHciBytesError, ReadHciError};
@@ -49,12 +49,22 @@ pub const DUAL_MODE_EVENT_MASK: u64 = 0x3fff_ffff_ffff_ffff;
 const EVENT_MASK_PAGE2_ENCRYPTION_CHANGE_V2_BIT: u64 = 1u64 << 25;
 
 const CMD_TIMEOUT: Duration = Duration::from_secs(3);
+const STALE_OWNER_TTL: Duration = Duration::from_secs(15);
+const MAX_STALE_OPCODE_KEYS: usize = 32;
 const DISPATCH_SEND_TIMEOUT: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CmdOwner {
     Classic,
     Ble,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaleAction {
+    /// Route delayed completion to the original owner (Classic).
+    Route(CmdOwner),
+    /// Discard delayed completion because the owner (BLE) already received synthetic HardwareFailure!
+    Discard,
 }
 
 struct OutboundCmd {
@@ -81,7 +91,7 @@ pub enum PreparedCommand {
     },
     /// Synthesize an immediate HCI event back to the caller without touching USB.
     Synthesize { owner: CmdOwner, event: Vec<u8> },
-    /// Drop malformed (< 3-byte) command.
+    /// Drop malformed command.
     Drop,
 }
 
@@ -111,7 +121,7 @@ pub fn synth_cmd_status_hw_failure(opcode: u16) -> Vec<u8> {
 pub struct HciMuxState {
     pub le_handles: HashSet<u16>,
     pub in_flight: Option<(u16, CmdOwner, Instant)>,
-    pub stale_owners: HashMap<u16, VecDeque<CmdOwner>>,
+    pub stale_owners: HashMap<u16, VecDeque<(StaleAction, Instant)>>,
     pub cmd_queue: VecDeque<(CmdOwner, Zeroizing<Vec<u8>>)>,
 }
 
@@ -122,7 +132,7 @@ impl HciMuxState {
 
     /// Rewrite or intercept an HCI command before sending to the controller.
     pub fn prepare_command(owner: CmdOwner, mut bytes: Zeroizing<Vec<u8>>) -> PreparedCommand {
-        if bytes.len() < 3 {
+        if bytes.len() < 3 || bytes.len() != 3 + bytes[2] as usize {
             return PreparedCommand::Drop;
         }
         let opcode = u16::from_le_bytes([bytes[0], bytes[1]]);
@@ -136,8 +146,18 @@ impl HciMuxState {
             };
         }
 
-        // Merge `HCI_Set_Event_Mask` with DUAL_MODE_EVENT_MASK so neither stack blinds the other!
-        if opcode == OP_SET_EVENT_MASK && bytes.len() == 11 && bytes[2] == 8 {
+        // Merge `HCI_Set_Event_Mask` with DUAL_MODE_EVENT_MASK (fail closed on malformed length!).
+        if opcode == OP_SET_EVENT_MASK {
+            if bytes.len() != 11 || bytes[2] != 8 {
+                return if owner == CmdOwner::Ble {
+                    PreparedCommand::Synthesize {
+                        owner,
+                        event: synth_cmd_status_hw_failure(opcode),
+                    }
+                } else {
+                    PreparedCommand::Drop
+                };
+            }
             let req_mask = u64::from_le_bytes([
                 bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10],
             ]);
@@ -145,9 +165,18 @@ impl HciMuxState {
             bytes[3..11].copy_from_slice(&merged.to_le_bytes());
         }
 
-        // Clear bit 25 (`EncryptionChangeV2`) in `HCI_Set_Event_Mask_Page_2` so the controller
-        // continues emitting `EVT_ENCRYPTION_CHANGE (0x08)` for BOTH BR/EDR and BLE!
-        if opcode == OP_SET_EVENT_MASK_PAGE_2 && bytes.len() == 11 && bytes[2] == 8 {
+        // Clear bit 25 (`EncryptionChangeV2`) in `HCI_Set_Event_Mask_Page_2` (fail closed on malformed length!).
+        if opcode == OP_SET_EVENT_MASK_PAGE_2 {
+            if bytes.len() != 11 || bytes[2] != 8 {
+                return if owner == CmdOwner::Ble {
+                    PreparedCommand::Synthesize {
+                        owner,
+                        event: synth_cmd_status_hw_failure(opcode),
+                    }
+                } else {
+                    PreparedCommand::Drop
+                };
+            }
             let req_mask = u64::from_le_bytes([
                 bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10],
             ]);
@@ -158,29 +187,45 @@ impl HciMuxState {
         PreparedCommand::Forward { opcode, bytes }
     }
 
-    fn take_cmd_owner(&mut self, opcode: u16) -> CmdOwner {
-        if let Some((in_op, owner, _)) = self.in_flight
-            && in_op == opcode
-        {
-            self.in_flight = None;
-            return owner;
-        }
+    fn prune_stale_owners(&mut self, now: Instant) {
+        self.stale_owners.retain(|_, q| {
+            while let Some(&(_, ts)) = q.front() {
+                if now.saturating_duration_since(ts) >= STALE_OWNER_TTL {
+                    q.pop_front();
+                } else {
+                    break;
+                }
+            }
+            !q.is_empty()
+        });
+    }
+
+    fn resolve_cmd_action(&mut self, opcode: u16, now: Instant) -> StaleAction {
+        self.prune_stale_owners(now);
+        // Check stale completions FIRST in FIFO order so a delayed response to a timed-out
+        // command never steals a newer `in_flight` command of the same opcode!
         if let Some(q) = self.stale_owners.get_mut(&opcode)
-            && let Some(owner) = q.pop_front()
+            && let Some((action, _)) = q.pop_front()
         {
             if q.is_empty() {
                 self.stale_owners.remove(&opcode);
             }
-            return owner;
+            return action;
+        }
+        if let Some((in_op, owner, _)) = self.in_flight
+            && in_op == opcode
+        {
+            self.in_flight = None;
+            return StaleAction::Route(owner);
         }
         // Unsolicited / init-time CommandComplete defaults to Classic
-        CmdOwner::Classic
+        StaleAction::Route(CmdOwner::Classic)
     }
 
-    /// If an in-flight command timed out (> 3s), move its owner to `stale_owners` so the next
-    /// queued command can proceed, returning `Some((opcode, owner))` so a synthetic error status
-    /// can unblock `bt-hci::ExternalController` when `owner == CmdOwner::Ble`.
+    /// If an in-flight command timed out (> 3s), move it to `stale_owners` (using `Discard` for
+    /// BLE since we immediately synthesize `HardwareFailure` to unblock `ExternalController`).
     pub fn expire_in_flight_if_stale(&mut self, now: Instant) -> Option<(u16, CmdOwner)> {
+        self.prune_stale_owners(now);
         if let Some((op, owner, ts)) = self.in_flight
             && now.saturating_duration_since(ts) >= CMD_TIMEOUT
         {
@@ -190,9 +235,16 @@ impl HciMuxState {
                 "HCI command timed out waiting for CommandComplete/Status"
             );
             self.in_flight = None;
-            let q = self.stale_owners.entry(op).or_default();
-            if q.len() < 8 {
-                q.push_back(owner);
+            let action = match owner {
+                CmdOwner::Ble => StaleAction::Discard,
+                CmdOwner::Classic => StaleAction::Route(CmdOwner::Classic),
+            };
+            if self.stale_owners.contains_key(&op) || self.stale_owners.len() < MAX_STALE_OPCODE_KEYS
+            {
+                let q = self.stale_owners.entry(op).or_default();
+                if q.len() < 8 {
+                    q.push_back((action, now));
+                }
             }
             return Some((op, owner));
         }
@@ -227,14 +279,19 @@ impl HciMuxState {
         match code {
             EVT_CMD_COMPLETE if plen >= 3 => {
                 let opcode = u16::from_le_bytes([evt[3], evt[4]]);
-                match self.take_cmd_owner(opcode) {
-                    CmdOwner::Ble => RoutedEvents {
+                match self.resolve_cmd_action(opcode, Instant::now()) {
+                    StaleAction::Route(CmdOwner::Ble) => RoutedEvents {
                         classic: None,
                         ble: Some(evt),
                         ble_disposable: false,
                     },
-                    CmdOwner::Classic => RoutedEvents {
+                    StaleAction::Route(CmdOwner::Classic) => RoutedEvents {
                         classic: Some(evt),
+                        ble: None,
+                        ble_disposable: false,
+                    },
+                    StaleAction::Discard => RoutedEvents {
+                        classic: None,
                         ble: None,
                         ble_disposable: false,
                     },
@@ -242,22 +299,40 @@ impl HciMuxState {
             }
             EVT_CMD_STATUS if plen >= 4 => {
                 let opcode = u16::from_le_bytes([evt[4], evt[5]]);
-                match self.take_cmd_owner(opcode) {
-                    CmdOwner::Ble => RoutedEvents {
+                match self.resolve_cmd_action(opcode, Instant::now()) {
+                    StaleAction::Route(CmdOwner::Ble) => RoutedEvents {
                         classic: None,
                         ble: Some(evt),
                         ble_disposable: false,
                     },
-                    CmdOwner::Classic => RoutedEvents {
+                    StaleAction::Route(CmdOwner::Classic) => RoutedEvents {
                         classic: Some(evt),
+                        ble: None,
+                        ble_disposable: false,
+                    },
+                    StaleAction::Discard => RoutedEvents {
+                        classic: None,
                         ble: None,
                         ble_disposable: false,
                     },
                 }
             }
+            EVT_CONN_COMPLETE if plen >= 3 => {
+                // Evict any stale LE handle on a fresh BR/EDR Connection_Complete(status=0).
+                if evt[2] == 0 {
+                    let handle = u16::from_le_bytes([evt[3], evt[4]]) & 0x0fff;
+                    self.le_handles.remove(&handle);
+                }
+                RoutedEvents {
+                    classic: Some(evt),
+                    ble: None,
+                    ble_disposable: false,
+                }
+            }
             EVT_HARDWARE_ERROR => {
                 let hw_code = evt.get(2).copied().unwrap_or(0);
-                warn!(hw_code = format_args!("0x{hw_code:02x}"), "HCI Hardware_Error event from controller");
+                warn!(hw_code = format_args!("0x{hw_code:02x}"), "HCI Hardware_Error event from controller; clearing tracked LE handles");
+                self.le_handles.clear();
                 RoutedEvents {
                     classic: Some(evt.clone()),
                     ble: Some(evt),
@@ -566,25 +641,47 @@ impl Transport for BleMuxTransport {
     }
 }
 
+/// Drop-guard that zeroizes `EVT_LINK_KEY_NOTIFICATION` if a send times out, closes, or is aborted.
+struct SensitiveEventGuard(Option<Vec<u8>>);
+
+impl SensitiveEventGuard {
+    fn take(mut self) -> Vec<u8> {
+        self.0.take().unwrap_or_default()
+    }
+}
+
+impl Drop for SensitiveEventGuard {
+    fn drop(&mut self) {
+        if let Some(mut buf) = self.0.take()
+            && buf.first() == Some(&EVT_LINK_KEY_NOTIFICATION)
+        {
+            buf.zeroize();
+        }
+    }
+}
+
 async fn send_bounded(tx: &mpsc::Sender<Vec<u8>>, payload: Vec<u8>, label: &str) {
-    match tx.try_send(payload) {
-        Ok(()) => {}
-        Err(mpsc::error::TrySendError::Full(p)) => {
-            if let Ok(res) = tokio::time::timeout(DISPATCH_SEND_TIMEOUT, tx.send(p)).await {
-                if let Err(e) = res {
-                    let mut dropped = e.0;
-                    if dropped.first() == Some(&EVT_LINK_KEY_NOTIFICATION) {
-                        dropped.zeroize();
-                    }
+    let guard = SensitiveEventGuard(Some(payload));
+    match tx.try_reserve() {
+        Ok(permit) => {
+            permit.send(guard.take());
+        }
+        Err(mpsc::error::TrySendError::Full(())) => {
+            match tokio::time::timeout(DISPATCH_SEND_TIMEOUT, tx.reserve()).await {
+                Ok(Ok(permit)) => {
+                    permit.send(guard.take());
                 }
-            } else {
-                warn!(channel = label, "HciMux consumer stalled; dropped packet to prevent AB-BA deadlock");
+                Ok(Err(_)) => {
+                    // Channel closed; `guard` drop zeroizes if EVT_LINK_KEY_NOTIFICATION
+                }
+                Err(_) => {
+                    warn!(channel = label, "HciMux consumer stalled; dropped packet to prevent AB-BA deadlock");
+                    // `guard` drop zeroizes if EVT_LINK_KEY_NOTIFICATION
+                }
             }
         }
-        Err(mpsc::error::TrySendError::Closed(mut p)) => {
-            if p.first() == Some(&EVT_LINK_KEY_NOTIFICATION) {
-                p.zeroize();
-            }
+        Err(mpsc::error::TrySendError::Closed(())) => {
+            // `guard` drop zeroizes if EVT_LINK_KEY_NOTIFICATION
         }
     }
 }
@@ -881,13 +978,7 @@ mod tests {
         let r_enc2_cl = st.route_event(enc2_cl);
         assert!(r_enc2_cl.classic.is_some() && r_enc2_cl.ble.is_none());
 
-        // 8. HardwareError (0x10) broadcasts to BOTH Classic and BLE!
-        let hw_err = vec![EVT_HARDWARE_ERROR, 1, 0x42];
-        let r_hw = st.route_event(hw_err.clone());
-        assert_eq!(r_hw.classic, Some(hw_err.clone()));
-        assert_eq!(r_hw.ble, Some(hw_err));
-
-        // 9. Mixed NumberOfCompletedPackets splits cleanly!
+        // 8. Mixed NumberOfCompletedPackets splits cleanly!
         let nocp = vec![
             EVT_NUM_COMPLETED_PACKETS,
             9,
@@ -911,22 +1002,37 @@ mod tests {
             Some(vec![EVT_NUM_COMPLETED_PACKETS, 5, 1, 0x40, 0x00, 0x01, 0x00])
         );
 
-        // 10. DisconnectionComplete(status=0, handle=0x0040) routes to BLE and releases handle!
+        // 9. DisconnectionComplete(status=0, handle=0x0040) routes to BLE and releases handle!
         let disc_le = vec![EVT_DISCONN_COMPLETE, 4, 0x00, 0x40, 0x00, 0x13];
         let r_disc = st.route_event(disc_le);
         assert!(r_disc.ble.is_some() && r_disc.classic.is_none());
         assert!(!st.le_handles.contains(&0x0040));
 
-        // 11. Stale in-flight BLE command expiry returns opcode & owner for synthetic CmdStatus!
+        // 10. HardwareError (0x10) broadcasts to BOTH Classic & BLE and clears stale LE handles!
+        let hw_err = vec![EVT_HARDWARE_ERROR, 1, 0x42];
+        let r_hw = st.route_event(hw_err.clone());
+        assert_eq!(r_hw.classic, Some(hw_err.clone()));
+        assert_eq!(r_hw.ble, Some(hw_err));
+        assert!(st.le_handles.is_empty());
+
+        // 11. Stale in-flight BLE command expiry discards delayed real completion (never steals Classic)!
         let past = Instant::now() - Duration::from_secs(5);
-        st.in_flight = Some((0x200c, CmdOwner::Ble, past));
+        st.in_flight = Some((0x0406, CmdOwner::Ble, past));
         assert_eq!(
             st.expire_in_flight_if_stale(Instant::now()),
-            Some((0x200c, CmdOwner::Ble))
+            Some((0x0406, CmdOwner::Ble))
         );
-        assert_eq!(
-            synth_cmd_status_hw_failure(0x200c),
-            vec![EVT_CMD_STATUS, 0x04, 0x03, 0x01, 0x0c, 0x20]
-        );
+        st.in_flight = Some((0x0406, CmdOwner::Classic, Instant::now()));
+        let delayed_ble = vec![EVT_CMD_STATUS, 4, 0x00, 1, 0x06, 0x04];
+        let r_delayed = st.route_event(delayed_ble.clone());
+        assert!(r_delayed.classic.is_none() && r_delayed.ble.is_none()); // Discarded!
+        let real_classic = st.route_event(delayed_ble.clone());
+        assert_eq!(real_classic.classic, Some(delayed_ble)); // Classic receives its own!
+
+        // 12. Malformed-length Set_Event_Mask_Page_2 fails closed!
+        assert!(matches!(
+            HciMuxState::prepare_command(CmdOwner::Ble, Zeroizing::new(vec![0x63, 0x0c, 0x04, 1, 2, 3, 4])),
+            PreparedCommand::Synthesize { owner: CmdOwner::Ble, .. }
+        ));
     }
 }
