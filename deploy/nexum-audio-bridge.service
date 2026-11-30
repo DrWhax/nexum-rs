@@ -1,0 +1,22 @@
+[Unit]
+Description=PipeWire Audio Bridge for nexum-bthost (Unprivileged User Session)
+After=pipewire.service pipewire-pulse.service
+Wants=pipewire.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/nexum-audio-bridge --sink-name nexum-bt-sink --rate 48000
+Restart=always
+RestartSec=2
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+MemoryMax=64M
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,53 @@
+[Unit]
+Description=Zero-bluetooth.ko Pure-Rust Classic BR/EDR Audio & Voice Host (nexum-bthost)
+After=systemd-udev-settle.service
+Conflicts=bluetooth.service nexum-bt.service nexum-ble.service
+
+[Service]
+Type=simple
+User=nexum-bt
+Group=nexum-bt
+ExecStart=/usr/local/bin/nexum-bthost --usb-port 3-10 --control-uid 1000
+Restart=on-failure
+RestartSec=2
+
+RuntimeDirectory=nexum-bthost
+RuntimeDirectoryMode=0755
+StateDirectory=nexum-bthost
+StateDirectoryMode=0700
+UMask=0077
+LimitCORE=0
+
+# Zero Linux capabilities + strict systemd sandbox (+ in-process Landlock & SeccompProfile::BtHost!)
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+PrivateIPC=yes
+IPAddressDeny=any
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @module @raw-io @reboot @swap @clock @cpu-emulation @obsolete
+DevicePolicy=closed
+DeviceAllow=char-usb_device rw
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target

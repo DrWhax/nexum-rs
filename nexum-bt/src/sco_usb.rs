@@ -174,6 +174,7 @@ mod imp {
                 }
                 if rem > 0 && i < MAX_ISOC_FRAMES {
                     descs[i].length = rem as u32;
+                    rem = 0;
                     i += 1;
                 }
                 if rem > 0 {
@@ -285,6 +286,14 @@ mod imp {
                 .send(ScoCmd::SendSco(payload))
                 .await
                 .map_err(|_| anyhow::anyhow!("SCO ISO worker has exited"))
+        }
+
+        /// Non-blocking SCO TX send for single-threaded event loops (drops real-time frame on backpressure).
+        #[allow(dead_code)]
+        pub fn try_send_sco(&self, payload: Vec<u8>) -> Result<()> {
+            self.cmd_tx
+                .try_send(ScoCmd::SendSco(payload))
+                .map_err(|_| anyhow::anyhow!("SCO ISO TX queue full or worker exited"))
         }
 
         /// Deterministically discard & reap all in-flight URBs, reset Alt 0, and release Interface 1.
@@ -639,6 +648,19 @@ mod imp {
                 assert_eq!(u2.urb.iso_frame_desc[i].length, 0);
             }
             assert_eq!(u2.urb.iso_frame_desc[7].length, 63);
+
+            // Alt 2 CVSD (mtu = 17): non-MTU-multiple payloads (33B, 63B) must succeed cleanly!
+            let cvsd33 = PreparedUrb::new_out(vec![0u8; 33], 2, 17, &mut flow).unwrap();
+            assert_eq!(cvsd33.urb.number_of_packets, 2);
+            assert_eq!(cvsd33.urb.iso_frame_desc[0].length, 17);
+            assert_eq!(cvsd33.urb.iso_frame_desc[1].length, 16);
+
+            let cvsd63 = PreparedUrb::new_out(vec![0u8; 63], 2, 17, &mut flow).unwrap();
+            assert_eq!(cvsd63.urb.number_of_packets, 4);
+            assert_eq!(cvsd63.urb.iso_frame_desc[0].length, 17);
+            assert_eq!(cvsd63.urb.iso_frame_desc[1].length, 17);
+            assert_eq!(cvsd63.urb.iso_frame_desc[2].length, 17);
+            assert_eq!(cvsd63.urb.iso_frame_desc[3].length, 12);
         }
     }
 }
@@ -661,6 +683,11 @@ mod imp {
         }
 
         pub async fn send_sco(&self, _payload: Vec<u8>) -> Result<()> {
+            Ok(())
+        }
+
+        #[allow(dead_code)]
+        pub fn try_send_sco(&self, _payload: Vec<u8>) -> Result<()> {
             Ok(())
         }
 

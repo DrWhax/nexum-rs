@@ -7,8 +7,11 @@
 //! (`execve`, `execveat`, `fork`, `vfork`, `ptrace`, `mount`, `bpf`, `io_uring_setup`, etc.),
 //! allows only a tight per-profile syscall allowlist, and returns `EPERM` on any other unlisted call.
 
-use anyhow::{Result, bail};
+#[cfg(target_os = "linux")]
+use anyhow::bail;
+use anyhow::Result;
 use std::path::Path;
+#[cfg(target_os = "linux")]
 use tracing::{info, warn};
 
 /// Filesystem access right for Landlock path allowlisting.
@@ -41,6 +44,11 @@ pub enum SeccompProfile {
     /// Allows usbfs/vhci `ioctl`, Unix control socket, and atomic allowlist writes confined by
     /// Landlock to `/run/nexum-bt` & `/var/lib/nexum-bt`. Kills `execve`, `fork`, `ptrace`, etc.
     BtVhci,
+    /// `nexum-bthost` (zero-`bluetooth.ko` pure-Rust Classic BR/EDR host AFTER opening USB, SCO ISO,
+    /// pre-bound control/audio Unix sockets, and device store). Kills `chmod`/`fchmod`/`fchmodat`
+    /// (preventing Landlock permission-weakening bypass) and kills `socket`/`connect`/`bind`/`listen`
+    /// while permitting `accept`/`accept4` on pre-bound sockets and usbfs `ioctl`.
+    BtHost,
     /// `nexum-ble` (Travel Mode kernel-free BLE HID host after opening USB/uhid/firmware/bonds).
     /// Zero sockets allowed: kills `socket`, `connect`, `bind`, `listen`, `accept`, `accept4`,
     /// plus `execve`, `execveat`, `fork`, `vfork`, `ptrace`, `mount`, `bpf`, `io_uring_setup`.
@@ -665,6 +673,41 @@ pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
                 435, // clone3
             ]);
         }
+        SeccompProfile::BtHost => {
+            // Zero-bluetooth.ko Classic BR/EDR host AFTER opening USB, SCO ISO, pre-bound Unix
+            // sockets, and store dir: kills chmod* (no Landlock mode bypass) & new socket/connect/bind!
+            kill_nrs.extend_from_slice(&[
+                41,  // socket
+                42,  // connect
+                49,  // bind
+                50,  // listen
+                90,  // chmod
+                91,  // fchmod
+                268, // fchmodat
+                452, // fchmodat2
+            ]);
+            allow_nrs.extend_from_slice(&[
+                8,   // lseek
+                16,  // ioctl (USBDEVFS_* on pre-opened usbfs FDs)
+                43,  // accept (pre-bound control/audio sockets)
+                53,  // socketpair
+                56,  // clone (SCO isochronous worker thread)
+                74,  // fsync
+                82,  // rename
+                87,  // unlink
+                218, // set_tid_address
+                257, // openat (confined by Landlock)
+                262, // newfstatat
+                263, // unlinkat
+                264, // renameat
+                273, // set_robust_list
+                288, // accept4 (pre-bound control/audio sockets)
+                293, // pipe2
+                316, // renameat2
+                332, // statx
+                435, // clone3
+            ]);
+        }
         SeccompProfile::BleHost => {
             // Travel Mode kernel-free BLE HID host AFTER opening USB device, /dev/uhid, firmware, bonds:
             // ZERO sockets of any kind (matches systemd RestrictAddressFamilies=none)!
@@ -942,10 +985,11 @@ mod tests {
             "socket() under BleHost must be killed with SIGSYS (status={status4})"
         );
 
-        // Test 5: WifiVfio, BtVhci, and EthUsb all install cleanly & kill execve with SIGSYS
+        // Test 5: WifiVfio, BtVhci, BtHost, and EthUsb all install cleanly & kill execve with SIGSYS
         for prof in [
             SeccompProfile::WifiVfio,
             SeccompProfile::BtVhci,
+            SeccompProfile::BtHost,
             SeccompProfile::EthUsb,
         ] {
             let pid5 = unsafe { libc::fork() };
@@ -963,6 +1007,29 @@ mod tests {
             assert!(
                 libc::WIFSIGNALED(status5) && libc::WTERMSIG(status5) == libc::SIGSYS,
                 "execve under {prof:?} must be killed with SIGSYS (status={status5})"
+            );
+        }
+
+        // Test 6: BtHost explicitly kills socket() and chmod() with SIGSYS
+        for kill_chmod in [false, true] {
+            let pid6 = unsafe { libc::fork() };
+            assert!(pid6 >= 0);
+            if pid6 == 0 {
+                apply_seccomp(SeccompProfile::BtHost).expect("BtHost seccomp install");
+                if kill_chmod {
+                    let p = std::ffi::CString::new("/tmp/nonexistent").unwrap();
+                    unsafe { libc::chmod(p.as_ptr(), 0o600) };
+                } else {
+                    unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+                }
+                unsafe { libc::_exit(99) };
+            }
+            let mut status6 = 0;
+            unsafe { libc::waitpid(pid6, &mut status6, 0) };
+            assert!(
+                libc::WIFSIGNALED(status6) && libc::WTERMSIG(status6) == libc::SIGSYS,
+                "BtHost must kill {} with SIGSYS (status={status6})",
+                if kill_chmod { "chmod" } else { "socket" }
             );
         }
     }
