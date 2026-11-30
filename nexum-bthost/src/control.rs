@@ -6,6 +6,7 @@
 //! - Wraps response writes in a 2-second timeout so stalled clients cannot pin permits.
 
 use anyhow::{Context, Result};
+use nexum_ble::ble_host::BleDeviceStatus;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
@@ -66,6 +67,7 @@ pub struct BtHostStatus {
     pub pairing_remaining_secs: u64,
     pub paired_devices: Vec<String>,
     pub connected_peers: Vec<ConnectedPeerSummary>,
+    pub ble_devices: Vec<BleDeviceStatus>,
     pub a2dp_frames_sent: u64,
     pub sco_frames_tx: u64,
     pub sco_frames_rx: u64,

@@ -35,7 +35,9 @@ pub const OP_WRITE_PAGE_TIMEOUT: u16 = 0x0c18;
 pub const OP_WRITE_SCAN_ENABLE: u16 = 0x0c1a;
 pub const OP_WRITE_CLASS_OF_DEVICE: u16 = 0x0c24;
 pub const OP_WRITE_VOICE_SETTING: u16 = 0x0c26;
+pub const OP_HOST_BUFFER_SIZE: u16 = 0x0c33;
 pub const OP_WRITE_SIMPLE_PAIRING_MODE: u16 = 0x0c56;
+pub const OP_SET_EVENT_MASK_PAGE_2: u16 = 0x0c63;
 pub const OP_WRITE_LE_HOST_SUPPORT: u16 = 0x0c6d;
 pub const OP_WRITE_SECURE_CONNS_HOST_SUPPORT: u16 = 0x0c7a;
 
@@ -52,6 +54,7 @@ pub const EVT_AUTH_COMPLETE: u8 = 0x06;
 pub const EVT_ENCRYPTION_CHANGE: u8 = 0x08;
 pub const EVT_CMD_COMPLETE: u8 = 0x0e;
 pub const EVT_CMD_STATUS: u8 = 0x0f;
+pub const EVT_HARDWARE_ERROR: u8 = 0x10;
 pub const EVT_NUM_COMPLETED_PACKETS: u8 = 0x13;
 pub const EVT_PIN_CODE_REQUEST: u8 = 0x16;
 pub const EVT_LINK_KEY_REQUEST: u8 = 0x17;
@@ -62,6 +65,7 @@ pub const EVT_IO_CAP_REQUEST: u8 = 0x31;
 pub const EVT_IO_CAP_RESPONSE: u8 = 0x32;
 pub const EVT_USER_CONFIRM_REQUEST: u8 = 0x33;
 pub const EVT_SIMPLE_PAIRING_COMPLETE: u8 = 0x36;
+pub const EVT_ENCRYPTION_CHANGE_V2: u8 = 0x59;
 
 /// Minimum acceptable BR/EDR encryption key size in bytes (16 bytes = 128-bit; mitigates KNOB CVE-2019-9506).
 pub const MIN_ENCRYPTION_KEY_SIZE: u8 = 16;
@@ -262,6 +266,11 @@ pub fn parse_bredr_event(evt: &[u8]) -> Option<BredrHciEvent> {
             handle: u16::from_le_bytes([p[1], p[2]]) & 0x0fff,
             enabled: p[3],
         }),
+        EVT_ENCRYPTION_CHANGE_V2 if p.len() >= 5 => Some(BredrHciEvent::EncryptionChange {
+            status: p[0],
+            handle: u16::from_le_bytes([p[1], p[2]]) & 0x0fff,
+            enabled: p[3],
+        }),
         EVT_ENCRYPTION_KEY_REFRESH_COMPLETE if p.len() >= 3 => {
             Some(BredrHciEvent::EncryptionKeyRefreshComplete {
                 status: p[0],
@@ -386,6 +395,11 @@ pub fn cmd_write_simple_pairing_mode(enabled: bool) -> Vec<u8> {
 
 pub fn cmd_write_secure_connections_host(enabled: bool) -> Vec<u8> {
     build_command(OP_WRITE_SECURE_CONNS_HOST_SUPPORT, &[u8::from(enabled)])
+}
+
+pub fn cmd_write_le_host_support(enabled: bool) -> Vec<u8> {
+    // LE_Supported_Host = enabled, Simultaneous_LE_Host = 0 (spec-mandated 0 on BT 4.1+)
+    build_command(OP_WRITE_LE_HOST_SUPPORT, &[u8::from(enabled), 0x00])
 }
 
 pub fn cmd_write_class_of_device(cod: [u8; 3]) -> Vec<u8> {

@@ -14,6 +14,10 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
+use nexum_ble::ble_host::{
+    BleHostConfig, BleUhidStatus, build_initial_status, import_bluez_bond_text,
+    merge_imported_bond, read_existing_bond_store, run_ble_hid_host, save_bond_store,
+};
 use nexum_bt::firewall::BdAddr;
 use nexum_bt::hci::{AIR_MODE_TRANSPARENT, ScoAltConfig};
 use nexum_bt::intel::{InitOutcome, initialize_intel_bt};
@@ -34,17 +38,18 @@ use nexum_bthost::control::{
 };
 use nexum_bthost::hci_bredr::{
     AclFlowControl, BredrHciEvent, EVT_LINK_KEY_NOTIFICATION, MIN_ENCRYPTION_KEY_SIZE,
-    OP_ACCEPT_SYNC_CONN_REQ, OP_READ_BD_ADDR, OP_READ_BUFFER_SIZE, OP_SETUP_SYNC_CONN,
+    OP_ACCEPT_SYNC_CONN_REQ, OP_READ_BD_ADDR, OP_READ_BUFFER_SIZE, OP_RESET, OP_SETUP_SYNC_CONN,
     REASON_INSUFFICIENT_SECURITY, REASON_PAIRING_NOT_ALLOWED, REASON_REMOTE_USER_TERM,
     cmd_accept_connection, cmd_accept_sync_connection, cmd_auth_requested, cmd_create_connection,
     cmd_disconnect, cmd_io_cap_neg_reply, cmd_io_cap_reply, cmd_link_key_neg_reply,
     cmd_link_key_reply, cmd_pin_code_neg_reply, cmd_read_encryption_key_size,
     cmd_reject_connection, cmd_reject_sync_connection, cmd_set_conn_encryption,
     cmd_set_event_mask_all, cmd_setup_sync_connection, cmd_user_confirm_reply,
-    cmd_write_class_of_device, cmd_write_local_name, cmd_write_page_timeout, cmd_write_scan_enable,
-    cmd_write_secure_connections_host, cmd_write_simple_pairing_mode, cmd_write_voice_setting,
-    fragment_acl_pdu, parse_bredr_event,
+    cmd_write_class_of_device, cmd_write_le_host_support, cmd_write_local_name,
+    cmd_write_page_timeout, cmd_write_scan_enable, cmd_write_secure_connections_host,
+    cmd_write_simple_pairing_mode, cmd_write_voice_setting, fragment_acl_pdu, parse_bredr_event,
 };
+use nexum_bthost::hci_mux::{ClassicHciTx, spawn_hci_mux};
 use nexum_bthost::hfp::{HfpAgSession, HfpCodec, HfpEvent};
 use nexum_bthost::l2cap::{
     L2capEvent, L2capManager, L2capReassembler, PSM_AVCTP, PSM_AVDTP, PSM_RFCOMM, PSM_SDP,
@@ -67,11 +72,13 @@ use nexum_sandbox::{
 };
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc};
 use tracing::{debug, info, trace, warn};
 use zeroize::Zeroize;
 
+const DEFAULT_BLE_BONDS_PATH: &str = "/var/lib/nexum-bthost/ble-bonds.json";
 const MAX_ACTIVE_PEERS: usize = 4;
 const MAX_PENDING_INBOUND: usize = 16;
 const MAX_QUEUED_ACL_FRAGS: usize = 128;
@@ -82,18 +89,34 @@ const MAX_SCO_PCM_ACCUM_SAMPLES: usize = 960;
 #[derive(Parser, Debug)]
 #[command(
     name = "nexum-bthost",
-    about = "Zero-bluetooth.ko pure-Rust Classic BR/EDR Bluetooth Host (A2DP SBC/AAC/LDAC + AVRCP + HFP mSBC/CVSD)"
+    about = "Zero-bluetooth.ko pure-Rust Dual-Mode Bluetooth Host (BR/EDR A2DP/AVRCP/HFP + BLE HID /dev/uhid)"
 )]
 struct Args {
-    /// Path to 0600 JSON paired device & SSP link-key store
+    /// Path to 0600 JSON paired Classic BR/EDR device & SSP link-key store
     #[arg(long, default_value = DEFAULT_STORE_PATH)]
     store: PathBuf,
+
+    /// Path to optional 0600 JSON BLE HID bond store (if present, enables unified BLE HID over /dev/uhid!)
+    #[arg(long, default_value = DEFAULT_BLE_BONDS_PATH)]
+    ble_bonds: PathBuf,
 
     /// Import an existing BlueZ Classic `[LinkKey]` file (`/var/lib/bluetooth/<ADAPTER>/<PEER>/info`) and exit
     #[arg(long)]
     import_bluez: Option<PathBuf>,
 
-    /// Target peer BD_ADDR (optional hint for `--import-bluez`, or auto-connect target)
+    /// Import an existing BlueZ BLE LE Secure Connections bond (`/var/lib/bluetooth/<ADAPTER>/<PEER>/info`) into `--ble-bonds` and exit
+    #[arg(long)]
+    import_bluez_ble: Option<PathBuf>,
+
+    /// Path to Linux `/dev/uhid` for unified BLE HID peripherals
+    #[arg(long, default_value = "/dev/uhid")]
+    uhid_path: PathBuf,
+
+    /// Allow BLE HID Report Maps declaring Keyboard/Keypad/System Control usages (blocked by default)
+    #[arg(long)]
+    allow_keyboard: bool,
+
+    /// Target peer BD_ADDR (optional hint for `--import-bluez*`, or auto-connect Classic target)
     #[arg(long, value_parser = BdAddr::parse)]
     target: Option<BdAddr>,
 
@@ -393,6 +416,7 @@ struct HostState {
     rejected_knob: u64,
     landlock_abi: u32,
     seccomp_active: bool,
+    ble_status: Option<Arc<std::sync::Mutex<BleUhidStatus>>>,
 }
 
 impl HostState {
@@ -422,7 +446,7 @@ impl HostState {
         self.tx_queue.purge_handle(acl_handle);
     }
 
-    async fn flush_acl_tx(&mut self, usb: &UsbBtTransport) {
+    async fn flush_acl_tx(&mut self, usb: &ClassicHciTx) {
         while let Some(h) = self.tx_queue.front_handle() {
             if !self.flow.try_consume_for(h, 1) {
                 break;
@@ -440,7 +464,7 @@ impl HostState {
         }
     }
 
-    async fn teardown_peer_sco(&mut self, addr: BdAddr, usb: &UsbBtTransport, sco_opt: Option<&ScoIsoTransport>) {
+    async fn teardown_peer_sco(&mut self, addr: BdAddr, usb: &ClassicHciTx, sco_opt: Option<&ScoIsoTransport>) {
         if let Some(sco) = &self.active_sco
             && sco.peer_addr == addr
         {
@@ -457,6 +481,12 @@ impl HostState {
 
     fn status_snapshot(&self) -> BtHostStatus {
         let sco_peer = self.active_sco.as_ref().map(|s| s.peer_addr);
+        let ble_devices = self
+            .ble_status
+            .as_ref()
+            .and_then(|m| m.lock().ok())
+            .map(|s| s.devices.clone())
+            .unwrap_or_default();
         BtHostStatus {
             local_bd_addr: self.local_bd_addr.clone(),
             usb_port: self.usb_port.clone(),
@@ -472,6 +502,7 @@ impl HostState {
                 .values()
                 .map(|p| p.summary(sco_peer == Some(p.addr)))
                 .collect(),
+            ble_devices,
             a2dp_frames_sent: self.a2dp_frames_sent,
             sco_frames_tx: self.sco_frames_tx,
             sco_frames_rx: self.sco_frames_rx,
@@ -540,6 +571,54 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    if let Some(bluez_ble_path) = &args.import_bluez_ble {
+        let mut ini = std::fs::read_to_string(bluez_ble_path).with_context(|| {
+            format!(
+                "Failed reading BlueZ BLE info file {}",
+                bluez_ble_path.display()
+            )
+        })?;
+        let inferred_mac = args.target.or_else(|| {
+            bluez_ble_path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .and_then(|s| BdAddr::parse(s).ok())
+        });
+        let imported_res = import_bluez_bond_text(&ini, inferred_mac);
+        ini.zeroize();
+        let imported = imported_res?;
+        let existing = match read_existing_bond_store(&args.ble_bonds) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                let is_not_found = e.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::NotFound)
+                });
+                if is_not_found {
+                    None
+                } else {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "Refusing to overwrite existing unreadable BLE bond store {}",
+                            args.ble_bonds.display()
+                        )
+                    });
+                }
+            }
+        };
+        let store = merge_imported_bond(existing, imported, args.allow_keyboard)?;
+        save_bond_store(&args.ble_bonds, &store)?;
+        info!(
+            ble_devices = store.devices.len(),
+            allow_keyboard = args.allow_keyboard,
+            ble_bonds = %args.ble_bonds.display(),
+            "Imported BlueZ LE Secure Connections bond into nexum-bthost!"
+        );
+        return Ok(());
+    }
+
     // Ensure dedicated store parent dir exists (0700) BEFORE Landlock!
     if let Some(parent) = args.store.parent()
         && !parent.as_os_str().is_empty()
@@ -553,10 +632,33 @@ async fn main() -> Result<()> {
     }
 
     let store = DeviceStore::load(&args.store)?;
+    let ble_bond_store = match read_existing_bond_store(&args.ble_bonds) {
+        Ok(bs) if !bs.devices.is_empty() && !bs.bonds.is_empty() => {
+            info!(
+                ble_devices = bs.devices.len(),
+                ble_bonds = %args.ble_bonds.display(),
+                "Loaded unified BLE HID bond store (dual-mode BR/EDR + BLE HID active!)"
+            );
+            Some(bs)
+        }
+        Ok(_) => {
+            debug!(ble_bonds = %args.ble_bonds.display(), "BLE bond store has no bonded devices; running Classic BR/EDR only");
+            None
+        }
+        Err(e) => {
+            if args.ble_bonds.exists() {
+                warn!(err = %e, ble_bonds = %args.ble_bonds.display(), "Ignoring unreadable/invalid BLE bond store; running Classic BR/EDR only");
+            }
+            None
+        }
+    };
+    let ble_enabled = ble_bond_store.is_some();
+
     info!(
-        paired = store.devices.len(),
+        paired_classic = store.devices.len(),
+        ble_hid_enabled = ble_enabled,
         store = %args.store.display(),
-        "Starting nexum-bthost (zero-bluetooth.ko Classic BR/EDR Host)"
+        "Starting nexum-bthost (zero-bluetooth.ko Dual-Mode Bluetooth Host)"
     );
 
     let (usb, mut rx) = open_and_initialize(&args).await?;
@@ -585,6 +687,9 @@ async fn main() -> Result<()> {
             args.control_socket.parent(),
             args.audio_socket.parent(),
             args.store.parent(),
+            ble_enabled
+                .then(|| args.ble_bonds.parent())
+                .flatten(),
         ] {
             if let Some(p) = p_opt
                 && !p.as_os_str().is_empty()
@@ -595,6 +700,9 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        if ble_enabled {
+            ll_paths.push((&args.uhid_path, LandlockAccess::ReadWrite));
+        }
         landlock_abi = apply_landlock(&ll_paths)?;
         // Dedicated BtHost profile kills chmod* + socket/connect/bind/listen!
         apply_seccomp(SeccompProfile::BtHost)?;
@@ -602,6 +710,7 @@ async fn main() -> Result<()> {
         info!(
             landlock_abi,
             seccomp = true,
+            ble_uhid = ble_enabled,
             "nexum-bthost confined with Landlock + SeccompProfile::BtHost"
         );
     }
@@ -613,13 +722,20 @@ async fn main() -> Result<()> {
     let (mic_out_tx, _) = broadcast::channel::<Vec<u8>>(64);
     let audio_task = spawn_audio_server(std_audio, args.control_uid, pcm_in_tx, mic_out_tx.clone())?;
 
-    // Pace BR/EDR controller initialization commands by awaiting each CommandComplete
+    // Pace BR/EDR (+ LE Host Support when BLE HID enabled) controller initialization commands.
+    // Start with a single clean HCI_Reset so no stale LE scan/connect/resolving-list state remains!
     let mut local_bd_addr = "00:00:00:00:00:00".to_string();
     let mut flow = AclFlowControl::default();
-    for cmd in [
+    let mut init_cmds = vec![
+        nexum_bt::hci::build_command(OP_RESET, &[]),
         cmd_set_event_mask_all(),
         cmd_write_simple_pairing_mode(true),
         cmd_write_secure_connections_host(true),
+    ];
+    if ble_enabled {
+        init_cmds.push(cmd_write_le_host_support(true));
+    }
+    init_cmds.extend([
         cmd_write_class_of_device([0x0C, 0x01, 0x0C]),
         cmd_write_local_name(&args.name),
         cmd_write_page_timeout(0x2000),
@@ -627,7 +743,8 @@ async fn main() -> Result<()> {
         cmd_write_scan_enable(0x02),
         nexum_bt::hci::build_command(OP_READ_BUFFER_SIZE, &[]),
         nexum_bt::hci::build_command(OP_READ_BD_ADDR, &[]),
-    ] {
+    ]);
+    for cmd in init_cmds {
         let opcode = u16::from_le_bytes([cmd[0], cmd[1]]);
         usb.send_hci_command(&cmd).await?;
         let _ = tokio::time::timeout(Duration::from_secs(2), async {
@@ -662,8 +779,71 @@ async fn main() -> Result<()> {
         bd_addr = %local_bd_addr,
         acl_pkt_len = flow.max_acl_len,
         acl_credits = flow.total_credits,
-        "Intel AX201 BR/EDR controller initialized"
+        ble_hid = ble_enabled,
+        "Intel AX201 dual-mode controller initialized"
     );
+
+    // Spawn dual-mode HCI Multiplexer (serializes Control EP0 commands & demuxes Classic vs BLE handles)
+    let (hci_tx, mut hci_rx, ble_transport_opt, mux_task) = spawn_hci_mux(usb, rx, ble_enabled);
+
+    // Spawn dedicated BLE HID thread (`trouble-host` + `/dev/uhid`) inheriting Landlock + Seccomp!
+    let (ble_shutdown_tx, ble_shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut ble_thread: Option<std::thread::JoinHandle<()>> = None;
+    let ble_status_shared = if let (Some(ble_store), Some(ble_transport)) =
+        (ble_bond_store, ble_transport_opt)
+    {
+        let ble_cfg = BleHostConfig {
+            bond_file: args.ble_bonds.clone(),
+            uhid_path: args.uhid_path.clone(),
+            status_file: None,
+            usb_port: usb_port.clone(),
+            pair: false,
+            pair_target: None,
+            allow_keyboard: args.allow_keyboard,
+        };
+        let init_ble = build_initial_status(&ble_store, &ble_cfg).unwrap_or_default();
+        let shared = Arc::new(std::sync::Mutex::new(init_ble));
+        let shared_clone = Arc::clone(&shared);
+        let handle = std::thread::Builder::new()
+            .name("nexum-ble-hid".into())
+            .spawn(move || {
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => {
+                        // Run inside a LocalSet spawned task so Tokio uses its single-vtable task
+                        // Waker (avoids rust-lang/rust#66281 will_wake=false spin in embassy-time's
+                        // generic-queue-8 when polled directly under current_thread::block_on!).
+                        let local = tokio::task::LocalSet::new();
+                        let res = rt.block_on(local.run_until(async move {
+                            let jh = tokio::task::spawn_local(run_ble_hid_host(
+                                ble_transport,
+                                ble_store,
+                                ble_cfg,
+                                Some(shared_clone),
+                                ble_shutdown_rx,
+                            ));
+                            match jh.await {
+                                Ok(r) => r,
+                                Err(e) => Err(anyhow!("BLE HID task panicked/cancelled: {e}")),
+                            }
+                        }));
+                        if let Err(e) = res {
+                            warn!(err = %e, "Unified BLE HID subsystem exited with error");
+                        }
+                    }
+                    Err(e) => {
+                        warn!(err = %e, "Failed building Tokio runtime for BLE HID thread");
+                    }
+                }
+            })
+            .context("Failed spawning unified BLE HID worker thread")?;
+        ble_thread = Some(handle);
+        Some(shared)
+    } else {
+        None
+    };
 
     let mut state = HostState {
         store_path: args.store.clone(),
@@ -685,13 +865,14 @@ async fn main() -> Result<()> {
         rejected_knob: 0,
         landlock_abi,
         seccomp_active,
+        ble_status: ble_status_shared,
     };
 
     if let Some(target_mac) = args.target {
         if state.store.find_by_addr(target_mac).is_some() {
             info!(%target_mac, "Initiating BR/EDR connection to paired --target");
             state.outbound_pending.insert(target_mac, Instant::now());
-            let _ = usb.send_hci_command(&cmd_create_connection(target_mac)).await;
+            let _ = hci_tx.send_hci_command(&cmd_create_connection(target_mac)).await;
         } else {
             warn!(%target_mac, "--target is not paired in store; open pairing window first");
         }
@@ -715,37 +896,39 @@ async fn main() -> Result<()> {
                 info!("SIGTERM received; shutting down nexum-bthost");
                 break;
             }
-            evt_opt = rx.events.recv() => {
+            evt_opt = hci_rx.events.recv() => {
                 let Some(mut evt_bytes) = evt_opt else {
                     warn!("USB Interrupt IN event channel closed (controller reset/unplugged)");
                     usb_disconnected = true;
                     break;
                 };
-                if let Some(evt) = parse_bredr_event(&evt_bytes) {
-                    if evt_bytes.first() == Some(&EVT_LINK_KEY_NOTIFICATION) {
-                        evt_bytes.zeroize();
-                    }
-                    handle_hci_event(&mut state, &usb, sco_opt.as_ref(), evt).await;
-                    state.flush_acl_tx(&usb).await;
+                let parsed = parse_bredr_event(&evt_bytes);
+                if evt_bytes.first() == Some(&EVT_LINK_KEY_NOTIFICATION) {
+                    evt_bytes.zeroize();
+                }
+                if let Some(evt) = parsed {
+                    handle_hci_event(&mut state, &hci_tx, sco_opt.as_ref(), evt).await;
+                    state.flush_acl_tx(&hci_tx).await;
                 }
             }
-            acl_opt = rx.acl.recv() => {
+            acl_opt = hci_rx.acl.recv() => {
                 let Some(acl_bytes) = acl_opt else {
                     warn!("USB Bulk IN ACL channel closed (controller reset/unplugged)");
                     usb_disconnected = true;
                     break;
                 };
                 // Drain any pending HCI events first so EncryptionChange/DisconnectionComplete never lag behind ACL!
-                while let Ok(mut evt_bytes) = rx.events.try_recv() {
-                    if let Some(evt) = parse_bredr_event(&evt_bytes) {
-                        if evt_bytes.first() == Some(&EVT_LINK_KEY_NOTIFICATION) {
-                            evt_bytes.zeroize();
-                        }
-                        handle_hci_event(&mut state, &usb, sco_opt.as_ref(), evt).await;
+                while let Ok(mut evt_bytes) = hci_rx.events.try_recv() {
+                    let parsed = parse_bredr_event(&evt_bytes);
+                    if evt_bytes.first() == Some(&EVT_LINK_KEY_NOTIFICATION) {
+                        evt_bytes.zeroize();
+                    }
+                    if let Some(evt) = parsed {
+                        handle_hci_event(&mut state, &hci_tx, sco_opt.as_ref(), evt).await;
                     }
                 }
-                handle_acl_rx(&mut state, &usb, &acl_bytes).await;
-                state.flush_acl_tx(&usb).await;
+                handle_acl_rx(&mut state, &hci_tx, &acl_bytes).await;
+                state.flush_acl_tx(&hci_tx).await;
             }
             sco_frame_opt = recv_optional(&mut sco_rx) => {
                 match sco_frame_opt {
@@ -758,19 +941,19 @@ async fn main() -> Result<()> {
             }
             Some(pcm_frame) = pcm_in_rx.recv() => {
                 handle_audio_in(&mut state, sco_opt.as_ref(), pcm_frame).await;
-                state.flush_acl_tx(&usb).await;
+                state.flush_acl_tx(&hci_tx).await;
             }
             Some(env) = ctrl_rx.recv() => {
-                let resp = handle_control_request(&mut state, &usb, sco_opt.as_ref(), env.request).await;
+                let resp = handle_control_request(&mut state, &hci_tx, sco_opt.as_ref(), env.request).await;
                 let _ = env.reply.send(resp);
-                state.flush_acl_tx(&usb).await;
+                state.flush_acl_tx(&hci_tx).await;
             }
             _ = tick.tick() => {
                 if let Some(until) = state.pairing_until
                     && Instant::now() >= until
                 {
                     state.pairing_until = None;
-                    let _ = usb.send_hci_command(&cmd_write_scan_enable(0x02)).await;
+                    let _ = hci_tx.send_hci_command(&cmd_write_scan_enable(0x02)).await;
                     info!("Pairing window expired; disabled inquiry scan (allowlist locked)");
                 }
                 if let Some(until) = state.pending_sco_until
@@ -784,6 +967,12 @@ async fn main() -> Result<()> {
         }
     }
 
+    let _ = ble_shutdown_tx.send(true);
+    mux_task.abort();
+    let _ = mux_task.await;
+    if let Some(t) = ble_thread {
+        let _ = t.join();
+    }
     if let Some(sco) = sco_opt {
         sco.shutdown().await;
     }
@@ -806,7 +995,7 @@ async fn recv_optional(opt: &mut Option<mpsc::Receiver<Vec<u8>>>) -> Option<Vec<
 
 async fn handle_hci_event(
     state: &mut HostState,
-    usb: &UsbBtTransport,
+    usb: &ClassicHciTx,
     sco_opt: Option<&ScoIsoTransport>,
     evt: BredrHciEvent,
 ) {
@@ -1323,7 +1512,7 @@ async fn handle_hci_event(
     }
 }
 
-async fn handle_acl_rx(state: &mut HostState, usb: &UsbBtTransport, acl_bytes: &[u8]) {
+async fn handle_acl_rx(state: &mut HostState, usb: &ClassicHciTx, acl_bytes: &[u8]) {
     if acl_bytes.len() < 4 {
         return;
     }
@@ -1934,7 +2123,7 @@ fn handle_sco_rx(
 
 async fn handle_control_request(
     state: &mut HostState,
-    usb: &UsbBtTransport,
+    usb: &ClassicHciTx,
     sco_opt: Option<&ScoIsoTransport>,
     req: BtHostRequest,
 ) -> BtHostResponse {

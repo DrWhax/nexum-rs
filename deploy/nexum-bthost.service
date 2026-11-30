@@ -1,5 +1,5 @@
 [Unit]
-Description=Zero-bluetooth.ko Pure-Rust Classic BR/EDR Audio & Voice Host (nexum-bthost)
+Description=Zero-bluetooth.ko Pure-Rust Dual-Mode BR/EDR Audio + BLE HID Host (nexum-bthost)
 After=systemd-udev-settle.service
 Conflicts=bluetooth.service nexum-bt.service nexum-ble.service
 
@@ -47,6 +47,7 @@ SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources @mount @module @raw-io @reboot @swap @clock @cpu-emulation @obsolete
 DevicePolicy=closed
 DeviceAllow=char-usb_device rw
+DeviceAllow=/dev/uhid rw
 MemoryMax=128M
 
 [Install]

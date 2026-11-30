@@ -15,8 +15,11 @@ path = "src/bin/nexum-audio-bridge.rs"
 
 [dependencies]
 anyhow = "1"
+bt-hci = "0.10"
 clap = { version = "4", features = ["derive"] }
+embedded-io = "0.7"
 libc = "0.2"
+nexum-ble = { path = "../nexum-ble" }
 nexum-bt = { path = "../nexum-bt" }
 nexum-sandbox = { path = "../nexum-sandbox" }
 serde = { version = "1", features = ["derive"] }

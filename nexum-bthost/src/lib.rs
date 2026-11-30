@@ -4,6 +4,7 @@ pub mod avrcp;
 pub mod control;
 pub mod cvsd;
 pub mod hci_bredr;
+pub mod hci_mux;
 pub mod hfp;
 pub mod l2cap;
 pub mod rfcomm;
