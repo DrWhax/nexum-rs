@@ -36,7 +36,7 @@ use nexum_wifi::wpa2::{
     ETHERTYPE_EAPOL, EapolAction, Wpa2Handshake, is_valid_wpa2_passphrase_or_psk,
 };
 use nexum_wifi::wpa3_sae::{
-    SAE_AUTH_ALGO, SAE_MAX_ANTI_CLOG_TOKEN_LEN, SAE_SEQ_COMMIT, SAE_SEQ_CONFIRM,
+    SAE_AUTH_ALGO, SAE_GROUP_P256, SAE_MAX_ANTI_CLOG_TOKEN_LEN, SAE_SEQ_COMMIT, SAE_SEQ_CONFIRM,
     SAE_STATUS_ANTI_CLOGGING_TOKEN, SAE_STATUS_SUCCESS, SaeSession,
 };
 use rand::RngCore;
@@ -684,8 +684,14 @@ fn connect_and_bridge(
                             continue;
                         }
                         if seq == SAE_SEQ_COMMIT && status == SAE_STATUS_ANTI_CLOGGING_TOKEN {
+                            let token_group = if body.len() >= 2 {
+                                u16::from_le_bytes([body[0], body[1]])
+                            } else {
+                                0
+                            };
                             if !sae_commit_done
                                 && anti_clog_retries < 1
+                                && token_group == SAE_GROUP_P256
                                 && body.len() > 2
                                 && body.len() - 2 <= SAE_MAX_ANTI_CLOG_TOKEN_LEN
                             {
@@ -1644,11 +1650,14 @@ fn connect_and_bridge(
                         RxFrame::Deauth {
                             reason,
                             protected: rx_prot,
+                            unicast,
                             ..
                         } => {
                             if pmf_protect && !rx_prot {
-                                // IEEE 802.11w §11.13: on unprotected Deauth reason 6/7, verify SA via protected SA Query
-                                if (reason == 6 || reason == 7)
+                                // IEEE 802.11w §12.6.13: ONLY individually addressed (unicast) unprotected
+                                // Deauth reason 6/7 triggers a protected SA Query! Broadcast frames are dropped.
+                                if unicast
+                                    && (reason == 6 || reason == 7)
                                     && pending_sa_query.is_none()
                                     && last_sa_query_tx
                                         .map(|t| t.elapsed() >= Duration::from_secs(2))
@@ -1692,10 +1701,12 @@ fn connect_and_bridge(
                         RxFrame::Disassoc {
                             reason,
                             protected: rx_prot,
+                            unicast,
                             ..
                         } => {
                             if pmf_protect && !rx_prot {
-                                if (reason == 6 || reason == 7)
+                                if unicast
+                                    && (reason == 6 || reason == 7)
                                     && pending_sa_query.is_none()
                                     && last_sa_query_tx
                                         .map(|t| t.elapsed() >= Duration::from_secs(2))
@@ -2482,16 +2493,26 @@ fn run_daemon(
                     pass.is_some(),
                     min_sec.as_deref(),
                 )?;
-                // Deduplicate by BSSID and cap attempts per cycle (max 3) so a rogue AP flooding
-                // 256 fake BSSIDs cannot force 256 back-to-back SAE online password guesses!
-                const MAX_CANDIDATES_PER_CYCLE: usize = 3;
-                let mut seen_bssids: Vec<[u8; 6]> = Vec::new();
+                // Deduplicate by (bssid, channel, rsn_ie_raw) with at most 2 entries per BSSID and
+                // cap attempts per cycle (max 4). Never deduplicate strictly by BSSID alone: 1 spoofed
+                // beacon claiming WPA3-SAE on a fake channel/RSN IE would otherwise shadow the real AP!
+                const MAX_CANDIDATES_PER_CYCLE: usize = 4;
+                const MAX_CANDIDATES_PER_BSSID: usize = 2;
+                let mut seen_keys: Vec<([u8; 6], u8, &[u8])> = Vec::new();
+                let mut bssid_counts: std::collections::BTreeMap<[u8; 6], usize> =
+                    std::collections::BTreeMap::new();
                 let mut candidates: Vec<&ScannedAp> = Vec::new();
                 for ap in raw_candidates {
-                    if seen_bssids.contains(&ap.bssid) {
+                    let key = (ap.bssid, ap.channel, ap.rsn_ie_raw.as_slice());
+                    if seen_keys.contains(&key) {
                         continue;
                     }
-                    seen_bssids.push(ap.bssid);
+                    let cnt = bssid_counts.entry(ap.bssid).or_insert(0);
+                    if *cnt >= MAX_CANDIDATES_PER_BSSID {
+                        continue;
+                    }
+                    *cnt += 1;
+                    seen_keys.push(key);
                     candidates.push(ap);
                     if candidates.len() >= MAX_CANDIDATES_PER_CYCLE {
                         break;
@@ -2780,6 +2801,24 @@ fn main() -> Result<()> {
         return run_daemon(&args, &dev, &regs, &ucode, &msix_fds, mac);
     }
 
+    // Open TAP before sandboxing in CLI --connect mode, then apply Landlock (empty FS) + Seccomp!
+    let mut cli_tap = if args.connect {
+        let tap = TapDevice::open(&args.tap)?;
+        if let Err(e) = tap.configure_mac_and_up(mac) {
+            warn!(tap = tap.name(), err = %e, "Could not auto-configure TAP MAC/UP (expected if unprivileged with pre-configured TAP)");
+        }
+        Some(tap)
+    } else {
+        None
+    };
+    let abi = apply_landlock(&[])?;
+    apply_seccomp(SeccompProfile::WifiVfio)?;
+    info!(
+        landlock_abi = abi,
+        seccomp = true,
+        "nexum-wifi CLI mode confined with Landlock + Seccomp-BPF"
+    );
+
     let (mut mvm, nvm) = boot_ax201(&dev, &regs, &ucode, &msix_fds, args.alive_timeout_secs)?;
     let _stop_hw_before_dma_unmap = ResetOnDrop(&regs);
     let result: Result<()> = (|| {
@@ -2846,15 +2885,12 @@ fn main() -> Result<()> {
                     security = %ap.security,
                     "Selected target AP for pure-Rust VFIO connection"
                 );
-                let mut tap = TapDevice::open(&args.tap)?;
-                if let Err(e) = tap.configure_mac_and_up(mac) {
-                    warn!(tap = tap.name(), err = %e, "Could not auto-configure TAP MAC/UP (expected if unprivileged with pre-configured TAP)");
-                }
+                let tap = cli_tap.as_mut().expect("cli_tap opened before sandbox");
                 let _ = connect_and_bridge(
                     &dev,
                     &mut mvm,
                     &nvm,
-                    &mut tap,
+                    tap,
                     ap,
                     mac,
                     mac,

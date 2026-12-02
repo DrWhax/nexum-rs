@@ -318,9 +318,6 @@ pub fn apply_landlock(allowed_paths: &[(&Path, LandlockAccess)]) -> Result<u32> 
     let ruleset_fd = ruleset_fd as i32;
 
     for (path, access) in allowed_paths {
-        if !path.exists() {
-            continue;
-        }
         let c_path = CString::new(path.as_os_str().as_bytes())?;
         let dir_fd = unsafe {
             libc::open(
@@ -329,14 +326,34 @@ pub fn apply_landlock(allowed_paths: &[(&Path, LandlockAccess)]) -> Result<u32> 
             )
         };
         if dir_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                continue;
+            }
             unsafe { libc::close(ruleset_fd) };
+            bail!("Landlock open({}) failed: {err}", path.display());
+        }
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(dir_fd, &mut st) } < 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                libc::close(dir_fd);
+                libc::close(ruleset_fd);
+            }
+            bail!("Landlock fstat({}) failed: {err}", path.display());
+        }
+        let ftype = st.st_mode & libc::S_IFMT;
+        if ftype == libc::S_IFLNK {
+            unsafe {
+                libc::close(dir_fd);
+                libc::close(ruleset_fd);
+            }
             bail!(
-                "Landlock open({}) failed: {}",
-                path.display(),
-                std::io::Error::last_os_error()
+                "SECURITY: Refusing symlink in Landlock allowlist: {}",
+                path.display()
             );
         }
-        let is_dir = path.is_dir();
+        let is_dir = ftype == libc::S_IFDIR;
         let mut allowed = match access {
             LandlockAccess::ReadOnly => {
                 if is_dir {
@@ -468,9 +485,12 @@ pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
     const BPF_LD: u16 = 0x00;
     const BPF_W: u16 = 0x00;
     const BPF_ABS: u16 = 0x20;
+    const BPF_ALU: u16 = 0x04;
+    const BPF_AND: u16 = 0x50;
     const BPF_JMP: u16 = 0x05;
     const BPF_JEQ: u16 = 0x10;
     const BPF_JGE: u16 = 0x30;
+    const BPF_JSET: u16 = 0x40;
     const BPF_K: u16 = 0x00;
     const BPF_RET: u16 = 0x06;
 
@@ -478,7 +498,17 @@ pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
     const X32_SYSCALL_BIT: u32 = 0x4000_0000;
     const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
     const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0000 | (libc::EPERM as u32);
+    const SECCOMP_RET_ERRNO_ENOSYS: u32 = 0x0005_0000 | (libc::ENOSYS as u32);
     const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+
+    // `clone(flags, ...)` argument filters: forbid namespaces, ptrace, untraced; require thread bits.
+    // CLONE_NEWNS(0x20000) | CLONE_PTRACE(0x2000) | CLONE_UNTRACED(0x800000) |
+    // CLONE_NEWCGROUP(0x2000000) | CLONE_NEWUTS(0x4000000) | CLONE_NEWIPC(0x8000000) |
+    // CLONE_NEWUSER(0x10000000) | CLONE_NEWPID(0x20000000) | CLONE_NEWNET(0x40000000)
+    const CLONE_FORBIDDEN_MASK: u32 = 0x7e82_2000;
+    // CLONE_VM(0x100) | CLONE_SIGHAND(0x800) | CLONE_THREAD(0x10000)
+    const CLONE_REQUIRED_THREAD_MASK: u32 = 0x0001_0900;
+    const PROT_EXEC_BIT: u32 = 0x4;
 
     const SYS_SECCOMP: libc::c_long = 317;
     const SECCOMP_SET_MODE_FILTER: libc::c_ulong = 1;
@@ -522,15 +552,16 @@ pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
         427, // io_uring_register
     ];
 
-    // Minimal common runtime syscalls for Tokio / Rust std
+    // Minimal common runtime syscalls for Tokio / Rust std.
+    // Note: mmap(9) and mprotect(10) are validated by the PROT_EXEC argument guard below;
+    // sendmsg(46)/recvmsg(47) are added only to profiles that need ancillary/datagram socket ops
+    // (blocking SCM_RIGHTS device-FD exfiltration in WifiVfio/EthUsb/BleHost).
     let mut allow_nrs: Vec<u32> = vec![
         0,   // read
         1,   // write
         3,   // close
         5,   // fstat
         7,   // poll
-        9,   // mmap
-        10,  // mprotect
         11,  // munmap
         12,  // brk
         13,  // rt_sigaction
@@ -545,8 +576,6 @@ pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
         39,  // getpid
         44,  // sendto
         45,  // recvfrom
-        46,  // sendmsg
-        47,  // recvmsg
         48,  // shutdown
         51,  // getsockname
         52,  // getpeername
@@ -576,12 +605,19 @@ pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
         287, // timerfd_gettime
         290, // eventfd2
         291, // epoll_create1
-        299, // recvmmsg
-        307, // sendmmsg
         318, // getrandom
         334, // rseq
         441, // epoll_pwait2
     ];
+
+    let allow_filtered_thread_clone = matches!(
+        profile,
+        SeccompProfile::WifiVfio
+            | SeccompProfile::BtVhci
+            | SeccompProfile::BtHost
+            | SeccompProfile::BleHost
+            | SeccompProfile::EthUsb
+    );
 
     match profile {
         SeccompProfile::NetWorkerStrict => {
@@ -601,6 +637,9 @@ pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
                 288, // accept4
                 435, // clone3
                 437, // openat2
+            ]);
+            allow_nrs.extend_from_slice(&[
+                47, // recvmsg (ICMPv6 IPV6_HOPLIMIT cmsg)
             ]);
         }
         SeccompProfile::DnsResolver => {
@@ -626,6 +665,8 @@ pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
                 41,  // socket
                 42,  // connect
                 43,  // accept
+                46,  // sendmsg
+                47,  // recvmsg
                 49,  // bind
                 50,  // listen
                 53,  // socketpair
@@ -648,6 +689,8 @@ pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
                 41,  // socket
                 42,  // connect
                 43,  // accept
+                46,  // sendmsg (rtnetlink)
+                47,  // recvmsg (rtnetlink)
                 49,  // bind
                 50,  // listen
                 53,  // socketpair
@@ -665,14 +708,17 @@ pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
             // VT-d VFIO Wi-Fi daemon AFTER opening /dev/vfio/*, /dev/net/tun, firmware, and pre-bound control.sock:
             // Landlock restricts filesystem ops strictly to /run/nexum-wifi & /var/lib/nexum-wifi.
             // Kills socket/connect/bind/listen & chmod* (all files created via O_CREAT|O_EXCL mode 0600).
+            // clone3 returns ENOSYS so thread creation falls back to argument-filtered clone (thread-only, no namespaces).
             kill_nrs.extend_from_slice(&[
                 41,  // socket
                 42,  // connect
+                46,  // sendmsg (no SCM_RIGHTS exfiltration of /dev/vfio or /dev/net/tun)
                 49,  // bind
                 50,  // listen
                 90,  // chmod
                 91,  // fchmod
                 268, // fchmodat
+                307, // sendmmsg (also carries msghdr.msg_control / SCM_RIGHTS!)
                 452, // fchmodat2
             ]);
             allow_nrs.extend_from_slice(&[
@@ -682,7 +728,6 @@ pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
                 18,  // pwrite64 (PCI config space on VFIO device fd)
                 43,  // accept (pre-bound control.sock)
                 53,  // socketpair
-                56,  // clone (control socket handler thread)
                 74,  // fsync (atomic profiles.json durability)
                 82,  // rename (atomic status.json & profiles.json)
                 87,  // unlink
@@ -696,7 +741,6 @@ pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
                 293, // pipe2
                 316, // renameat2
                 332, // statx
-                435, // clone3 (std::thread::spawn on glibc 2.34+)
             ]);
         }
         SeccompProfile::BtVhci => {
@@ -706,11 +750,13 @@ pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
             kill_nrs.extend_from_slice(&[
                 41,  // socket
                 42,  // connect
+                46,  // sendmsg (no SCM_RIGHTS exfiltration of /dev/vhci or usbfs FD)
                 49,  // bind
                 50,  // listen
                 90,  // chmod
                 91,  // fchmod
                 268, // fchmodat
+                307, // sendmmsg
                 452, // fchmodat2
             ]);
             allow_nrs.extend_from_slice(&[
@@ -718,7 +764,6 @@ pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
                 16,  // ioctl (USBDEVFS_* on pre-opened usbfs FD + FIONBIO)
                 43,  // accept (pre-bound control.sock)
                 53,  // socketpair
-                56,  // clone (SCO isochronous worker thread)
                 74,  // fsync
                 82,  // rename (atomic allowlist.txt)
                 87,  // unlink
@@ -732,7 +777,6 @@ pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
                 293, // pipe2
                 316, // renameat2
                 332, // statx
-                435, // clone3
             ]);
         }
         SeccompProfile::BtHost => {
@@ -741,11 +785,13 @@ pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
             kill_nrs.extend_from_slice(&[
                 41,  // socket
                 42,  // connect
+                46,  // sendmsg (no SCM_RIGHTS exfiltration of usbfs or /dev/uhid FD)
                 49,  // bind
                 50,  // listen
                 90,  // chmod
                 91,  // fchmod
                 268, // fchmodat
+                307, // sendmmsg
                 452, // fchmodat2
             ]);
             allow_nrs.extend_from_slice(&[
@@ -753,7 +799,6 @@ pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
                 16,  // ioctl (USBDEVFS_* on pre-opened usbfs FDs)
                 43,  // accept (pre-bound control/audio sockets)
                 53,  // socketpair
-                56,  // clone (SCO isochronous worker thread)
                 74,  // fsync
                 82,  // rename
                 87,  // unlink
@@ -767,54 +812,59 @@ pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
                 293, // pipe2
                 316, // renameat2
                 332, // statx
-                435, // clone3
             ]);
         }
         SeccompProfile::BleHost => {
             // Travel Mode kernel-free BLE HID host AFTER opening USB device, /dev/uhid, firmware, bonds:
-            // ZERO sockets of any kind (matches systemd RestrictAddressFamilies=none)!
+            // ZERO sockets of any kind (matches systemd RestrictAddressFamilies=none) and kills chmod*!
             kill_nrs.extend_from_slice(&[
                 41,  // socket
                 42,  // connect
                 43,  // accept
+                46,  // sendmsg
                 49,  // bind
                 50,  // listen
+                90,  // chmod
+                91,  // fchmod
+                268, // fchmodat
                 288, // accept4
+                307, // sendmmsg
+                452, // fchmodat2
             ]);
             allow_nrs.extend_from_slice(&[
                 8,   // lseek
                 16,  // ioctl (USBDEVFS_* on pre-opened usbfs FD)
-                56,  // clone (nusb / async worker)
                 74,  // fsync
                 82,  // rename (atomic status.json & bonds.json)
                 87,  // unlink
-                90,  // chmod
-                91,  // fchmod
                 218, // set_tid_address
                 257, // openat (confined by Landlock to /run/nexum-ble & /var/lib/nexum-ble)
                 262, // newfstatat
                 263, // unlinkat
                 264, // renameat
-                268, // fchmodat
                 273, // set_robust_list
                 293, // pipe2
                 316, // renameat2
                 332, // statx
-                435, // clone3
             ]);
         }
         SeccompProfile::EthUsb => {
             // Pure-Rust USB CDC-NCM/ECM Ethernet driver AFTER opening usbfs FD, TAP eth-rs0, and pre-bound control.sock:
-            // Landlock restricts filesystem ops strictly to /run/nexum-eth.
-            // Kills socket/connect/bind/listen & chmod* (mirrors BtHost).
+            // Never opens files post-sandbox (only unlinks control.sock on exit) -> kill open/openat/openat2 too,
+            // guaranteeing filesystem isolation on ALL threads even on kernels with Landlock ABI < 8!
             kill_nrs.extend_from_slice(&[
+                2,   // open
                 41,  // socket
                 42,  // connect
+                46,  // sendmsg (no SCM_RIGHTS exfiltration of usbfs or /dev/net/tun)
                 49,  // bind
                 50,  // listen
                 90,  // chmod
                 91,  // fchmod
+                257, // openat
                 268, // fchmodat
+                307, // sendmmsg
+                437, // openat2
                 452, // fchmodat2
             ]);
             allow_nrs.extend_from_slice(&[
@@ -822,17 +872,14 @@ pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
                 16,  // ioctl (USBDEVFS_* on pre-opened usbfs FD + TUNSETCARRIER + FIONBIO)
                 43,  // accept (pre-bound control.sock)
                 53,  // socketpair
-                56,  // clone (nusb / async worker)
                 87,  // unlink (clean up control.sock on exit)
                 218, // set_tid_address
-                257, // openat (confined by Landlock to /run/nexum-eth)
                 262, // newfstatat
                 263, // unlinkat
                 273, // set_robust_list
                 288, // accept4 (pre-bound control.sock)
                 293, // pipe2
                 332, // statx
-                435, // clone3
             ]);
         }
     }
@@ -844,7 +891,7 @@ pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
     // Ensure no overlap: kill wins
     allow_nrs.retain(|nr| !kill_nrs.contains(nr));
 
-    let mut prog: Vec<SockFilter> = Vec::with_capacity(kill_nrs.len() + allow_nrs.len() + 8);
+    let mut prog: Vec<SockFilter> = Vec::with_capacity(kill_nrs.len() + allow_nrs.len() + 32);
     // 0: load seccomp_data.arch (offset 4)
     prog.push(SockFilter {
         code: BPF_LD | BPF_W | BPF_ABS,
@@ -873,27 +920,156 @@ pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
         jf: 0,
         k: 0,
     });
-    // 4: kill x32 ABI syscalls (nr >= X32_SYSCALL_BIT) immediately
-    let x32_check_idx = prog.len();
-    let kill_checks_start = x32_check_idx + 1;
+    // 4-5: kill x32 ABI syscalls (nr >= X32_SYSCALL_BIT) immediately
+    prog.push(SockFilter {
+        code: BPF_JMP | BPF_JGE | BPF_K,
+        jt: 0,
+        jf: 1,
+        k: X32_SYSCALL_BIT,
+    });
+    prog.push(SockFilter {
+        code: BPF_RET | BPF_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_KILL_PROCESS,
+    });
+
+    // Block B: mmap(9) and mprotect(10) — enforce W^X / no PROT_EXEC (args[2] at offsets 32..36).
+    // On fallthrough (nr != 9 && nr != 10), accumulator A still holds nr.
+    prog.push(SockFilter {
+        code: BPF_JMP | BPF_JEQ | BPF_K,
+        jt: 1, // jump to LD args[2]_lo
+        jf: 0,
+        k: 9, // mmap
+    });
+    prog.push(SockFilter {
+        code: BPF_JMP | BPF_JEQ | BPF_K,
+        jt: 0, // fall into LD args[2]_lo
+        jf: 6, // skip the 6-instruction prot check block
+        k: 10, // mprotect
+    });
+    prog.push(SockFilter {
+        code: BPF_LD | BPF_W | BPF_ABS,
+        jt: 0,
+        jf: 0,
+        k: 32, // args[2] low 32 bits (prot)
+    });
+    prog.push(SockFilter {
+        code: BPF_JMP | BPF_JSET | BPF_K,
+        jt: 2, // PROT_EXEC set -> RET KILL_PROCESS
+        jf: 0,
+        k: PROT_EXEC_BIT,
+    });
+    prog.push(SockFilter {
+        code: BPF_LD | BPF_W | BPF_ABS,
+        jt: 0,
+        jf: 0,
+        k: 36, // args[2] high 32 bits
+    });
+    prog.push(SockFilter {
+        code: BPF_JMP | BPF_JEQ | BPF_K,
+        jt: 1, // high bits == 0 -> RET ALLOW
+        jf: 0,
+        k: 0,
+    });
+    prog.push(SockFilter {
+        code: BPF_RET | BPF_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_KILL_PROCESS,
+    });
+    prog.push(SockFilter {
+        code: BPF_RET | BPF_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ALLOW,
+    });
+
+    // Block C: For thread-spawning profiles, return ENOSYS on clone3(435) (forcing glibc/std to fall
+    // back to clone(56)) and validate clone(56) flags (args[0] at offsets 16..20) to permit ONLY
+    // in-process threads (CLONE_THREAD|CLONE_VM|CLONE_SIGHAND) and KILL fork/CLONE_NEW*/PTRACE!
+    // On fallthrough (nr != 435 && nr != 56), accumulator A still holds nr.
+    if allow_filtered_thread_clone {
+        prog.push(SockFilter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 0,
+            jf: 1,
+            k: 435, // clone3
+        });
+        prog.push(SockFilter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ERRNO_ENOSYS,
+        });
+        prog.push(SockFilter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 0, // enter clone args[0] check
+            jf: 8, // skip 8-instruction clone check block
+            k: 56, // clone
+        });
+        prog.push(SockFilter {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: 20, // args[0] high 32 bits
+        });
+        prog.push(SockFilter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 0,
+            jf: 4, // non-zero high bits -> RET KILL_PROCESS
+            k: 0,
+        });
+        prog.push(SockFilter {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: 16, // args[0] low 32 bits (flags)
+        });
+        prog.push(SockFilter {
+            code: BPF_JMP | BPF_JSET | BPF_K,
+            jt: 2, // any CLONE_NEW*/PTRACE/UNTRACED -> RET KILL_PROCESS
+            jf: 0,
+            k: CLONE_FORBIDDEN_MASK,
+        });
+        prog.push(SockFilter {
+            code: BPF_ALU | BPF_AND | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: CLONE_REQUIRED_THREAD_MASK,
+        });
+        prog.push(SockFilter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 1, // has CLONE_THREAD|CLONE_VM|CLONE_SIGHAND -> RET ALLOW
+            jf: 0,
+            k: CLONE_REQUIRED_THREAD_MASK,
+        });
+        prog.push(SockFilter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_KILL_PROCESS,
+        });
+        prog.push(SockFilter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        });
+    }
+
+    let kill_checks_start = prog.len();
     let allow_checks_start = kill_checks_start + kill_nrs.len();
     let ret_eperm_idx = allow_checks_start + allow_nrs.len();
     let ret_kill_idx = ret_eperm_idx + 1;
     let ret_allow_idx = ret_eperm_idx + 2;
 
-    if ret_allow_idx - x32_check_idx - 1 > u8::MAX as usize {
+    if ret_allow_idx - kill_checks_start > u8::MAX as usize {
         bail!(
             "Seccomp BPF jump offset exceeds u8::MAX ({})",
-            ret_allow_idx - x32_check_idx - 1
+            ret_allow_idx - kill_checks_start
         );
     }
-
-    prog.push(SockFilter {
-        code: BPF_JMP | BPF_JGE | BPF_K,
-        jt: (ret_kill_idx - x32_check_idx - 1) as u8,
-        jf: 0,
-        k: X32_SYSCALL_BIT,
-    });
 
     for (i, &nr) in kill_nrs.iter().enumerate() {
         let cur = kill_checks_start + i;
@@ -1109,11 +1285,12 @@ mod tests {
             );
         }
 
-        // Test 6: WifiVfio, BtVhci, BtHost, and EthUsb all explicitly kill socket() and chmod() with SIGSYS
+        // Test 6: WifiVfio, BtVhci, BtHost, BleHost, and EthUsb all explicitly kill socket() and chmod() with SIGSYS
         for prof in [
             SeccompProfile::WifiVfio,
             SeccompProfile::BtVhci,
             SeccompProfile::BtHost,
+            SeccompProfile::BleHost,
             SeccompProfile::EthUsb,
         ] {
             for kill_chmod in [false, true] {
@@ -1165,5 +1342,89 @@ mod tests {
         let mut status7 = 0;
         unsafe { libc::waitpid(pid7, &mut status7, 0) };
         assert!(libc::WIFEXITED(status7) && libc::WEXITSTATUS(status7) == 0);
+
+        // Test 8: clone3 -> ENOSYS fallback lets std::thread::spawn work under WifiVfio, while
+        // fork via clone(SIGCHLD), namespace via clone(CLONE_NEWUSER|SIGCHLD), and PROT_EXEC mmap
+        // are all killed with SIGSYS; EthUsb also kills openat().
+        let pid8a = unsafe { libc::fork() };
+        assert!(pid8a >= 0);
+        if pid8a == 0 {
+            apply_seccomp(SeccompProfile::WifiVfio).expect("WifiVfio seccomp");
+            let h = std::thread::spawn(|| 42u32);
+            assert_eq!(h.join().unwrap(), 42);
+            unsafe { libc::_exit(0) };
+        }
+        let mut status8a = 0;
+        unsafe { libc::waitpid(pid8a, &mut status8a, 0) };
+        assert!(
+            libc::WIFEXITED(status8a) && libc::WEXITSTATUS(status8a) == 0,
+            "std::thread::spawn must succeed via clone3->ENOSYS->clone fallback (status={status8a})"
+        );
+
+        for case in 0..4u8 {
+            let pid8b = unsafe { libc::fork() };
+            assert!(pid8b >= 0);
+            if pid8b == 0 {
+                let prof = if case == 3 {
+                    SeccompProfile::EthUsb
+                } else {
+                    SeccompProfile::WifiVfio
+                };
+                apply_seccomp(prof).expect("seccomp");
+                match case {
+                    0 => {
+                        // fork bypass via raw clone(SIGCHLD, 0, ...)
+                        unsafe {
+                            libc::syscall(
+                                libc::SYS_clone,
+                                libc::SIGCHLD as libc::c_ulong,
+                                0usize,
+                                0usize,
+                                0usize,
+                                0usize,
+                            );
+                        }
+                    }
+                    1 => {
+                        // user namespace bypass via raw clone(CLONE_NEWUSER | SIGCHLD, 0, ...)
+                        unsafe {
+                            libc::syscall(
+                                libc::SYS_clone,
+                                (libc::CLONE_NEWUSER | libc::SIGCHLD) as libc::c_ulong,
+                                0usize,
+                                0usize,
+                                0usize,
+                                0usize,
+                            );
+                        }
+                    }
+                    2 => {
+                        // RWX / PROT_EXEC mmap must be killed
+                        unsafe {
+                            libc::mmap(
+                                std::ptr::null_mut(),
+                                4096,
+                                libc::PROT_READ | libc::PROT_EXEC,
+                                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                                -1,
+                                0,
+                            );
+                        }
+                    }
+                    _ => {
+                        // EthUsb kills openat
+                        let p = std::ffi::CString::new("/etc/passwd").unwrap();
+                        unsafe { libc::openat(libc::AT_FDCWD, p.as_ptr(), libc::O_RDONLY) };
+                    }
+                }
+                unsafe { libc::_exit(99) };
+            }
+            let mut status8b = 0;
+            unsafe { libc::waitpid(pid8b, &mut status8b, 0) };
+            assert!(
+                libc::WIFSIGNALED(status8b) && libc::WTERMSIG(status8b) == libc::SIGSYS,
+                "Seccomp kill case {case} must die with SIGSYS (status={status8b})"
+            );
+        }
     }
 }

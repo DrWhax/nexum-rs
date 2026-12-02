@@ -14,7 +14,7 @@ use nexum_netd::ipv6::{open_dhcpv6_udp_socket, open_icmpv6_ra_socket};
 use nexum_netd::netlink::{
     ManagedIfaceState, apply_lease_v4, apply_lease_v6, apply_static_profile,
     disable_kernel_accept_ra, discover_managed_links, flush_iface_default_routes_v6,
-    flush_interface_leases, flush_interface_v4_lease,
+    flush_interface_leases, flush_interface_v4_lease, flush_interface_v6_lease,
 };
 use futures::stream::StreamExt;
 use rtnetlink::constants::RTMGRP_LINK;
@@ -531,6 +531,13 @@ async fn run_supervisor(args: Args) -> Result<()> {
                                 } else {
                                     let prof = st.active_profile.clone();
                                     let _ = apply_static_profile(&nl_handle, st, &prof, &cfg.dnsd_socket).await;
+                                    if st.ipv6_permitted() {
+                                        let _ = send_sup_cmd(
+                                            &wrk_tx,
+                                            &SupToWorker::CarrierUp { iface: name },
+                                        )
+                                        .await;
+                                    }
                                 }
                             } else {
                                 let _ = send_sup_cmd(
@@ -592,10 +599,10 @@ async fn run_supervisor(args: Args) -> Result<()> {
                     }
                     WorkerToSup::LeaseV6Expired { iface } => {
                         let mut map = states.lock().await;
-                        if let Some(st) = map.get_mut(&iface) {
-                            flush_iface_default_routes_v6(&nl_handle, st.ifindex).await;
-                            st.ipv6_gw_expires = None;
-                            st.ipv6_lease = None;
+                        if let Some(st) = map.get_mut(&iface)
+                            && st.ipv6_permitted()
+                        {
+                            flush_interface_v6_lease(&nl_handle, st, &cfg.dnsd_socket).await;
                         }
                     }
                 }

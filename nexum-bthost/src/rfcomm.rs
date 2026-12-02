@@ -465,6 +465,10 @@ impl RfcommSession {
         let typ_byte = info[0];
         let mcc_type = typ_byte >> 2;
         let is_cmd = (typ_byte & 0x02) != 0;
+        // Reject 2-byte MCC length encoding (EA bit 0 == 0) rather than misinterpreting payload byte 0
+        if (info[1] & 0x01) == 0 {
+            return;
+        }
         let len = (info[1] >> 1) as usize;
         if info.len() < 2 + len {
             return;
@@ -488,7 +492,6 @@ impl RfcommSession {
                         return;
                     }
                     let credit_ok = conv_layer == 0xF0;
-                    self.credit_flow = credit_ok;
                     if let Some(existing) = self.dlcs.get_mut(&target_dlci) {
                         if !existing.open {
                             existing.mtu = peer_mtu;
@@ -507,17 +510,22 @@ impl RfcommSession {
                                 pending_tx: VecDeque::new(),
                             },
                         );
+                    } else {
+                        return;
+                    }
+                    if !self.dlcs.values().any(|d| d.open) {
+                        self.credit_flow = credit_ok;
                     }
                     let mut rsp = [0u8; 10];
                     rsp[0] = (MCC_PN << 2) | 0x01;
                     rsp[1] = (8 << 1) | 0x01;
                     rsp[2] = target_dlci;
-                    rsp[3] = if credit_ok { 0xE0 } else { 0x00 };
+                    rsp[3] = if self.credit_flow { 0xE0 } else { 0x00 };
                     rsp[4] = data[2];
                     rsp[5] = 0;
                     rsp[6..8].copy_from_slice(&peer_mtu.to_le_bytes());
                     rsp[8] = 0;
-                    rsp[9] = if credit_ok { INITIAL_CREDITS } else { 0 };
+                    rsp[9] = if self.credit_flow { INITIAL_CREDITS } else { 0 };
                     tx.push(build_rfcomm_frame(0, true, self.initiator, CTRL_UIH, None, &rsp));
                 } else {
                     // Only transmit SABM if target_dlci is a pending outbound DLC we initiated!

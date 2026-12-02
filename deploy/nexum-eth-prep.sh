@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
 
 # Root oneshot preparation helper for unprivileged `nexum-eth.service`.
 # Pre-creates persistent TAP `eth-rs0` owned by dedicated `nexum-eth:nexum-eth` with

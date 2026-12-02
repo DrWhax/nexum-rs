@@ -76,6 +76,10 @@ pub struct ValidatedLeaseV4 {
 pub struct ValidatedLeaseV6 {
     pub iface: String,
     pub addresses: Vec<(Ipv6Addr, u8, u32, u32)>, // (addr, prefix_len, preferred_lft, valid_lft)
+    /// Link-local source address of the router that sent this RA (used per RFC 4861 §6.3.4 so a
+    /// `router_lifetime == 0` RA from a different router cannot withdraw the active default route).
+    #[serde(default)]
+    pub router_src: Option<Ipv6Addr>,
     pub gateway: Option<Ipv6Addr>,
     pub router_lifetime_secs: u16,
     pub dns_servers: Vec<Ipv6Addr>,
@@ -133,16 +137,19 @@ fn is_forbidden_portal_ipv6(v6: Ipv6Addr) -> bool {
     if let Some(mapped) = v6.to_ipv4_mapped() {
         return is_forbidden_portal_ipv4(mapped);
     }
-    let seg = v6.segments();
-    // Reject deprecated IPv4-compatible IPv6 addresses (::a.b.c.d), unspecified (::), and loopback (::1)
-    if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
+    let ip = std::net::IpAddr::V6(v6);
+    if nexum_dnsd::resolver::is_always_forbidden_ip(ip)
+        || nexum_dnsd::resolver::is_tailscale_or_link_local_ip(ip)
+    {
         return true;
     }
-    v6.is_loopback()
-        || v6.is_unspecified()
-        || v6.is_multicast()
-        || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
-        || (seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0) // Tailscale fd7a:115c:a1e0::/48
+    let seg = v6.segments();
+    // Reject deprecated IPv4-compatible (::a.b.c.d), site-local (fec0::/10), RFC 8215 NAT64,
+    // and discard (100::/64) prefixes as well.
+    (seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0)
+        || (seg[0] & 0xffc0) == 0xfec0
+        || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001)
+        || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0)
 }
 
 /// Returns `true` if `label` looks like a numeric (decimal, octal, or `0x` hex) IPv4 component
@@ -225,6 +232,8 @@ pub fn captive_portal_host(url: &str) -> Option<String> {
     // Reject localhost / Tailnet MagicDNS names outright
     if trimmed_dot == "localhost"
         || trimmed_dot.ends_with(".localhost")
+        || trimmed_dot == "localhost.localdomain"
+        || trimmed_dot.ends_with(".localhost.localdomain")
         || trimmed_dot == "ip6-localhost"
         || trimmed_dot == "ip6-loopback"
         || trimmed_dot == "ts.net"

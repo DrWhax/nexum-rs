@@ -109,7 +109,7 @@ pub fn spawn_control_server(
     {
         let _ = std::fs::create_dir_all(parent);
     }
-    if sock_path.exists() {
+    if std::fs::symlink_metadata(&sock_path).is_ok() {
         let _ = std::fs::remove_file(&sock_path);
     }
 
@@ -213,7 +213,7 @@ pub fn spawn_control_server(
 
                 if let Ok(mut out) = serde_json::to_string(&resp) {
                     out.push('\n');
-                    let _ = stream.write_all(out.as_bytes()).await;
+                    let _ = timeout(Duration::from_secs(2), stream.write_all(out.as_bytes())).await;
                 }
             });
         }
@@ -256,21 +256,23 @@ async fn handle_request(ctx: &ControlContext, req: ControlRequest) -> ControlRes
         }
         ControlRequest::AllowAdd { addr } => match BdAddr::parse(&addr) {
             Ok(parsed) => {
-                let list = {
-                    let mut fw = ctx.firewall.lock().await;
-                    if !fw.config().allowlist.contains(&parsed)
-                        && fw.config().allowlist.len() >= MAX_ALLOWLIST_ENTRIES
-                    {
-                        return ControlResponse::Error {
-                            message: format!(
-                                "Allowlist full (max {MAX_ALLOWLIST_ENTRIES} entries)"
-                            ),
-                        };
-                    }
-                    fw.add_allow(parsed);
-                    fw.allowlist_sorted()
-                };
-                if let Err(e) = persist_allowlist(ctx.allow_file.as_deref(), &list) {
+                // Keep firewall lock held across persistence so concurrent AllowAdd/AllowRemove
+                // calls cannot reorder writes or resurrect a removed address on disk.
+                let mut fw = ctx.firewall.lock().await;
+                if !fw.config().allowlist.contains(&parsed)
+                    && fw.config().allowlist.len() >= MAX_ALLOWLIST_ENTRIES
+                {
+                    return ControlResponse::Error {
+                        message: format!(
+                            "Allowlist full (max {MAX_ALLOWLIST_ENTRIES} entries)"
+                        ),
+                    };
+                }
+                fw.add_allow(parsed);
+                let list = fw.allowlist_sorted();
+                let save_res = persist_allowlist(ctx.allow_file.as_deref(), &list);
+                drop(fw);
+                if let Err(e) = save_res {
                     return ControlResponse::Error {
                         message: format!("Added in memory, but failed saving allowlist file: {e}"),
                     };
@@ -281,12 +283,12 @@ async fn handle_request(ctx: &ControlContext, req: ControlRequest) -> ControlRes
         },
         ControlRequest::AllowRemove { addr } => match BdAddr::parse(&addr) {
             Ok(parsed) => {
-                let list = {
-                    let mut fw = ctx.firewall.lock().await;
-                    fw.remove_allow(parsed);
-                    fw.allowlist_sorted()
-                };
-                if let Err(e) = persist_allowlist(ctx.allow_file.as_deref(), &list) {
+                let mut fw = ctx.firewall.lock().await;
+                fw.remove_allow(parsed);
+                let list = fw.allowlist_sorted();
+                let save_res = persist_allowlist(ctx.allow_file.as_deref(), &list);
+                drop(fw);
+                if let Err(e) = save_res {
                     return ControlResponse::Error {
                         message: format!("Removed in memory, but failed saving allowlist file: {e}"),
                     };
@@ -362,11 +364,13 @@ fn persist_allowlist(path: Option<&std::path::Path>, list: &[BdAddr]) -> anyhow:
         body.push_str(&addr.to_string());
         body.push('\n');
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
     let mut f = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o640)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&tmp)?;
@@ -374,5 +378,11 @@ fn persist_allowlist(path: Option<&std::path::Path>, list: &[BdAddr]) -> anyhow:
     f.sync_all()?;
     drop(f);
     std::fs::rename(&tmp, path)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Ok(dir) = std::fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
     Ok(())
 }

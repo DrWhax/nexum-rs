@@ -6,7 +6,7 @@
 use anyhow::{Context, Result, anyhow};
 use std::collections::HashMap;
 use zbus::blocking::{Connection, Proxy};
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
 #[derive(Debug, Clone)]
 pub struct BluezDevice {
@@ -180,8 +180,9 @@ impl BluezClient {
     }
 }
 
-/// Pair (if needed), mark Trusted, and Connect to a BlueZ device by object path.
-/// Intended to be called on a background thread since `Pair()` can take several seconds.
+/// Pair (if needed), verify `Paired` via D-Bus, and Connect to a BlueZ device.
+/// Does NOT blindly set `Trusted = true` (which would bypass `AuthorizeService` for all profiles
+/// including `/dev/uhid` HID keyboard injection).
 pub fn pair_trust_connect(device_path: &str, already_paired: bool) -> Result<()> {
     let conn = Connection::system().context("Failed connecting to system D-Bus")?;
     let dev = Proxy::new(&conn, "org.bluez", device_path, "org.bluez.Device1")?;
@@ -194,13 +195,20 @@ pub fn pair_trust_connect(device_path: &str, already_paired: bool) -> Result<()>
         }
     }
 
-    let props = Proxy::new(
+    let dev_props = Proxy::new(
         &conn,
         "org.bluez",
         device_path,
         "org.freedesktop.DBus.Properties",
     )?;
-    let _ = props.call::<_, _, ()>("Set", &("org.bluez.Device1", "Trusted", Value::Bool(true)));
+    let is_paired: bool = dev_props
+        .call::<_, _, OwnedValue>("Get", &("org.bluez.Device1", "Paired"))
+        .ok()
+        .and_then(|v| bool::try_from(v).ok())
+        .unwrap_or(false);
+    if !is_paired {
+        anyhow::bail!("BlueZ device is not Paired after Pair()");
+    }
 
     match dev.call::<_, _, ()>("Connect", &()) {
         Ok(()) => Ok(()),

@@ -1173,14 +1173,19 @@ async fn handle_hci_event(
             let was_inbound = state.inbound_accepted.remove(&addr).is_some();
             let was_outbound_pending = state.outbound_pending.remove(&addr).is_some();
             let was_outbound = !was_inbound && was_outbound_pending;
-            if state.peers.len() >= MAX_ACTIVE_PEERS
+            let allowed_peer = state.store.find_by_addr(addr).is_some() || state.pairing_open_for(addr);
+            if !allowed_peer
+                || state.peers.len() >= MAX_ACTIVE_PEERS
                 || state.peers.contains_key(&handle)
                 || state.peers.values().any(|p| p.addr == addr)
             {
-                warn!(%addr, handle, "Rejecting duplicate or over-limit BR/EDR ACL connection");
-                let _ = usb
-                    .send_hci_command(&cmd_disconnect(handle, REASON_REMOTE_USER_TERM))
-                    .await;
+                warn!(%addr, handle, allowed_peer, "Rejecting unauthorized, duplicate, or over-limit BR/EDR ACL connection");
+                let reason = if allowed_peer {
+                    REASON_REMOTE_USER_TERM
+                } else {
+                    REASON_INSUFFICIENT_SECURITY
+                };
+                let _ = usb.send_hci_command(&cmd_disconnect(handle, reason)).await;
                 return;
             }
             let stored = state.store.find_by_addr(addr);
@@ -1292,9 +1297,9 @@ async fn handle_hci_event(
             auth_req,
         } => {
             if state.pairing_open_for(addr) {
-                // Reject OOB_Data_Present != 0 (would bypass UserConfirmationRequest with local r=0!)
-                // and KeyboardOnly (0x02, unsupported Passkey Entry) immediately.
-                if oob_data_present != 0 || io_cap == IO_CAP_KEYBOARD_ONLY {
+                // Reject OOB_Data_Present != 0 (would bypass UserConfirmationRequest with local r=0!),
+                // KeyboardOnly (0x02, unsupported Passkey Entry), and reserved io_cap > 0x03 immediately.
+                if oob_data_present != 0 || io_cap == IO_CAP_KEYBOARD_ONLY || io_cap > 0x03 {
                     warn!(
                         %addr,
                         io_cap,
@@ -1675,6 +1680,10 @@ async fn handle_hci_event(
             }
             if let Some(peer) = state.peers.remove(&handle) {
                 info!(addr = %peer.addr, handle, reason, "BR/EDR ACL disconnected");
+                state.remote_io_cap.remove(&peer.addr);
+                if state.pending_confirm.as_ref().is_some_and(|p| p.addr == peer.addr) {
+                    state.pending_confirm = None;
+                }
                 state.flow.release_handle(handle);
                 state.purge_handle_tx(handle);
                 state.teardown_peer_sco(peer.addr, usb, sco_opt).await;
@@ -2397,6 +2406,15 @@ async fn handle_control_request(
                     return BtHostResponse::Error {
                         message: format!("Device {mac} is already paired; remove it first to re-pair"),
                     };
+                }
+                // Clear any stale SSP confirmation / cached remote IO capability from a previous pairing attempt
+                if let Some(prev) = state.pending_confirm.take() {
+                    let _ = usb.send_hci_command(&cmd_user_confirm_reply(prev.addr, false)).await;
+                }
+                state.remote_io_cap.clear();
+                for p in state.peers.values_mut() {
+                    p.ssp_active = false;
+                    p.ssp_user_confirmed = false;
                 }
                 let clamped = secs.clamp(10, 300);
                 state.pairing_until = Some(Instant::now() + Duration::from_secs(clamped));

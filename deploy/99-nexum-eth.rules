@@ -2,8 +2,8 @@
 # (e.g. Realtek RTL8153 0bda:8153, RTL8156B 0bda:8156, or any standard USB CDC-NCM/ECM dongle)
 # and automatically start `nexum-eth.service` on hotplug!
 # Install to: /etc/udev/rules.d/99-nexum-eth.rules
-SUBSYSTEM=="usb", ATTR{idVendor}=="0bda", ATTR{idProduct}=="8153", GROUP="nexum-eth", MODE="0660", TAG+="systemd", ENV{SYSTEMD_WANTS}="nexum-eth.service"
-SUBSYSTEM=="usb", ATTR{idVendor}=="0bda", ATTR{idProduct}=="8156", GROUP="nexum-eth", MODE="0660", TAG+="systemd", ENV{SYSTEMD_WANTS}="nexum-eth.service"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0bda", ATTR{idProduct}=="8153", GROUP="nexum-eth", MODE="0660", TAG+="systemd", ENV{SYSTEMD_WANTS}="nexum-eth.service"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0bda", ATTR{idProduct}=="8156", GROUP="nexum-eth", MODE="0660", TAG+="systemd", ENV{SYSTEMD_WANTS}="nexum-eth.service"
 # Match only dedicated USB CDC-NCM (02/0d/00) or CDC-ECM (02/06/00) Ethernet adapters —
-# NOT CDC-ACM serial modems and NOT composite HID/Storage/Audio/CCID/ADB devices!
-SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{ID_USB_INTERFACES}=="*:020d00:*|*:020600:*", ENV{ID_USB_INTERFACES}!="*:03*|*:08*|*:01*|*:0b*|*:ff*", GROUP="nexum-eth", MODE="0660", TAG+="systemd", ENV{SYSTEMD_WANTS}="nexum-eth.service"
+# NOT CDC-ACM serial modems and NOT composite HID/Storage/Audio/CCID/Video/Imaging/Wireless/DFU/ADB devices!
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{ID_USB_INTERFACES}=="*:020d00:*|*:020600:*", ENV{ID_USB_INTERFACES}!="*:01*|*:0202*|*:03*|*:06*|*:07*|*:08*|*:0b*|*:0e*|*:e0*|*:fe*|*:ff*", GROUP="nexum-eth", MODE="0660", TAG+="systemd", ENV{SYSTEMD_WANTS}="nexum-eth.service"

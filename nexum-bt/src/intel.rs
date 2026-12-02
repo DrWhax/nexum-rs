@@ -697,24 +697,28 @@ async fn wait_cmd_complete(
 }
 
 fn validate_secure_send_result(payload: &[u8]) -> Result<()> {
-    if payload.len() >= 4 {
-        let result = payload[0];
-        let opcode = u16::from_le_bytes([payload[1], payload[2]]);
-        let status = payload[3];
-        debug!(
-            result,
-            opcode = format_args!("0x{:04x}", opcode),
-            status,
-            "Intel secure_send_result event"
+    if payload.len() < 4 {
+        bail!(
+            "Truncated Intel secure_send_result vendor event ({} bytes, expected >= 4)",
+            payload.len()
         );
-        if result != 0 || status != 0 {
-            bail!(
-                "Intel firmware download failed (result=0x{:02x}, opcode=0x{:04x}, status=0x{:02x})",
-                result,
-                opcode,
-                status
-            );
-        }
+    }
+    let result = payload[0];
+    let opcode = u16::from_le_bytes([payload[1], payload[2]]);
+    let status = payload[3];
+    debug!(
+        result,
+        opcode = format_args!("0x{:04x}", opcode),
+        status,
+        "Intel secure_send_result event"
+    );
+    if result != 0 || status != 0 {
+        bail!(
+            "Intel firmware download failed (result=0x{:02x}, opcode=0x{:04x}, status=0x{:02x})",
+            result,
+            opcode,
+            status
+        );
     }
     Ok(())
 }

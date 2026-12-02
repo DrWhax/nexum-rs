@@ -823,7 +823,44 @@ impl HciFirewall {
                             };
                         }
                     }
+                    // Drop handle-bearing LE Meta subevents targeting blocked handles before /dev/vhci:
+                    // 0x03 Connection Update Complete (status + handle@2..4),
+                    // 0x04 Read Remote Features Complete (status + handle@2..4),
+                    // 0x05 Long Term Key Request (handle@1..3),
+                    // 0x06 Remote Connection Parameter Request (handle@1..3),
+                    // 0x07 Data Length Change (handle@1..3),
+                    // 0x0c PHY Update Complete (status + handle@2..4)
+                    0x03 | 0x04 | 0x0c if params.len() >= 4 => {
+                        let handle = u16::from_le_bytes([params[2], params[3]]) & 0x0fff;
+                        if self.blocked_handles.contains(&handle) {
+                            return Verdict::Drop {
+                                reason: "le_meta_event_for_blocked_handle",
+                                reply_cmd: None,
+                            };
+                        }
+                    }
+                    0x05 | 0x06 | 0x07 if params.len() >= 3 => {
+                        let handle = u16::from_le_bytes([params[1], params[2]]) & 0x0fff;
+                        if self.blocked_handles.contains(&handle) {
+                            return Verdict::Drop {
+                                reason: "le_meta_event_for_blocked_handle",
+                                reply_cmd: None,
+                            };
+                        }
+                    }
                     _ => {}
+                }
+            }
+            // Drop handle-bearing classic/common HCI events targeting blocked handles before /dev/vhci:
+            // 0x08 Encryption Change, 0x0b Read Remote Supported Features, 0x0c Read Remote Version,
+            // 0x20 Page Scan Repetition Mode? (addr), 0x30 Encryption Key Refresh Complete, 0x59 Encryption Change v2
+            0x08 | 0x0b | 0x0c | 0x30 | 0x59 if params.len() >= 3 => {
+                let handle = u16::from_le_bytes([params[1], params[2]]) & 0x0fff;
+                if self.blocked_handles.contains(&handle) {
+                    return Verdict::Drop {
+                        reason: "hci_event_for_blocked_handle",
+                        reply_cmd: None,
+                    };
                 }
             }
             _ => {}

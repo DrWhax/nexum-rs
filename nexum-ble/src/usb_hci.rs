@@ -90,22 +90,40 @@ impl embedded_io::Read for SliceReader<'_> {
     }
 }
 
+/// HCI opcodes intercepted on the standalone `nexum-ble` USB transport.
+const OP_SET_EVENT_MASK_PAGE_2: u16 = 0x0c63;
+const OP_LE_SET_EVENT_MASK: u16 = 0x2001;
+/// Unused LE advertising report subevents (nexum-ble connects strictly via Filter Accept List).
+const LE_ADV_REPORT_EVENT_MASK_BITS: u64 = (1 << 1) | (1 << 10) | (1 << 12) | (1 << 14);
+
+fn is_unused_le_adv_event(evt: &[u8]) -> bool {
+    evt.len() >= 3 && evt[0] == 0x3e && matches!(evt[2], 0x02 | 0x0b | 0x0d | 0x0f)
+}
+
 impl Transport for UsbHciTransport {
     async fn read<'a, P: PacketToHost<'a>>(&self, rx: &'a mut [u8]) -> Result<P, Self::Error> {
-        let mut channels = self.rx.lock().await;
-        let UsbRxChannels { events, acl } = &mut *channels;
-        let (kind, frame) = tokio::select! {
-            biased;
-            maybe_evt = events.recv() => {
-                let evt = maybe_evt.ok_or_else(|| UsbHciError("USB Interrupt IN closed".into()))?;
-                (PacketKind::Event, evt)
+        let (kind, frame) = loop {
+            let mut channels = self.rx.lock().await;
+            let UsbRxChannels { events, acl } = &mut *channels;
+            let (kind, frame) = tokio::select! {
+                biased;
+                maybe_evt = events.recv() => {
+                    let evt = maybe_evt.ok_or_else(|| UsbHciError("USB Interrupt IN closed".into()))?;
+                    (PacketKind::Event, evt)
+                }
+                maybe_acl = acl.recv() => {
+                    let acl = maybe_acl.ok_or_else(|| UsbHciError("USB Bulk IN closed".into()))?;
+                    (PacketKind::AclData, acl)
+                }
+            };
+            drop(channels);
+
+            if kind == PacketKind::Event && is_unused_le_adv_event(&frame) {
+                trace!(subevt = frame[2], "Dropping unused LE advertising report before trouble-host");
+                continue;
             }
-            maybe_acl = acl.recv() => {
-                let acl = maybe_acl.ok_or_else(|| UsbHciError("USB Bulk IN closed".into()))?;
-                (PacketKind::AclData, acl)
-            }
+            break (kind, frame);
         };
-        drop(channels);
 
         trace!(?kind, len = frame.len(), "USB -> trouble-host HCI packet");
 
@@ -117,14 +135,37 @@ impl Transport for UsbHciTransport {
     async fn write<P: PacketToController>(&self, val: &P) -> Result<(), Self::Error> {
         let mut writer = VecWriter(zeroize::Zeroizing::new(Vec::with_capacity(val.size())));
         val.write_hci(&mut writer)?;
-        let payload = writer.0;
+        let mut payload = writer.0;
         trace!(kind = ?P::KIND, len = payload.len(), "trouble-host -> USB HCI packet");
         match P::KIND {
-            PacketKind::Cmd => self
-                .usb
-                .send_hci_command(&payload)
-                .await
-                .map_err(|e| UsbHciError(format!("send_hci_command failed: {e}"))),
+            PacketKind::Cmd => {
+                if payload.len() >= 3 {
+                    let opcode = u16::from_le_bytes([payload[0], payload[1]]);
+                    if opcode == OP_SET_EVENT_MASK_PAGE_2 {
+                        // trouble-host 0.8.0 unmasks EncryptionChangeV2 (bit 25) but only handles
+                        // EncryptionChangeV1 (0x08). Clear bit 25 so BT 5.1+ controllers emit V1!
+                        if payload.len() != 11 || payload[2] != 8 {
+                            return Err(UsbHciError(
+                                "Malformed HCI_Set_Event_Mask_Page_2 command".into(),
+                            ));
+                        }
+                        let mut mask = u64::from_le_bytes(payload[3..11].try_into().unwrap());
+                        mask &= !(1u64 << 25);
+                        payload[3..11].copy_from_slice(&mask.to_le_bytes());
+                    } else if opcode == OP_LE_SET_EVENT_MASK
+                        && payload.len() == 11
+                        && payload[2] == 8
+                    {
+                        let mut mask = u64::from_le_bytes(payload[3..11].try_into().unwrap());
+                        mask &= !LE_ADV_REPORT_EVENT_MASK_BITS;
+                        payload[3..11].copy_from_slice(&mask.to_le_bytes());
+                    }
+                }
+                self.usb
+                    .send_hci_command(&payload)
+                    .await
+                    .map_err(|e| UsbHciError(format!("send_hci_command failed: {e}")))
+            }
             PacketKind::AclData => self
                 .usb
                 .send_bulk_out(&payload)

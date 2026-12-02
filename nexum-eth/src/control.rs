@@ -104,7 +104,7 @@ pub fn bind_control_socket(
     {
         let _ = std::fs::create_dir_all(parent);
     }
-    if sock_path.exists() {
+    if std::fs::symlink_metadata(sock_path).is_ok() {
         let _ = std::fs::remove_file(sock_path);
     }
     let listener = std::os::unix::net::UnixListener::bind(sock_path)
@@ -124,6 +124,8 @@ pub fn spawn_control_server(
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CLIENTS));
 
     Ok(tokio::spawn(async move {
+        let mut last_reject_log: Option<std::time::Instant> = None;
+        let mut suppressed_rejects: u64 = 0;
         loop {
             let (stream, _) = match listener.accept().await {
                 Ok(v) => v,
@@ -139,7 +141,22 @@ pub fn spawn_control_server(
             };
             let allowed = peer_uid == 0 || control_uid.is_some_and(|u| peer_uid == u);
             if !allowed {
-                warn!(peer_uid, "SECURITY: Rejected unauthorized nexum-eth control peer");
+                let should_log = last_reject_log
+                    .map(|t| t.elapsed() >= Duration::from_secs(5))
+                    .unwrap_or(true);
+                if should_log {
+                    warn!(
+                        peer_uid,
+                        suppressed = suppressed_rejects,
+                        "SECURITY: Rejected unauthorized nexum-eth control peer"
+                    );
+                    last_reject_log = Some(std::time::Instant::now());
+                    suppressed_rejects = 0;
+                } else {
+                    suppressed_rejects = suppressed_rejects.saturating_add(1);
+                }
+                // Brief sleep yields the single-threaded Tokio runtime back to USB packet forwarding.
+                tokio::time::sleep(Duration::from_millis(5)).await;
                 continue;
             }
             let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {

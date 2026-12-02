@@ -83,16 +83,12 @@ pub fn send_request(sock_path: &Path, req: &ControlRequest) -> Result<DaemonStat
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
 
-    let mut wire = serde_json::to_string(req)?;
-    wire.push('\n');
-    let write_res = stream.write_all(wire.as_bytes()).and_then(|_| stream.flush());
-    // Scrub serialized JSON request buffer (may contain Wi-Fi passphrase) immediately after send
-    unsafe {
-        for b in wire.as_bytes_mut() {
-            std::ptr::write_volatile(b, 0);
-        }
-    }
-    write_res?;
+    let mut wire = zeroize::Zeroizing::new(Vec::with_capacity(512));
+    serde_json::to_writer(&mut *wire, req)?;
+    wire.push(b'\n');
+    stream.write_all(&wire)?;
+    stream.flush()?;
+    drop(wire);
 
     let mut reader = BufReader::new(stream).take(MAX_IPC_RESPONSE_BYTES);
     let mut line = String::new();
@@ -254,16 +250,12 @@ pub fn send_wifi_request(req: &WifiControlRequest) -> Result<WifiDaemonStatus> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
 
-    let mut wire = serde_json::to_string(req)?;
-    wire.push('\n');
-    let write_res = stream.write_all(wire.as_bytes()).and_then(|_| stream.flush());
-    // Scrub serialized JSON request buffer (may contain Wi-Fi passphrase) immediately after send
-    unsafe {
-        for b in wire.as_bytes_mut() {
-            std::ptr::write_volatile(b, 0);
-        }
-    }
-    write_res?;
+    let mut wire = zeroize::Zeroizing::new(Vec::with_capacity(512));
+    serde_json::to_writer(&mut *wire, req)?;
+    wire.push(b'\n');
+    stream.write_all(&wire)?;
+    stream.flush()?;
+    drop(wire);
 
     let mut reader = BufReader::new(stream).take(MAX_IPC_RESPONSE_BYTES);
     let mut line = String::new();
@@ -435,15 +427,22 @@ pub fn validate_portal_url(url: &str) -> Result<String> {
 pub fn open_captive_portal(url: &str, secs: u64) -> Result<DnsDaemonStatus> {
     let clean = validate_portal_url(url)?;
     let st = send_dnsd_request(&DnsControlRequest::EnableCaptivePortal { secs })?;
-    Command::new("/usr/bin/xdg-open")
-        .arg(&clean)
-        .spawn()
-        .with_context(|| {
-            format!(
-                "Enabled captive DNS mode, but failed launching /usr/bin/xdg-open for {}",
-                sanitize_display(&clean, 128)
-            )
-        })?;
+    let mut child = match Command::new("/usr/bin/xdg-open").arg(&clean).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = send_dnsd_request(&DnsControlRequest::DisableCaptivePortal);
+            return Err(e).with_context(|| {
+                format!(
+                    "Failed launching /usr/bin/xdg-open for {} (rolled back captive DNS mode)",
+                    sanitize_display(&clean, 128)
+                )
+            });
+        }
+    };
+    // Reap xdg-open in a detached thread so the long-lived tray never leaks zombie processes.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
     Ok(st)
 }
 

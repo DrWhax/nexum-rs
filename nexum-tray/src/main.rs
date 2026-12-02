@@ -139,24 +139,40 @@ impl SharedState {
     }
 
     fn resolve_exe_path() -> PathBuf {
+        let is_trusted_exe = |p: &std::path::Path| -> bool {
+            if !p.is_absolute() {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let Ok(meta) = std::fs::symlink_metadata(p) else {
+                    return false;
+                };
+                if !meta.file_type().is_file() {
+                    return false;
+                }
+                let uid = meta.uid();
+                let euid = unsafe { libc::geteuid() };
+                (uid == 0 || uid == euid) && (meta.mode() & 0o022) == 0
+            }
+            #[cfg(not(unix))]
+            {
+                p.is_file()
+            }
+        };
         if let Ok(exe) = std::env::current_exe() {
             // On Linux, upgrading the binary on disk causes `/proc/self/exe` to end with
             // `" (deleted)"`, which fails `execve` with ENOENT until the tray restarts.
             let raw = exe.to_string_lossy();
             if let Some(stripped) = raw.strip_suffix(" (deleted)") {
                 let live = PathBuf::from(stripped);
-                if live.exists() {
+                if is_trusted_exe(&live) {
                     return live;
                 }
             }
-            if exe.exists() {
+            if is_trusted_exe(&exe) {
                 return exe;
-            }
-        }
-        if let Some(arg0) = std::env::args_os().next() {
-            let p = PathBuf::from(arg0);
-            if p.exists() {
-                return p;
             }
         }
         PathBuf::from("/usr/local/bin/nexum-tray")

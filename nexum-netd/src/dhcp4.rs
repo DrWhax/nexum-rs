@@ -290,7 +290,12 @@ pub fn parse_dhcpv4_ethernet(
         _ => None,
     };
     let dns_servers = match msg.opts().get(OptionCode::DomainNameServer) {
-        Some(DhcpOption::DomainNameServer(list)) => list.iter().copied().take(4).collect(),
+        Some(DhcpOption::DomainNameServer(list)) => list
+            .iter()
+            .copied()
+            .filter(|&ip| is_allowed_ipv4_dns_server(ip))
+            .take(4)
+            .collect(),
         _ => Vec::new(),
     };
     let domain = match msg.opts().get(OptionCode::DomainName) {
@@ -395,6 +400,21 @@ fn cidr_overlaps(a_start: u32, a_end: u32, b_net: Ipv4Addr, b_prefix: u8) -> boo
     a_start <= b_end && b_start <= a_end
 }
 
+/// Returns `true` if a DHCPv4-offered DNS server IP is safe to accept (rejecting loopback,
+/// unspecified, link-local, multicast, broadcast, `0.0.0.0/8`, Class E `>= 240/4`, and Tailscale /
+/// CGNAT `100.64.0.0/10`).
+pub fn is_allowed_ipv4_dns_server(dns: Ipv4Addr) -> bool {
+    let dnso = dns.octets();
+    !(dns.is_unspecified()
+        || dns.is_loopback()
+        || dns.is_link_local()
+        || dns.is_multicast()
+        || dns.is_broadcast()
+        || dnso[0] == 0
+        || dnso[0] >= 240
+        || (dnso[0] == 100 && (dnso[1] & 0xc0) == 64))
+}
+
 /// Strict security validation for DHCPv4 leases — enforced in BOTH worker and supervisor!
 pub fn validate_lease_v4(lease: &ValidatedLeaseV4) -> Result<()> {
     let ip = lease.address;
@@ -472,15 +492,7 @@ pub fn validate_lease_v4(lease: &ValidatedLeaseV4) -> Result<()> {
         );
     }
     for &dns in &lease.dns_servers {
-        let dnso = dns.octets();
-        if dns.is_unspecified()
-            || dns.is_loopback()
-            || dns.is_link_local()
-            || dns.is_multicast()
-            || dns.is_broadcast()
-            || dnso[0] == 0
-            || dnso[0] >= 240
-        {
+        if !is_allowed_ipv4_dns_server(dns) {
             bail!("Refusing forbidden IPv4 DNS server {dns}");
         }
     }

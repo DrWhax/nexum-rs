@@ -11,7 +11,6 @@ pub const CDC_REQ_SET_NTB_INPUT_SIZE: u8 = 0x86;
 
 const NTH16_SIG: [u8; 4] = *b"NCMH";
 const NDP16_SIG_NOCRC: [u8; 4] = *b"NCM0";
-const NDP16_SIG_CRC: [u8; 4] = *b"NCM1";
 
 const MAX_NDP_CHAIN_HOPS: usize = 16;
 const MAX_FRAMES_PER_NTB: usize = 64;
@@ -171,7 +170,9 @@ pub fn unpack_ntb16(buf: &[u8]) -> Vec<&[u8]> {
             break;
         }
         let sig = &block[ndp_idx..ndp_idx + 4];
-        if sig != NDP16_SIG_NOCRC && sig != NDP16_SIG_CRC {
+        // nexum-eth configures non-CRC NCM mode (`NCM0`); reject `NCM1` frames that carry an
+        // unstripped 4-byte trailing CRC-32 per USB CDC-NCM 1.0 §3.3.1.
+        if sig != NDP16_SIG_NOCRC {
             break;
         }
         let ndp_len = u16::from_le_bytes([block[ndp_idx + 4], block[ndp_idx + 5]]) as usize;

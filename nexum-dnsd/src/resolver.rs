@@ -78,9 +78,12 @@ fn parse_blocklist_line(raw_line: &str) -> Option<String> {
         return None;
     }
     let candidate = if let Some(rest) = line.strip_prefix("||") {
-        // AdGuard / ABP syntax: `||tracker.example.com^` (ignore regex/path/option filters)
-        let dom = rest.split('^').next().unwrap_or("");
-        if dom.contains('/') || dom.contains('*') || dom.contains('$') {
+        // AdGuard / ABP syntax: strictly pure domain rules `||tracker.example.com^`
+        // (reject path/option/negation filters like `||cdn.example.com^/a.js` or `^$third-party`!)
+        let Some(dom) = rest.strip_suffix('^') else {
+            return None;
+        };
+        if dom.contains('/') || dom.contains('*') || dom.contains('$') || dom.contains('^') {
             return None;
         }
         dom
@@ -262,6 +265,19 @@ impl DotCircuitBreaker {
     }
 
     pub fn choose(&mut self, now: Instant, has_doh: bool) -> TransportChoice {
+        self.choose_with_probe(now, has_doh, true)
+    }
+
+    /// Like `choose`, but when `allow_probe` is `false` (e.g. RFC 6761 special-use names like
+    /// `localhost.` / `invalid.` / `onion.` answered locally by `hickory-resolver`'s `CachingClient`
+    /// without touching the network), refuse to initiate a `HalfOpenProbe` so local answers cannot
+    /// falsely transition `DohFallback` back to `DotPrimary`.
+    pub fn choose_with_probe(
+        &mut self,
+        now: Instant,
+        has_doh: bool,
+        allow_probe: bool,
+    ) -> TransportChoice {
         if !has_doh {
             return TransportChoice::TryDot { is_probe: false };
         }
@@ -271,7 +287,7 @@ impl DotCircuitBreaker {
                 retry_dot_at,
                 backoff_secs,
             } => {
-                if now >= retry_dot_at {
+                if allow_probe && now >= retry_dot_at {
                     self.state = UpstreamTransportState::HalfOpenProbe {
                         backoff_secs,
                         started_at: now,
@@ -286,7 +302,7 @@ impl DotCircuitBreaker {
                 started_at,
             } => {
                 // Safety valve in case an in-flight probe task was cancelled before reporting
-                if now.saturating_duration_since(started_at) >= Duration::from_secs(10) {
+                if allow_probe && now.saturating_duration_since(started_at) >= Duration::from_secs(10) {
                     self.state = UpstreamTransportState::HalfOpenProbe {
                         backoff_secs,
                         started_at: now,
@@ -412,6 +428,9 @@ pub enum RouteKind {
 pub struct DnsEngine {
     cfg: DnsConfig,
     dot_resolver: TokioResolver,
+    /// Uncached DoT resolver (`cache_size = 0`) used exclusively for `HalfOpenProbe` so cached
+    /// or RFC 6761 answers can never falsely reset the DoT circuit breaker while port 853 is blocked.
+    dot_probe_resolver: TokioResolver,
     doh_resolver: Option<TokioResolver>,
     dot_circuit: std::sync::Mutex<DotCircuitBreaker>,
     static_splits: Vec<StaticSplitEntry>,
@@ -463,7 +482,7 @@ fn build_doh_resolver(upstreams: &[DohUpstream], dnssec: bool) -> Option<TokioRe
     Some(builder.build().expect("valid DoH resolver config"))
 }
 
-fn build_dot_resolver(upstreams: &[DotUpstream], dnssec: bool) -> TokioResolver {
+fn build_dot_resolver(upstreams: &[DotUpstream], dnssec: bool, cache_size: u64) -> TokioResolver {
     let servers: Vec<NameServerConfig> = upstreams
         .iter()
         .map(|up| {
@@ -475,7 +494,7 @@ fn build_dot_resolver(upstreams: &[DotUpstream], dnssec: bool) -> TokioResolver 
     let rcfg = ResolverConfig::from_name_servers(servers);
     let mut opts = ResolverOpts::default();
     opts.validate = dnssec;
-    opts.cache_size = 2048;
+    opts.cache_size = cache_size;
     opts.use_hosts_file = ResolveHosts::Never;
     opts.timeout = Duration::from_secs(4);
     opts.attempts = 2;
@@ -503,9 +522,9 @@ fn build_split_resolver(servers: &[SocketAddr], source_ips: &[IpAddr], domains: 
                  plaintext queries leave via the default gateway. Set source_ips to this host's tailnet IPs."
             );
         }
-        return build_plain_resolver_from(servers, |_| Some(None));
+        return build_plain_resolver_from(servers, None, |_| Some(None));
     }
-    build_plain_resolver_from(servers, |addr| {
+    build_plain_resolver_from(servers, None, |addr| {
         let src = source_ips.iter().find(|ip| ip.is_ipv4() == addr.is_ipv4());
         if src.is_none() {
             warn!(%addr, "Dropping split-DNS server with no same-family source_ip");
@@ -515,13 +534,20 @@ fn build_split_resolver(servers: &[SocketAddr], source_ips: &[IpAddr], domains: 
 }
 
 fn build_plain_resolver(servers: &[SocketAddr]) -> TokioResolver {
-    build_plain_resolver_from(servers, |_| Some(None))
+    // Clamp in-memory cache TTL for untrusted plaintext LAN/Captive-Portal resolvers to
+    // MAX_UNTRUSTED_ROUTE_TTL (30s) so poisoned answers cannot stick in cache for 24h!
+    build_plain_resolver_from(
+        servers,
+        Some(Duration::from_secs(MAX_UNTRUSTED_ROUTE_TTL as u64)),
+        |_| Some(None),
+    )
 }
 
 /// `bind_for(server)` returns `None` to drop the server, `Some(None)` for no explicit source,
 /// or `Some(Some(addr))` to bind queries to `addr`.
 fn build_plain_resolver_from(
     servers: &[SocketAddr],
+    max_ttl: Option<Duration>,
     bind_for: impl Fn(SocketAddr) -> Option<Option<SocketAddr>>,
 ) -> TokioResolver {
     let ns_list: Vec<NameServerConfig> = servers
@@ -541,6 +567,8 @@ fn build_plain_resolver_from(
     let mut opts = ResolverOpts::default();
     opts.validate = false;
     opts.cache_size = 512;
+    opts.positive_max_ttl = max_ttl;
+    opts.negative_max_ttl = max_ttl;
     opts.use_hosts_file = ResolveHosts::Never;
     opts.timeout = Duration::from_secs(2);
     opts.attempts = 2;
@@ -716,6 +744,108 @@ pub fn is_rebinding_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Extract the target domain name carried by indirection records (`HTTPS`/`SVCB` `target_name`,
+/// `CNAME`, `DNAME`, `SRV`, `MX`) so public routes cannot pivot browsers/clients into private
+/// Tailnet/LAN/localhost split-DNS domains to bypass DNS rebinding protection.
+pub fn extract_record_target_name(data: &RData) -> Option<hickory_resolver::proto::rr::Name> {
+    let target = match data {
+        RData::HTTPS(https) => https.0.target_name.clone(),
+        RData::SVCB(svcb) => svcb.target_name.clone(),
+        RData::CNAME(c) => c.0.clone(),
+        RData::ANAME(a) => a.0.clone(),
+        RData::SRV(s) => s.target.clone(),
+        RData::MX(m) => m.exchange.clone(),
+        _ => return None,
+    };
+    if target.is_root() {
+        return None;
+    }
+    Some(target)
+}
+
+/// Label-aware DNS suffix check using parsed wire `Name` labels (`zone_of`) so escaped literal
+/// dots inside a label (e.g. `evil\.lan.`) can never masquerade as label separators.
+pub fn name_matches_suffix(name: &hickory_resolver::proto::rr::Name, suffix: &str) -> bool {
+    if suffix.is_empty() {
+        return false;
+    }
+    let Ok(zone) = hickory_resolver::proto::rr::Name::from_ascii(suffix) else {
+        return false;
+    };
+    if zone.is_root() {
+        return false;
+    }
+    zone.zone_of(&name.to_lowercase())
+}
+
+/// Returns `true` for RFC 6761 special-use zones synthesized locally by `hickory-resolver`'s
+/// `CachingClient` BEFORE contacting any upstream resolver (even when `cache_size = 0`).
+pub fn is_rfc6761_local_name(name: &hickory_resolver::proto::rr::Name) -> bool {
+    name_matches_suffix(name, "localhost.")
+        || name_matches_suffix(name, "invalid.")
+        || name_matches_suffix(name, "onion.")
+        || name_matches_suffix(name, "127.in-addr.arpa.")
+        || name_matches_suffix(
+            name,
+            "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa.",
+        )
+}
+
+/// Verify that every non-CNAME answer record in `answers` is reachable from `qname` via an
+/// unbroken chain of `Proof::Secure` CNAME records (or matches `qname` directly with `Proof::Secure`).
+/// Prevents `hickory-resolver`'s `CachingClient` from causing a false `AD=1` when an unsigned
+/// domain CNAME-chains to an already-cached signed target and drops the insecure CNAME!
+pub fn answer_chain_authentic(
+    qname: &hickory_resolver::proto::rr::Name,
+    answers: &[Record],
+) -> bool {
+    use hickory_resolver::proto::dnssec::Proof;
+    use hickory_resolver::proto::rr::RecordType;
+
+    let mut allowed_owners = vec![qname.to_lowercase()];
+    let mut progressed = true;
+    while progressed && allowed_owners.len() < 16 {
+        progressed = false;
+        for rec in answers {
+            if rec.record_type() == RecordType::CNAME
+                && rec.proof == Proof::Secure
+                && let RData::CNAME(target) = &rec.data
+            {
+                let owner = rec.name.to_lowercase();
+                let tgt = target.0.to_lowercase();
+                if allowed_owners.contains(&owner) && !allowed_owners.contains(&tgt) {
+                    allowed_owners.push(tgt);
+                    progressed = true;
+                }
+            }
+        }
+    }
+
+    let mut saw_target = false;
+    for rec in answers {
+        let rtype = rec.record_type();
+        if matches!(
+            rtype,
+            RecordType::RRSIG | RecordType::NSEC | RecordType::NSEC3 | RecordType::CNAME
+        ) {
+            continue;
+        }
+        saw_target = true;
+        if rec.proof != Proof::Secure || !allowed_owners.contains(&rec.name.to_lowercase()) {
+            return false;
+        }
+    }
+    // If the query itself was for CNAME (only CNAME records in answers), ensure qname was directly answered securely
+    if !saw_target {
+        return answers.iter().any(|r| {
+            r.record_type() == RecordType::CNAME
+                && r.proof == Proof::Secure
+                && r.name.to_lowercase() == qname.to_lowercase()
+        });
+    }
+    true
+}
+
 /// Exact DNS domain suffix match (`qname` and `suffix` must be lowercase with trailing dot).
 pub fn domain_matches_suffix(qname: &str, suffix: &str) -> bool {
     if suffix.is_empty() {
@@ -731,7 +861,8 @@ pub fn domain_matches_suffix(qname: &str, suffix: &str) -> bool {
 
 impl DnsEngine {
     pub fn new(cfg: DnsConfig) -> Self {
-        let dot_resolver = build_dot_resolver(&cfg.dot_upstreams, cfg.dnssec);
+        let dot_resolver = build_dot_resolver(&cfg.dot_upstreams, cfg.dnssec, 2048);
+        let dot_probe_resolver = build_dot_resolver(&cfg.dot_upstreams, cfg.dnssec, 0);
         let doh_resolver = build_doh_resolver(&cfg.doh_upstreams, cfg.dnssec);
         let static_splits = cfg
             .split_dns
@@ -771,6 +902,7 @@ impl DnsEngine {
             blocklist,
             cfg,
             dot_resolver,
+            dot_probe_resolver,
             doh_resolver,
             dot_circuit: std::sync::Mutex::new(DotCircuitBreaker::new()),
             static_splits,
@@ -829,6 +961,13 @@ impl DnsEngine {
     pub async fn disable_captive_portal(&self) {
         if self.captive.write().await.take().is_some() {
             info!("Captive Portal DNS mode DISABLED (resumed encrypted DoT)");
+            // Flush untrusted LAN resolver caches so captive-portal redirects cannot linger
+            let dyn_map = self.dynamic_dns.read().await;
+            for entry in dyn_map.values() {
+                if let Some(r) = &entry.resolver {
+                    r.clear_cache();
+                }
+            }
         }
     }
 
@@ -892,12 +1031,12 @@ impl DnsEngine {
             warn!(iface = %iface, "SECURITY: Rejected invalid interface name in SetDynamicDns");
             return;
         }
-        // Filter out loopback/unspecified/multicast (including IPv4-mapped/compatible forms such as
-        // `::ffff:127.0.0.53`) to prevent DNS forwarding loops and redirection to local services.
+        // Filter out loopback/unspecified/multicast/Tailscale/link-local (including all IPv6
+        // embedded forms) so a rogue hotspot cannot redirect LAN/captive queries to local or Tailnet hosts.
         let valid_servers: Vec<IpAddr> = servers
             .into_iter()
             .map(|ip| ip.to_canonical())
-            .filter(|ip| !is_always_forbidden_ip(*ip))
+            .filter(|ip| !is_always_forbidden_ip(*ip) && !is_tailscale_or_link_local_ip(*ip))
             .take(4)
             .collect();
         // SECURITY: Only allow safe private/local suffixes from untrusted DHCP/RA advertisements
@@ -988,14 +1127,27 @@ impl DnsEngine {
     }
 
     pub async fn captive_remaining_secs(&self) -> u64 {
-        let mut guard = self.captive.write().await;
-        if let Some(c) = guard.as_ref() {
-            let now = boottime_now();
-            if now < c.until_boot {
-                return (c.until_boot - now).as_secs().max(1);
+        let expired = {
+            let mut guard = self.captive.write().await;
+            if let Some(c) = guard.as_ref() {
+                let now = boottime_now();
+                if now < c.until_boot {
+                    return (c.until_boot - now).as_secs().max(1);
+                }
+                *guard = None;
+                info!("Captive Portal DNS mode EXPIRED — resumed encrypted DoT");
+                true
+            } else {
+                false
             }
-            *guard = None;
-            info!("Captive Portal DNS mode EXPIRED — resumed encrypted DoT");
+        };
+        if expired {
+            let dyn_map = self.dynamic_dns.read().await;
+            for entry in dyn_map.values() {
+                if let Some(r) = &entry.resolver {
+                    r.clear_cache();
+                }
+            }
         }
         0
     }
@@ -1110,9 +1262,22 @@ impl DnsEngine {
             return resp.to_vec().ok();
         }
 
+        // RFC 6891 §6.1.3: respond with BADVERS and a clean version-0 OPT if EDNS version > 0.
+        if req.edns.as_ref().is_some_and(|e| e.version() > 0) {
+            resp.add_query(req.queries[0].clone());
+            resp.metadata.response_code = ResponseCode::BADVERS;
+            let mut opt = hickory_resolver::proto::op::Edns::new();
+            opt.set_max_payload(MAX_UDP_DNS_LEN as u16);
+            resp.set_edns(opt);
+            return resp.to_vec().ok();
+        }
+
         let query = req.queries[0].clone();
         resp.add_query(query.clone());
-        let qname_lower = query.name().to_lowercase().to_utf8();
+        // Use ASCII punycode (`to_ascii`, NOT `to_utf8`) so `xn--...` blocklists & split-DNS
+        // rules match consistently and use `name_matches_suffix` (label-aware) for routing!
+        let qname_name = query.name().to_lowercase();
+        let qname_lower = qname_name.to_ascii();
         let qtype = query.query_type();
         let client_dnssec_ok = req
             .edns
@@ -1126,7 +1291,7 @@ impl DnsEngine {
         let mut best_suffix_len = 0usize;
         for entry in &self.static_splits {
             for suf in &entry.domains {
-                if domain_matches_suffix(&qname_lower, suf) && suf.len() > best_suffix_len {
+                if name_matches_suffix(&qname_name, suf) && suf.len() > best_suffix_len {
                     best_suffix_len = suf.len();
                     chosen = Some((
                         RouteKind::TailscaleSplit,
@@ -1138,7 +1303,7 @@ impl DnsEngine {
         }
 
         // 2. Dynamic LAN split-DNS (active lowest-metric interface's search domains)
-        if chosen.is_none() {
+        let active_lan_domains: Vec<String> = {
             let dyn_map = self.dynamic_dns.read().await;
             let best_lan = dyn_map
                 .values()
@@ -1147,19 +1312,24 @@ impl DnsEngine {
             if let Some(lan) = best_lan
                 && let Some(r) = &lan.resolver
             {
-                let matches_lan = lan
-                    .search_domains
-                    .iter()
-                    .any(|suf| domain_matches_suffix(&qname_lower, suf))
-                    || domain_matches_suffix(&qname_lower, "lan.")
-                    || domain_matches_suffix(&qname_lower, "home.arpa.");
-                if matches_lan {
-                    chosen = Some((RouteKind::LanSplit, true, r.clone()));
-                } else if self.captive_remaining_secs().await > 0 {
-                    chosen = Some((RouteKind::CaptivePortal, true, r.clone()));
+                if chosen.is_none() {
+                    let matches_lan = lan
+                        .search_domains
+                        .iter()
+                        .any(|suf| name_matches_suffix(&qname_name, suf))
+                        || name_matches_suffix(&qname_name, "lan.")
+                        || name_matches_suffix(&qname_name, "home.arpa.");
+                    if matches_lan {
+                        chosen = Some((RouteKind::LanSplit, true, r.clone()));
+                    } else if self.captive_remaining_secs().await > 0 {
+                        chosen = Some((RouteKind::CaptivePortal, true, r.clone()));
+                    }
                 }
+                lan.search_domains.clone()
+            } else {
+                Vec::new()
             }
-        }
+        };
 
         // 3. Default: encrypted DNS-over-TLS/DoH + DNSSEC (check in-memory blocklist first!)
         let (route_kind, allow_private, resolver) = chosen.unwrap_or_else(|| {
@@ -1193,7 +1363,12 @@ impl DnsEngine {
 
         let lookup_res = if route_kind == RouteKind::EncryptedDot {
             let has_doh = self.doh_resolver.is_some();
-            let choice = self.dot_circuit.lock().unwrap().choose(Instant::now(), has_doh);
+            let is_local_rfc6761 = is_rfc6761_local_name(&qname_name);
+            let choice = self.dot_circuit.lock().unwrap().choose_with_probe(
+                Instant::now(),
+                has_doh,
+                !is_local_rfc6761,
+            );
             match choice {
                 TransportChoice::UseDohDirect => {
                     // Circuit breaker open (or another query is already probing DoT):
@@ -1207,9 +1382,10 @@ impl DnsEngine {
                 }
                 TransportChoice::TryDot { is_probe } => {
                     let dot_attempt = if is_probe {
+                        // Use the 0-cache probe resolver so cached/local hits never falsely mark DoT recovered!
                         match tokio::time::timeout(
                             Duration::from_secs(DOT_PROBE_TIMEOUT_SECS),
-                            self.dot_resolver.lookup(query.name().clone(), qtype),
+                            self.dot_probe_resolver.lookup(query.name().clone(), qtype),
                         )
                         .await
                         {
@@ -1220,15 +1396,17 @@ impl DnsEngine {
                         Some(self.dot_resolver.lookup(query.name().clone(), qtype).await)
                     };
 
+                    // Only genuine transport/timeout errors trip the DoT -> DoH circuit breaker;
+                    // SERVFAIL, REFUSED, DNSSEC-Bogus, NXDOMAIN, and NODATA stay on DoT!
                     let dot_is_transport_err = match &dot_attempt {
                         None => true,
                         Some(Ok(_)) => false,
-                        Some(Err(e)) => !e.is_nx_domain() && !e.is_no_records_found(),
+                        Some(Err(e)) => e.is_transport_error(),
                     };
 
                     if !dot_is_transport_err {
                         self.queries_encrypted_dot.fetch_add(1, Ordering::Relaxed);
-                        if self.dot_circuit.lock().unwrap().on_dot_success() {
+                        if !is_local_rfc6761 && self.dot_circuit.lock().unwrap().on_dot_success() {
                             info!(
                                 qname = %qname_lower,
                                 "DoT (port 853) recovered; switched back from DoH fallback to DotPrimary"
@@ -1272,7 +1450,17 @@ impl DnsEngine {
                 let block_tailscale_and_ll =
                     matches!(route_kind, RouteKind::LanSplit | RouteKind::CaptivePortal);
                 let cap_ttl = matches!(route_kind, RouteKind::LanSplit | RouteKind::CaptivePortal);
+                let check_cname_blocklist = route_kind == RouteKind::EncryptedDot
+                    && self.blocklist_enabled.load(Ordering::Relaxed);
                 let mut rebind_blocked = false;
+                let mut cname_cloaked = false;
+                // Compute cryptographic DNSSEC summary on the UNSTRIPPED lookup answers BEFORE
+                // filtering NSEC/NSEC3/RRSIG!
+                let raw_dnssec_secure = !lookup.answers().is_empty()
+                    && hickory_resolver::proto::dnssec::DnssecSummary::from_records(
+                        lookup.answers().iter(),
+                    ) == hickory_resolver::proto::dnssec::DnssecSummary::Secure
+                    && answer_chain_authentic(&qname_name, lookup.answers());
                 let mut records: Vec<Record> = Vec::new();
                 for rec in lookup.answers() {
                     // RFC 4035 §3.2.1: omit DNSSEC meta-records unless client requested DO=1 or queried them
@@ -1287,6 +1475,48 @@ impl DnsEngine {
                         )
                     {
                         continue;
+                    }
+                    // Block CNAME cloaking against the in-memory domain blocklist
+                    if check_cname_blocklist
+                        && let RData::CNAME(c) = &rec.data
+                        && is_domain_blocked(&c.0.to_lowercase().to_ascii(), &self.blocklist)
+                    {
+                        cname_cloaked = true;
+                        break;
+                    }
+                    // Block DNS rebinding pivots via HTTPS/SVCB target_name, CNAME, DNAME, SRV, MX
+                    // pointing into localhost, LAN, or private split-DNS (e.g. Tailnet) zones!
+                    if enforce_rebind
+                        && let Some(target_name) = extract_record_target_name(&rec.data)
+                    {
+                        let targets_private_zone =
+                            name_matches_suffix(&target_name, "localhost.")
+                                || name_matches_suffix(&target_name, "localhost.localdomain.")
+                                || name_matches_suffix(&target_name, "ip6-localhost.")
+                                || name_matches_suffix(&target_name, "ip6-loopback.")
+                                || name_matches_suffix(&target_name, "local.")
+                                || name_matches_suffix(&target_name, "lan.")
+                                || name_matches_suffix(&target_name, "home.arpa.")
+                                || active_lan_domains
+                                    .iter()
+                                    .any(|s| name_matches_suffix(&target_name, s))
+                                || self.static_splits.iter().any(|sp| {
+                                    sp.allow_private_answers
+                                        && sp
+                                            .domains
+                                            .iter()
+                                            .any(|s| name_matches_suffix(&target_name, s))
+                                });
+                        if targets_private_zone {
+                            rebind_blocked = true;
+                            warn!(
+                                qname = %qname_lower,
+                                target = %target_name,
+                                ?rtype,
+                                "SECURITY: Blocked DNS rebinding target-name pivot into private/local zone"
+                            );
+                            continue;
+                        }
                     }
                     let rec_ips = extract_record_ips(&rec.data);
                     if enforce_rebind
@@ -1323,34 +1553,40 @@ impl DnsEngine {
                     }
                     records.push(rec);
                 }
-                if rebind_blocked {
-                    self.blocked_rebinding.fetch_add(1, Ordering::Relaxed);
-                    // Mutated RRset must NEVER carry stale RRSIGs or AD=1!
-                    records.retain(|r| {
-                        r.record_type() != hickory_resolver::proto::rr::RecordType::RRSIG
-                    });
-                }
-                if rebind_blocked && records.is_empty() {
-                    resp.metadata.response_code = ResponseCode::Refused;
+                if cname_cloaked {
+                    self.blocked_domains.fetch_add(1, Ordering::Relaxed);
+                    debug!(qname = %qname_lower, ?qtype, "Blocked CNAME-cloaked domain via blocklist (NXDOMAIN)");
+                    resp.metadata.response_code = ResponseCode::NXDomain;
                 } else {
-                    // RFC 4035 §3.2.3 & RFC 6840 §5.8: NEVER trust upstream's raw wire AD flag!
-                    // hickory-resolver 0.26 stores cryptographic DNSSEC proofs per-record in
-                    // `record.proof`, so derive AD=1 strictly from local `DnssecSummary::Secure`
-                    // across the unmutated answer set!
-                    let locally_secure = !rebind_blocked
-                        && !records.is_empty()
-                        && hickory_resolver::proto::dnssec::DnssecSummary::from_records(
-                            records.iter(),
-                        ) == hickory_resolver::proto::dnssec::DnssecSummary::Secure;
-                    if route_kind == RouteKind::EncryptedDot
-                        && self.cfg.dnssec
-                        && locally_secure
-                        && client_wants_ad
-                    {
-                        resp.metadata.authentic_data = true;
+                    if rebind_blocked {
+                        self.blocked_rebinding.fetch_add(1, Ordering::Relaxed);
+                        // Mutated RRset must NEVER carry stale RRSIGs or AD=1!
+                        records.retain(|r| {
+                            r.record_type() != hickory_resolver::proto::rr::RecordType::RRSIG
+                        });
                     }
-                    resp.add_answers(records);
-                    resp.metadata.response_code = ResponseCode::NoError;
+                    // If rebind stripping left no address/target-bearing records (e.g. only dangling
+                    // intermediate CNAMEs when qtype != CNAME), return REFUSED with empty answers!
+                    let only_dangling_cnames = qtype != hickory_resolver::proto::rr::RecordType::CNAME
+                        && !records
+                            .iter()
+                            .any(|r| r.record_type() != hickory_resolver::proto::rr::RecordType::CNAME);
+                    if rebind_blocked && (records.is_empty() || only_dangling_cnames) {
+                        resp.metadata.response_code = ResponseCode::Refused;
+                    } else {
+                        // RFC 4035 §3.2.3 & RFC 6840 §5.8: derive AD=1 strictly from unstripped
+                        // local cryptographic DnssecSummary::Secure + verified qname->answer chain!
+                        if route_kind == RouteKind::EncryptedDot
+                            && self.cfg.dnssec
+                            && !rebind_blocked
+                            && raw_dnssec_secure
+                            && client_wants_ad
+                        {
+                            resp.metadata.authentic_data = true;
+                        }
+                        resp.add_answers(records);
+                        resp.metadata.response_code = ResponseCode::NoError;
+                    }
                 }
             }
             Err(e) => {
@@ -1366,16 +1602,17 @@ impl DnsEngine {
             }
         }
 
-        // Preserve EDNS0 OPT record if client requested it
+        // Construct a clean version-0 EDNS0 OPT record (never cloning arbitrary client OPT blobs!)
         let max_udp = req
             .edns
             .as_ref()
             .map(|e| e.max_payload() as usize)
             .unwrap_or(512)
             .clamp(512, MAX_UDP_DNS_LEN);
-        if let Some(edns) = req.edns.as_ref() {
-            let mut resp_edns = edns.clone();
+        if req.edns.is_some() {
+            let mut resp_edns = hickory_resolver::proto::op::Edns::new();
             resp_edns.set_max_payload(max_udp as u16);
+            resp_edns.set_dnssec_ok(client_dnssec_ok && self.cfg.dnssec);
             resp.set_edns(resp_edns);
         }
 
@@ -1706,5 +1943,42 @@ ads.doubleclick.net
         assert!(!is_domain_blocked("tailscale.com.", &set));
         assert!(is_domain_blocked("evilgithub.com.", &set));
         assert!(is_domain_blocked("ads.doubleclick.net.", &set));
+    }
+
+    #[test]
+    fn rfc6761_local_names_cannot_probe_dot_and_root_suffix_never_matches() {
+        use hickory_resolver::proto::rr::Name;
+
+        let example = Name::from_ascii("example.com.").unwrap();
+        assert!(!name_matches_suffix(&example, "."));
+        assert!(!name_matches_suffix(&example, ""));
+        assert!(name_matches_suffix(&example, "com."));
+        assert!(name_matches_suffix(&example, "example.com."));
+
+        let escaped = Name::from_ascii(r"evil\.lan.").unwrap();
+        assert!(!name_matches_suffix(&escaped, "lan."));
+
+        assert!(is_rfc6761_local_name(&Name::from_ascii("localhost.").unwrap()));
+        assert!(is_rfc6761_local_name(&Name::from_ascii("foo.localhost.").unwrap()));
+        assert!(is_rfc6761_local_name(&Name::from_ascii("test.invalid.").unwrap()));
+        assert!(is_rfc6761_local_name(&Name::from_ascii("x.onion.").unwrap()));
+        assert!(is_rfc6761_local_name(&Name::from_ascii("1.0.0.127.in-addr.arpa.").unwrap()));
+        assert!(!is_rfc6761_local_name(&example));
+
+        let t0 = Instant::now();
+        let mut cb = DotCircuitBreaker::new();
+        assert_eq!(cb.on_dot_transport_failure(t0, true), Some(60));
+        let t60 = t0 + Duration::from_secs(60);
+        // Local RFC 6761 query must NOT trigger a HalfOpenProbe!
+        assert_eq!(
+            cb.choose_with_probe(t60, true, false),
+            TransportChoice::UseDohDirect
+        );
+        assert_eq!(cb.snapshot(t60).0, "doh_fallback");
+        // Real external query triggers HalfOpenProbe as expected
+        assert_eq!(
+            cb.choose_with_probe(t60, true, true),
+            TransportChoice::TryDot { is_probe: true }
+        );
     }
 }

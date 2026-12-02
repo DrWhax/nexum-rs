@@ -6,6 +6,7 @@
 
 use anyhow::{Result, bail};
 use nexum_bt::control::ControlRequest;
+use nexum_bthost::control::BtHostRequest;
 use nexum_dnsd::control::DnsControlRequest;
 use nexum_eth::control::EthControlRequest;
 use nexum_netd::ipc::{NetControlRequest, sanitize_display};
@@ -13,11 +14,10 @@ use nexum_wifi::control::WifiControlRequest;
 use serde::Serialize;
 use std::io::{IsTerminal, Read};
 use std::net::UdpSocket;
-use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::{bt_call, dns_call, eth_call, net_call, wifi_call};
+use crate::{bt_call, bthost_call, dns_call, eth_call, net_call, unit_is_active, wifi_call};
 
 const BLE_STATUS_PATH: &str = "/run/nexum-ble/status.json";
 const BLOCKLIST_PATH: &str = "/var/lib/nexum-dnsd/blocklist.txt";
@@ -158,13 +158,18 @@ fn check_kernel_modules(checks: &mut Vec<CheckItem>) {
     }
 }
 
-fn parse_proc_status_cap_eff(status_txt: &str) -> Option<String> {
+fn parse_proc_status_field(status_txt: &str, prefix: &str) -> Option<String> {
     for line in status_txt.lines() {
-        if let Some(rest) = line.strip_prefix("CapEff:") {
+        if let Some(rest) = line.strip_prefix(prefix) {
             return Some(rest.trim().to_string());
         }
     }
     None
+}
+
+#[cfg(test)]
+fn parse_proc_status_cap_eff(status_txt: &str) -> Option<String> {
+    parse_proc_status_field(status_txt, "CapEff:")
 }
 
 fn service_main_pid(unit: &str) -> Option<u32> {
@@ -183,12 +188,32 @@ fn is_zero_cap_hex(cap: &str) -> bool {
     !cap.is_empty() && cap.chars().all(|c| c == '0')
 }
 
+/// Independently verify from `/proc/{pid}/status` that a daemon has ZERO effective/permitted/ambient
+/// capabilities, `NoNewPrivs: 1`, and `Seccomp: 2` (BPF filter mode).
+fn check_pid_sandbox(pid: u32) -> Option<(bool, String)> {
+    let txt = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let cap_eff = parse_proc_status_field(&txt, "CapEff:")?;
+    let cap_prm = parse_proc_status_field(&txt, "CapPrm:").unwrap_or_default();
+    let cap_amb = parse_proc_status_field(&txt, "CapAmb:").unwrap_or_default();
+    let nnp = parse_proc_status_field(&txt, "NoNewPrivs:").unwrap_or_default();
+    let seccomp = parse_proc_status_field(&txt, "Seccomp:").unwrap_or_default();
+    let ok = is_zero_cap_hex(&cap_eff)
+        && is_zero_cap_hex(&cap_prm)
+        && is_zero_cap_hex(&cap_amb)
+        && nnp == "1"
+        && seccomp == "2";
+    let desc = if ok {
+        "CapEff/Prm/Amb=0, NNP=1, Seccomp=2".to_string()
+    } else {
+        format!("CapEff={cap_eff} CapPrm={cap_prm} CapAmb={cap_amb} NNP={nnp} Seccomp={seccomp}")
+    };
+    Some((ok, desc))
+}
+
 fn check_service_zero_cap(unit: &str) -> Option<(u32, bool, String)> {
     let pid = service_main_pid(unit)?;
-    let txt = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    let cap = parse_proc_status_cap_eff(&txt)?;
-    let is_zero = is_zero_cap_hex(&cap);
-    Some((pid, is_zero, cap))
+    let (ok, desc) = check_pid_sandbox(pid)?;
+    Some((pid, ok, desc))
 }
 
 fn check_daemons_and_sandboxes(checks: &mut Vec<CheckItem>) {
@@ -197,9 +222,9 @@ fn check_daemons_and_sandboxes(checks: &mut Vec<CheckItem>) {
         Ok(w) => {
             let cap_info = check_service_zero_cap("nexum-wifi.service");
             let (status, cap_str) = match &cap_info {
-                Some((_, true, _)) => (CheckStatus::Pass, "CapEff=0".to_string()),
-                Some((_, false, c)) => (CheckStatus::Fail, format!("CapEff={c}")),
-                None => (CheckStatus::Warn, "CapEff=unverified".to_string()),
+                Some((_, true, d)) => (CheckStatus::Pass, d.clone()),
+                Some((_, false, d)) => (CheckStatus::Fail, d.clone()),
+                None => (CheckStatus::Warn, "sandbox=unverified".to_string()),
             };
             let state_desc = if w.connected {
                 format!(
@@ -229,7 +254,15 @@ fn check_daemons_and_sandboxes(checks: &mut Vec<CheckItem>) {
     // 2. nexum-netd
     match net_call(&NetControlRequest::Status) {
         Ok(n) => {
-            let sandbox_ok = n.worker_zero_cap && n.landlock_abi > 0 && n.seccomp_active;
+            let worker_proc = check_pid_sandbox(n.worker_pid);
+            let worker_ok = match &worker_proc {
+                Some((ok, _)) => *ok,
+                None => n.worker_zero_cap,
+            };
+            let sandbox_ok = n.worker_zero_cap && worker_ok && n.landlock_abi > 0 && n.seccomp_active;
+            let worker_desc = worker_proc
+                .map(|(_, d)| d)
+                .unwrap_or_else(|| format!("CapEff=0={} (unverified)", n.worker_zero_cap));
             checks.push(CheckItem {
                 category: "daemon",
                 name: "nexum-netd".into(),
@@ -239,9 +272,8 @@ fn check_daemons_and_sandboxes(checks: &mut Vec<CheckItem>) {
                     CheckStatus::Fail
                 },
                 detail: format!(
-                    "worker PID {}, CapEff=0={}, Landlock v{}, Seccomp={}",
+                    "worker PID {} ({worker_desc}), Landlock v{}, Seccomp={}",
                     n.worker_pid,
-                    n.worker_zero_cap,
                     n.landlock_abi,
                     if n.seccomp_active { "ON" } else { "OFF" }
                 ),
@@ -261,11 +293,11 @@ fn check_daemons_and_sandboxes(checks: &mut Vec<CheckItem>) {
             let cap_info = check_service_zero_cap("nexum-dnsd.service");
             let sandbox_base = d.landlock_abi > 0 && d.seccomp_active;
             let (status, cap_desc) = match &cap_info {
-                Some((_, true, _)) if sandbox_base => (CheckStatus::Pass, "CapEff=0".to_string()),
-                Some((_, true, _)) => (CheckStatus::Fail, "CapEff=0".to_string()),
-                Some((_, false, c)) => (CheckStatus::Fail, format!("CapEff={c}")),
-                None if sandbox_base => (CheckStatus::Warn, "CapEff=unverified".to_string()),
-                None => (CheckStatus::Fail, "CapEff=unverified".to_string()),
+                Some((_, true, d)) if sandbox_base => (CheckStatus::Pass, d.clone()),
+                Some((_, true, d)) => (CheckStatus::Fail, d.clone()),
+                Some((_, false, d)) => (CheckStatus::Fail, d.clone()),
+                None if sandbox_base => (CheckStatus::Warn, "sandbox=unverified".to_string()),
+                None => (CheckStatus::Fail, "sandbox=unverified".to_string()),
             };
             checks.push(CheckItem {
                 category: "daemon",
@@ -287,33 +319,68 @@ fn check_daemons_and_sandboxes(checks: &mut Vec<CheckItem>) {
         }),
     }
 
-    // 4. nexum-bt / nexum-ble (Travel Mode)
-    if let Ok(b) = bt_call(&ControlRequest::Status) {
+    // 4. nexum-bthost (Dual-Mode) / nexum-bt (Full Mode) / nexum-ble (Travel Mode)
+    if let Ok(bh) = bthost_call(&BtHostRequest::Status) {
+        let cap_info = check_service_zero_cap("nexum-bthost.service");
+        let (status, cap_desc) = match &cap_info {
+            Some((_, true, d)) => (CheckStatus::Pass, d.clone()),
+            Some((_, false, d)) => (CheckStatus::Fail, d.clone()),
+            None => (CheckStatus::Warn, "sandbox=unverified".to_string()),
+        };
+        checks.push(CheckItem {
+            category: "daemon",
+            name: "nexum-bthost".into(),
+            status,
+            detail: format!(
+                "Dual-Mode (port {}, {} paired, {} BLE, {cap_desc})",
+                sanitize_display(&bh.usb_port, 16),
+                bh.paired_devices.len(),
+                bh.ble_devices.len()
+            ),
+        });
+    } else if let Ok(b) = bt_call(&ControlRequest::Status) {
+        let cap_info = check_service_zero_cap("nexum-bt.service");
+        let (status, cap_desc) = match &cap_info {
+            Some((_, true, d)) if b.allowlist_enforced => (CheckStatus::Pass, d.clone()),
+            Some((_, true, d)) => (CheckStatus::Warn, format!("{d}, allowlist NOT enforced")),
+            Some((_, false, d)) => (CheckStatus::Fail, d.clone()),
+            None if b.allowlist_enforced => (CheckStatus::Warn, "sandbox=unverified".to_string()),
+            None => (CheckStatus::Warn, "allowlist NOT enforced".to_string()),
+        };
         checks.push(CheckItem {
             category: "daemon",
             name: "nexum-bt".into(),
-            status: CheckStatus::Pass,
+            status,
             detail: format!(
-                "hci{}, port {}, allowlist={}, enforced={}",
+                "hci{}, port {}, allowlist={}, enforced={}, {cap_desc}",
                 b.hci_id,
                 sanitize_display(&b.usb_port, 24),
                 b.allowlist.len(),
                 b.allowlist_enforced
             ),
         });
-    } else if Path::new(BLE_STATUS_PATH).exists() {
+    } else if unit_is_active("nexum-ble.service") {
+        let cap_info = check_service_zero_cap("nexum-ble.service");
+        let (status, cap_desc) = match &cap_info {
+            Some((_, true, d)) => (CheckStatus::Pass, d.clone()),
+            Some((_, false, d)) => (CheckStatus::Fail, d.clone()),
+            None => (CheckStatus::Warn, "sandbox=unverified".to_string()),
+        };
+        let has_status = std::fs::symlink_metadata(BLE_STATUS_PATH)
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false);
         checks.push(CheckItem {
             category: "daemon",
             name: "nexum-ble".into(),
-            status: CheckStatus::Pass,
-            detail: "Travel Mode active (/run/nexum-ble/status.json present)".into(),
+            status,
+            detail: format!("Travel Mode active (status_file={has_status}, {cap_desc})"),
         });
     } else {
         checks.push(CheckItem {
             category: "daemon",
             name: "bluetooth".into(),
             status: CheckStatus::Warn,
-            detail: "Neither nexum-bt nor nexum-ble is active".into(),
+            detail: "Neither nexum-bthost, nexum-bt, nor nexum-ble is active".into(),
         });
     }
 
@@ -327,11 +394,11 @@ fn check_daemons_and_sandboxes(checks: &mut Vec<CheckItem>) {
         let cap_info = check_service_zero_cap("nexum-eth.service");
         let sandbox_base = e.landlock_abi > 0 && e.seccomp_active;
         let (status, cap_desc) = match &cap_info {
-            Some((_, true, _)) if sandbox_base => (CheckStatus::Pass, "CapEff=0".to_string()),
-            Some((_, true, _)) => (CheckStatus::Fail, "CapEff=0".to_string()),
-            Some((_, false, c)) => (CheckStatus::Fail, format!("CapEff={c}")),
-            None if sandbox_base => (CheckStatus::Warn, "CapEff=unverified".to_string()),
-            None => (CheckStatus::Fail, "CapEff=unverified".to_string()),
+            Some((_, true, d)) if sandbox_base => (CheckStatus::Pass, d.clone()),
+            Some((_, true, d)) => (CheckStatus::Fail, d.clone()),
+            Some((_, false, d)) => (CheckStatus::Fail, d.clone()),
+            None if sandbox_base => (CheckStatus::Warn, "sandbox=unverified".to_string()),
+            None => (CheckStatus::Fail, "sandbox=unverified".to_string()),
         };
         checks.push(CheckItem {
             category: "daemon",

@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
 
 # One-command atomic rollback from nexum-netd + nexum-dnsd back to NetworkManager + systemd-resolved.
 echo "Rolling back nexum-netd & nexum-dnsd -> NetworkManager & systemd-resolved..."
+systemctl disable --now nexum-dnsd-blocklist-update.timer 2>/dev/null || true
 systemctl disable --now nexum-netd.service 2>/dev/null || true
 systemctl disable --now nexum-dnsd.service nexum-dnsd.socket 2>/dev/null || true
 if [[ -f /etc/nsswitch.conf.nexum-bak ]]; then

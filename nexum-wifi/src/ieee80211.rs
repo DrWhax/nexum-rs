@@ -300,11 +300,13 @@ pub enum RxFrame {
         bssid: [u8; 6],
         reason: u16,
         protected: bool,
+        unicast: bool,
     },
     Disassoc {
         bssid: [u8; 6],
         reason: u16,
         protected: bool,
+        unicast: bool,
     },
     /// Beacon received from our currently associated AP (used for live RSSI & beacon-loss watchdog).
     Beacon {
@@ -748,20 +750,25 @@ fn parse_rx_mpdu_frame_checked(
                 bssid,
                 rssi_dbm: extract_mpdu_rssi(payload),
             }),
-            IEEE80211_STYPE_AUTH if body.len() >= 6 => Some(RxFrame::AuthResp {
+            // Auth, AssocResp, and Block-Ack/SA-Query Action frames are strictly unicast to our_mac!
+            IEEE80211_STYPE_AUTH if !is_bcast_dst && body.len() >= 6 => Some(RxFrame::AuthResp {
                 bssid,
                 algo: u16::from_le_bytes([body[0], body[1]]),
                 seq: u16::from_le_bytes([body[2], body[3]]),
                 status: u16::from_le_bytes([body[4], body[5]]),
                 body: body[6..].to_vec(),
             }),
-            IEEE80211_STYPE_ASSOC_RESP if body.len() >= 6 => Some(RxFrame::AssocResp {
-                bssid,
-                capability: u16::from_le_bytes([body[0], body[1]]),
-                status: u16::from_le_bytes([body[2], body[3]]),
-                aid: u16::from_le_bytes([body[4], body[5]]) & 0x3fff,
-            }),
-            IEEE80211_STYPE_ACTION if body.len() >= 2 && body[0] == IEEE80211_ACTION_CAT_BACK => {
+            IEEE80211_STYPE_ASSOC_RESP if !is_bcast_dst && body.len() >= 6 => {
+                Some(RxFrame::AssocResp {
+                    bssid,
+                    capability: u16::from_le_bytes([body[0], body[1]]),
+                    status: u16::from_le_bytes([body[2], body[3]]),
+                    aid: u16::from_le_bytes([body[4], body[5]]) & 0x3fff,
+                })
+            }
+            IEEE80211_STYPE_ACTION
+                if !is_bcast_dst && body.len() >= 2 && body[0] == IEEE80211_ACTION_CAT_BACK =>
+            {
                 match body[1] {
                     IEEE80211_BACK_ADDBA_REQ if body.len() >= 9 => {
                         let dialog_token = body[2];
@@ -808,7 +815,9 @@ fn parse_rx_mpdu_frame_checked(
                 }
             }
             IEEE80211_STYPE_ACTION
-                if body.len() >= 4 && body[0] == IEEE80211_ACTION_CAT_SA_QUERY =>
+                if !is_bcast_dst
+                    && body.len() >= 4
+                    && body[0] == IEEE80211_ACTION_CAT_SA_QUERY =>
             {
                 let transaction_id = [body[2], body[3]];
                 match body[1] {
@@ -829,11 +838,13 @@ fn parse_rx_mpdu_frame_checked(
                 bssid,
                 reason: u16::from_le_bytes([body[0], body[1]]),
                 protected: mgmt_protected,
+                unicast: !is_bcast_dst,
             }),
             IEEE80211_STYPE_DISASSOC if body.len() >= 2 => Some(RxFrame::Disassoc {
                 bssid,
                 reason: u16::from_le_bytes([body[0], body[1]]),
                 protected: mgmt_protected,
+                unicast: !is_bcast_dst,
             }),
             _ => None,
         };
@@ -2219,25 +2230,30 @@ fn rewrite_ndp_lladdr(ip6: &mut [u8], from_mac: [u8; 6], to_mac: [u8; 6]) {
     if ip6.len() < 48 || (ip6[0] >> 4) != 6 || ip6[6] != 58 {
         return;
     }
+    let payload_len = u16::from_be_bytes([ip6[4], ip6[5]]) as usize;
+    let icmp_end = 40usize.saturating_add(payload_len);
+    if payload_len < 8 || icmp_end > ip6.len() {
+        return;
+    }
     let icmp_type = ip6[40];
     let opt_start = match icmp_type {
         133 => 48, // Router Solicitation (8-byte header)
         135 | 136 => 64, // Neighbor Solicitation / Advertisement (24-byte header)
         _ => return,
     };
-    if ip6.len() < opt_start {
+    if icmp_end < opt_start {
         return;
     }
     let mut changed = false;
     let mut off = opt_start;
-    while off + 2 <= ip6.len() {
+    while off + 2 <= icmp_end {
         let opt_type = ip6[off];
         let opt_units = ip6[off + 1] as usize;
         if opt_units == 0 {
             break;
         }
         let opt_len = opt_units * 8;
-        if off + opt_len > ip6.len() {
+        if off + opt_len > icmp_end {
             break;
         }
         if (opt_type == 1 || opt_type == 2) && opt_len >= 8 && ip6[off + 2..off + 8] == from_mac {
@@ -2249,7 +2265,7 @@ fn rewrite_ndp_lladdr(ip6: &mut [u8], from_mac: [u8; 6], to_mac: [u8; 6]) {
     if changed {
         ip6[42] = 0;
         ip6[43] = 0;
-        let csum = icmpv6_checksum(&ip6[8..24], &ip6[24..40], &ip6[40..]);
+        let csum = icmpv6_checksum(&ip6[8..24], &ip6[24..40], &ip6[40..icmp_end]);
         ip6[42..44].copy_from_slice(&csum.to_be_bytes());
     }
 }

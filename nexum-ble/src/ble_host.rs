@@ -795,7 +795,7 @@ pub fn build_initial_status(
 /// `bt_hci::transport::Transport` (direct `UsbHciTransport` or dual-mode `BleMuxTransport`).
 pub async fn run_ble_hid_host<T>(
     transport: T,
-    bond_store: BondStore,
+    mut bond_store: BondStore,
     cfg: BleHostConfig,
     live_status: Option<Arc<std::sync::Mutex<BleUhidStatus>>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
@@ -862,7 +862,11 @@ where
         builder.set_random_address(local_addr).build()
     };
 
-    for bond in &bond_store.bonds {
+    // SECURITY: Strip peer IRKs IN PLACE on `bond_store.bonds` before loading into trouble-host
+    // AND before `bond_lock` is created so rollback paths (`expected_bond`) can never re-inject
+    // a pre-upgrade IRK into trouble-host RAM and cause a false `bond_intact` lockout!
+    for bond in &mut bond_store.bonds {
+        bond.identity.irk = None;
         if let Err(e) = stack.add_bond_information(bond.clone()) {
             warn!("Could not load stored BLE bond into stack: {e:?}");
         }
@@ -1098,14 +1102,15 @@ async fn run_hid_device_worker<'a, 'stack, C>(
                                 break;
                             }
                             // Verify trouble-host did NOT fall back to unauthenticated NoBonding
-                            // Just Works pairing (e.g. via BondLost or SecurityRequest(MITM=1))!
+                            // Just Works pairing AND no cross-device IRK could match this peer!
                             let bond_intact = expected_bond.as_ref().is_some_and(|exp| {
                                 stack.with_bond_information(|bonds| {
-                                    bonds.iter().any(|b| {
-                                        b.is_bonded
-                                            && b.identity.addr == exp.identity.addr
-                                            && b.ltk == exp.ltk
-                                    })
+                                    bonds.iter().all(|b| b.identity.irk.is_none())
+                                        && bonds.iter().any(|b| {
+                                            b.is_bonded
+                                                && b.identity.addr == exp.identity.addr
+                                                && b.ltk == exp.ltk
+                                        })
                                 })
                             });
                             if !bond_intact {
@@ -1124,38 +1129,51 @@ async fn run_hid_device_worker<'a, 'stack, C>(
                                 conn.disconnect();
                                 break;
                             };
-                            // CRITICAL: Prevent SMP IdentityAddressInformation (0x09) spoofing!
-                            // A malicious peripheral paired in mouse-only mode MUST NEVER be able to
-                            // claim another bonded device's identity address (e.g. a bonded keyboard)
-                            // and overwrite its LTK in trouble-host RAM or bonds.json!
-                            if new_bond.identity.addr != target_addr {
+                            // CRITICAL: Prevent SMP IdentityAddressInformation (0x09) spoofing AND
+                            // cross-device IRK forgery (trouble-host 0.8.0 resolve_address ignores
+                            // AddrKind::RANDOM, letting a forged IRK hijack another bonded device!).
+                            let mut bs = bond_lock.lock().await;
+                            let irk_cross_matches = new_bond.identity.irk.is_some_and(|irk| {
+                                bs.bonds.iter().any(|b| {
+                                    b.identity.addr != target_addr
+                                        && irk.resolve_address(&b.identity.addr.addr)
+                                })
+                            });
+                            if new_bond.identity.addr != target_addr || irk_cross_matches {
                                 warn!(
                                     %target,
-                                    "SECURITY: Rejecting BLE SMP IdentityAddressInformation mismatch (spoofed identity address) — rolling back RAM bond & disconnecting!"
+                                    addr_mismatch = (new_bond.identity.addr != target_addr),
+                                    irk_cross_matches,
+                                    "SECURITY: Rejecting BLE SMP spoofed identity address or cross-device forged IRK — rolling back RAM bond & disconnecting!"
                                 );
-                                let bs = bond_lock.lock().await;
                                 let _ = stack.remove_bond_information(new_bond.identity);
-                                for b in bs
-                                    .bonds
-                                    .iter()
-                                    .filter(|b| b.identity.addr == new_bond.identity.addr)
-                                {
-                                    let _ = stack.add_bond_information(b.clone());
+                                for b in &bs.bonds {
+                                    let mut restored = b.clone();
+                                    restored.identity.irk = None;
+                                    let _ = stack.add_bond_information(restored);
                                 }
                                 conn.disconnect();
                                 break;
                             }
-                            let mut bs = bond_lock.lock().await;
+                            // Always strip peer IRK before persisting and replace in trouble-host RAM
+                            // using `sanitized_bond.identity` (irk=None) so removal matches strictly by
+                            // `target_addr` and never via IRK resolution!
+                            let mut sanitized_bond = new_bond.clone();
+                            sanitized_bond.identity.irk = None;
+                            let _ = stack.remove_bond_information(sanitized_bond.identity);
+                            let _ = stack.add_bond_information(sanitized_bond.clone());
                             let prev_bonds = bs.bonds.clone();
                             // Replace by peer address: an IRK change must not leave a stale duplicate.
-                            bs.bonds.retain(|b| b.identity.addr != new_bond.identity.addr);
-                            bs.bonds.push(new_bond.clone());
+                            bs.bonds.retain(|b| b.identity.addr != sanitized_bond.identity.addr);
+                            bs.bonds.push(sanitized_bond.clone());
                             if let Err(e) = save_bond_store(&cfg.bond_file, &bs) {
                                 warn!("SECURITY: Failed saving new BLE bond file ({e}) — rolling back & disconnecting!");
                                 // Roll back trouble-host's in-RAM bond table as well as the file side.
-                                let _ = stack.remove_bond_information(new_bond.identity);
-                                for b in prev_bonds.iter().filter(|b| b.identity.addr == new_bond.identity.addr) {
-                                    let _ = stack.add_bond_information(b.clone());
+                                let _ = stack.remove_bond_information(sanitized_bond.identity);
+                                for b in prev_bonds.iter().filter(|b| b.identity.addr == sanitized_bond.identity.addr) {
+                                    let mut restored = b.clone();
+                                    restored.identity.irk = None;
+                                    let _ = stack.add_bond_information(restored);
                                 }
                                 bs.bonds = prev_bonds;
                                 conn.disconnect();
@@ -1213,11 +1231,13 @@ async fn run_hid_device_worker<'a, 'stack, C>(
         if !encrypted {
             conn.disconnect();
             drop(conn);
-            // Restore original pinned bond into trouble-host RAM in case an attacker triggered
-            // fallback pairing eviction!
+            // Restore original pinned bond (strictly with irk=None) into trouble-host RAM in case
+            // an attacker triggered fallback pairing eviction!
             if let Some(ref exp) = expected_bond {
-                let _ = stack.remove_bond_information(exp.identity);
-                let _ = stack.add_bond_information(exp.clone());
+                let mut restored = exp.clone();
+                restored.identity.irk = None;
+                let _ = stack.remove_bond_information(restored.identity);
+                let _ = stack.add_bond_information(restored);
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
             continue;

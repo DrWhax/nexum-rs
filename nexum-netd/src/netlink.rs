@@ -379,27 +379,22 @@ pub async fn apply_lease_v6(
 
     // Prune expired tracked addresses first; once full with live addresses, reject new ones
     // rather than evicting legitimate addresses during a rogue RA prefix flood.
+    // Record new entries into `installed_v6` ONLY after rtnetlink confirms installation so a
+    // failed netlink add never permanently consumes a slot.
     let now = Instant::now();
     state.installed_v6.retain(|&(_, exp)| exp > now);
     let mut admitted_addrs = Vec::with_capacity(lease.addresses.len());
     for &(addr, plen, pref, valid) in &lease.addresses {
         let exp = now + Duration::from_secs(valid.min(86_400) as u64);
-        if let Some(entry) = state.installed_v6.iter_mut().find(|(a, _)| *a == addr) {
-            entry.1 = exp;
-            admitted_addrs.push((addr, plen, pref, valid));
-        } else if state.installed_v6.len() < MAX_INSTALLED_V6_ADDRS {
-            state.installed_v6.push((addr, exp));
-            admitted_addrs.push((addr, plen, pref, valid));
-        } else {
+        let already_present = state.installed_v6.iter().any(|(a, _)| *a == addr);
+        if !already_present && state.installed_v6.len() >= MAX_INSTALLED_V6_ADDRS {
             warn!(
                 iface = %state.cfg.name,
                 addr = %addr,
                 "IPv6 address cap ({MAX_INSTALLED_V6_ADDRS}) reached with live entries; refusing new address"
             );
+            continue;
         }
-    }
-
-    for &(addr, plen, pref, valid) in &admitted_addrs {
         let mut add_req = handle
             .address()
             .add(state.ifindex, IpAddr::V6(addr), plen)
@@ -411,11 +406,23 @@ pub async fn apply_lease_v6(
             .message_mut()
             .attributes
             .push(AddressAttribute::CacheInfo(cache));
-        let _ = add_req.execute().await;
+        if let Err(e) = add_req.execute().await {
+            warn!(iface = %state.cfg.name, addr = %addr, err = %e, "Failed installing IPv6 address via rtnetlink");
+            continue;
+        }
+        if let Some(entry) = state.installed_v6.iter_mut().find(|(a, _)| *a == addr) {
+            entry.1 = exp;
+        } else {
+            state.installed_v6.push((addr, exp));
+        }
+        admitted_addrs.push((addr, plen, pref, valid));
     }
     lease.addresses = admitted_addrs;
 
-    let prev_gw = state.ipv6_lease.as_ref().and_then(|v| v.gateway);
+    let prev_lease = state.ipv6_lease.clone();
+    let prev_gw = prev_lease.as_ref().and_then(|v| v.gateway);
+    let mut effective_gw = prev_gw;
+    let mut effective_router_lifetime = prev_lease.as_ref().map(|v| v.router_lifetime_secs).unwrap_or(0);
     match lease.gateway {
         Some(gw) => {
             if prev_gw != Some(gw) {
@@ -431,11 +438,64 @@ pub async fn apply_lease_v6(
             let _ = handle.route().add(route).replace().execute().await;
             let ttl = (lease.router_lifetime_secs as u64).clamp(60, 9000);
             state.ipv6_gw_expires = Some(now + Duration::from_secs(ttl));
+            effective_gw = Some(gw);
+            effective_router_lifetime = lease.router_lifetime_secs;
         }
         None => {
-            // RA with router_lifetime == 0 withdraws the default route (RFC 4861 §6.3.4).
-            flush_iface_default_routes_v6(handle, state.ifindex).await;
-            state.ipv6_gw_expires = None;
+            // RFC 4861 §6.3.4: ONLY withdraw the default route when the RA with
+            // router_lifetime == 0 came from the CURRENTLY ACTIVE default router!
+            if prev_gw.is_some() && prev_gw == lease.router_src {
+                flush_iface_default_routes_v6(handle, state.ifindex).await;
+                state.ipv6_gw_expires = None;
+                effective_gw = None;
+                effective_router_lifetime = 0;
+            }
+        }
+    }
+    // Preserve existing IPv6 DNS/search-domains/portal/addresses when a secondary non-default
+    // router RA (e.g. Thread/Matter border router or rogue on-link node with router_lifetime==0)
+    // omits or tries to replace the active primary router's settings.
+    if let Some(prev) = prev_lease {
+        let is_secondary_non_default =
+            lease.gateway.is_none() && prev_gw.is_some() && prev_gw != lease.router_src;
+        lease.gateway = effective_gw;
+        lease.router_lifetime_secs = effective_router_lifetime;
+        if is_secondary_non_default {
+            lease.router_src = prev.router_src;
+            // Keep primary router's DNS servers and search domains first; never allow a
+            // non-default RA to overwrite the primary router's RDNSS or captive portal URL!
+            let mut merged_dns = prev.dns_servers;
+            for s in lease.dns_servers {
+                if merged_dns.len() < 4 && !merged_dns.contains(&s) {
+                    merged_dns.push(s);
+                }
+            }
+            lease.dns_servers = merged_dns;
+            let mut merged_dom = prev.search_domains;
+            for d in lease.search_domains {
+                if merged_dom.len() < 4 && !merged_dom.contains(&d) {
+                    merged_dom.push(d);
+                }
+            }
+            lease.search_domains = merged_dom;
+            lease.captive_portal_url = prev.captive_portal_url;
+        } else {
+            if lease.dns_servers.is_empty() {
+                lease.dns_servers = prev.dns_servers;
+            }
+            if lease.search_domains.is_empty() {
+                lease.search_domains = prev.search_domains;
+            }
+            if lease.captive_portal_url.is_none() {
+                lease.captive_portal_url = prev.captive_portal_url;
+            }
+        }
+        for prev_addr in prev.addresses {
+            if state.installed_v6.iter().any(|(a, _)| *a == prev_addr.0)
+                && !lease.addresses.iter().any(|(a, _, _, _)| *a == prev_addr.0)
+            {
+                lease.addresses.push(prev_addr);
+            }
         }
     }
     info!(
@@ -462,6 +522,19 @@ pub async fn flush_interface_v4_lease(
     flush_iface_ipv4(handle, state.ifindex, None).await;
     flush_iface_default_routes_v4(handle, state.ifindex).await;
     state.ipv4_lease = None;
+    push_dns_update(state, dnsd_sock).await;
+}
+
+pub async fn flush_interface_v6_lease(
+    handle: &Handle,
+    state: &mut ManagedIfaceState,
+    dnsd_sock: &Path,
+) {
+    flush_iface_global_ipv6(handle, state.ifindex).await;
+    flush_iface_default_routes_v6(handle, state.ifindex).await;
+    state.ipv6_lease = None;
+    state.ipv6_gw_expires = None;
+    state.installed_v6.clear();
     push_dns_update(state, dnsd_sock).await;
 }
 
@@ -527,11 +600,40 @@ async fn flush_iface_global_ipv6(handle: &Handle, ifindex: u32) {
     }
 }
 
+const RT_TABLE_MAIN: u8 = 254;
+
+fn is_main_table_managed_default_route(
+    table: u8,
+    protocol: RouteProtocol,
+    attrs: &[RouteAttribute],
+) -> bool {
+    if table != RT_TABLE_MAIN {
+        return false;
+    }
+    if attrs
+        .iter()
+        .any(|a| matches!(a, RouteAttribute::Table(t) if *t != u32::from(RT_TABLE_MAIN)))
+    {
+        return false;
+    }
+    matches!(
+        protocol,
+        RouteProtocol::Dhcp | RouteProtocol::Static | RouteProtocol::Ra
+    )
+}
+
 async fn flush_iface_default_routes_v4(handle: &Handle, ifindex: u32) {
     let route = RouteMessageBuilder::<Ipv4Addr>::new().build();
     let mut stream = handle.route().get(route).execute();
     while let Ok(Some(msg)) = stream.try_next().await {
         if msg.header.destination_prefix_length != 0 {
+            continue;
+        }
+        if !is_main_table_managed_default_route(
+            msg.header.table,
+            msg.header.protocol,
+            &msg.attributes,
+        ) {
             continue;
         }
         let matches_oif = msg
@@ -553,6 +655,13 @@ pub async fn flush_iface_default_routes_v6(handle: &Handle, ifindex: u32) {
     let mut stream = handle.route().get(route).execute();
     while let Ok(Some(msg)) = stream.try_next().await {
         if msg.header.destination_prefix_length != 0 {
+            continue;
+        }
+        if !is_main_table_managed_default_route(
+            msg.header.table,
+            msg.header.protocol,
+            &msg.attributes,
+        ) {
             continue;
         }
         let matches_oif = msg

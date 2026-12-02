@@ -204,9 +204,8 @@ impl ContainerInner {
                 iova = format_args!("0x{iova:x}"),
                 size = aligned,
                 err = %std::io::Error::last_os_error(),
-                "VFIO_IOMMU_UNMAP_DMA failed; withholding IOVA from recycling"
+                "VFIO_IOMMU_UNMAP_DMA failed; withholding IOVA and keeping active_mappings pinned to prevent arena reset collision"
             );
-            self.active_mappings.fetch_sub(1, Ordering::SeqCst);
             return;
         }
         let prev = self.active_mappings.fetch_sub(1, Ordering::SeqCst);

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
 
 # Hardened unprivileged weekly DNS blocklist updater for `nexum-dnsd`.
 # Runs as `nexum-dns` (zero capabilities, /etc/nexum-dnsd strictly read-only).

@@ -68,6 +68,7 @@ struct ControlPanelApp {
     wifi_service_active: bool,
     wifi_ip: Option<String>,
     wifi_selected_ssid: Option<String>,
+    wifi_selected_min_security: Option<String>,
     wifi_passphrase_input: String,
     wifi_randomize_mac: bool,
     netd_status: Option<NetDaemonStatus>,
@@ -105,7 +106,8 @@ impl ControlPanelApp {
             wifi_service_active: false,
             wifi_ip: None,
             wifi_selected_ssid: None,
-            wifi_passphrase_input: String::new(),
+            wifi_selected_min_security: None,
+            wifi_passphrase_input: String::with_capacity(128),
             wifi_randomize_mac: false,
             netd_status: None,
             dnsd_status: None,
@@ -306,32 +308,48 @@ impl ControlPanelApp {
         self.busy_action = Some(format!("Pairing & connecting to {name} ({addr})…"));
 
         std::thread::spawn(move || {
-            if let Err(e) = send_request(&sock, &ControlRequest::AllowAdd { addr: addr.clone() }) {
-                let _ = tx.send(BgResult::Message {
-                    text: format!("Firewall allowlist error: {e}"),
-                    is_err: true,
-                    relock: false,
-                });
-                return;
+            // RAII guard ensures the pairing window is ALWAYS re-locked on the worker thread
+            // (even on pairing failure or if the user closes the GUI window mid-handshake).
+            struct RelockGuard(PathBuf);
+            impl Drop for RelockGuard {
+                fn drop(&mut self) {
+                    let _ = send_request(&self.0, &ControlRequest::ClosePairing);
+                }
             }
-            let _ = send_request(
+
+            if let Err(e) = send_request(
                 &sock,
                 &ControlRequest::OpenPairing {
                     secs: 60,
                     addr: Some(addr.clone()),
                 },
-            );
-
-            let msg = match pair_trust_connect(&path, already_paired) {
-                Ok(()) => BgResult::Message {
-                    text: format!("Paired & connected to {name} ({addr}) — firewall locked"),
-                    is_err: false,
-                    relock: true,
-                },
-                Err(e) => BgResult::Message {
-                    text: format!("Allowlisted {addr}, but pairing/connect failed: {e}"),
+            ) {
+                let _ = tx.send(BgResult::Message {
+                    text: format!("Firewall pairing window error: {e}"),
                     is_err: true,
                     relock: false,
+                });
+                return;
+            }
+            let _relock = RelockGuard(sock.clone());
+
+            let msg = match pair_trust_connect(&path, already_paired) {
+                Ok(()) => match send_request(&sock, &ControlRequest::AllowAdd { addr: addr.clone() }) {
+                    Ok(_) => BgResult::Message {
+                        text: format!("Paired, allowlisted & connected to {name} ({addr}) — firewall locked"),
+                        is_err: false,
+                        relock: true,
+                    },
+                    Err(e) => BgResult::Message {
+                        text: format!("Paired {addr}, but allowlist persist failed: {e}"),
+                        is_err: true,
+                        relock: true,
+                    },
+                },
+                Err(e) => BgResult::Message {
+                    text: format!("Pairing/connect failed for {addr} (NOT allowlisted): {e}"),
+                    is_err: true,
+                    relock: true,
                 },
             };
             let _ = tx.send(msg);
@@ -1129,16 +1147,21 @@ impl ControlPanelApp {
                             .desired_width(240.0),
                     );
                     if ui.button("Connect").clicked() && !self.wifi_passphrase_input.is_empty() {
-                        // WifiControlRequest implements Drop zeroization on `passphrase`.
-                        let pass = std::mem::take(&mut self.wifi_passphrase_input);
+                        // WifiControlRequest implements Drop zeroization on `passphrase`;
+                        // keep a fresh 128-byte buffer in place so future typing avoids reallocs.
+                        let pass = std::mem::replace(
+                            &mut self.wifi_passphrase_input,
+                            String::with_capacity(128),
+                        );
                         let rand_mac = self.wifi_randomize_mac;
+                        let min_sec = self.wifi_selected_min_security.take();
                         self.wifi_selected_ssid = None;
                         self.exec_wifi_cmd(
                             WifiControlRequest::Connect {
                                 ssid: target_ssid.clone(),
                                 passphrase: Some(pass),
                                 band: Some("auto".into()),
-                                min_security: None,
+                                min_security: min_sec,
                                 randomize_mac: Some(rand_mac),
                             },
                             &format!("Connecting to {target_ssid_disp}…"),
@@ -1147,6 +1170,7 @@ impl ControlPanelApp {
                     if ui.button("Cancel").clicked() {
                         self.wifi_passphrase_input.zeroize();
                         self.wifi_selected_ssid = None;
+                        self.wifi_selected_min_security = None;
                     }
                 });
                 ui.checkbox(
@@ -1236,6 +1260,16 @@ impl ControlPanelApp {
                                         }
                                     } else if ui.small_button("Connect…").clicked() {
                                         self.wifi_selected_ssid = Some(ap.ssid.clone());
+                                        // Pin minimum security from the advertised AP so first-connect
+                                        // cannot be downgraded from WPA3-SAE/Transition to WPA2-PSK!
+                                        self.wifi_selected_min_security =
+                                            if ap.security.contains("WPA3") {
+                                                Some("wpa3".into())
+                                            } else if ap.security.contains("WPA2") {
+                                                Some("wpa2".into())
+                                            } else {
+                                                None
+                                            };
                                         self.wifi_passphrase_input.zeroize();
                                     }
                                 },
@@ -1309,6 +1343,7 @@ impl eframe::App for ControlPanelApp {
                     });
                 });
 
+                let prev_tab = self.active_tab;
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.active_tab, ActiveTab::Bluetooth, "Bluetooth");
                     let wifi_tab_label = match &self.wifi_status {
@@ -1333,6 +1368,11 @@ impl eframe::App for ControlPanelApp {
                         net_tab_label,
                     );
                 });
+                if prev_tab != self.active_tab && self.active_tab != ActiveTab::WifiVfio {
+                    self.wifi_passphrase_input.zeroize();
+                    self.wifi_selected_ssid = None;
+                    self.wifi_selected_min_security = None;
+                }
                 ui.separator();
 
                 if let Some(busy_msg) = &self.busy_action {
@@ -1502,9 +1542,9 @@ impl eframe::App for ControlPanelApp {
                             };
                             ui.label(egui::RichText::new(guard_txt).small());
                             if let Some(hash) = &b.report_map_sha256 {
-                                let short = &hash[..hash.len().min(16)];
+                                let short = sanitize_display(hash, 16);
                                 ui.label(
-                                    egui::RichText::new(format!("Report Map SHA-256 Pin: {short}…"))
+                                    egui::RichText::new(format!("Report Map SHA-256 Pin: {short}"))
                                         .small()
                                         .monospace()
                                         .weak(),
@@ -1603,6 +1643,7 @@ impl eframe::App for ControlPanelApp {
                             .filter(|d| {
                                 !self.named_only || d.has_real_name() || d.paired || d.connected
                             })
+                            .take(64)
                             .cloned()
                             .collect();
 

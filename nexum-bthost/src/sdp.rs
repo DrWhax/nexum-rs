@@ -211,7 +211,10 @@ pub fn parse_de<'a>(input: &'a [u8], depth: usize) -> Option<(DataElement<'a>, &
             // UUID
             match data_len {
                 2 => DataElement::Uuid16(u16::from_be_bytes([val[0], val[1]])),
-                4 => DataElement::Uuid16(u16::from_be_bytes([val[2], val[3]])),
+                4 if val[0] == 0 && val[1] == 0 => {
+                    DataElement::Uuid16(u16::from_be_bytes([val[2], val[3]]))
+                }
+                4 => DataElement::Bytes(val),
                 16 => {
                     let mut u = [0u8; 16];
                     u.copy_from_slice(val);

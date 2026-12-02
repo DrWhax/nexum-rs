@@ -7,6 +7,13 @@ Before=nexum-wifi.service nexum-netd.service
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/local/libexec/nexum-wifi-prep.sh 0000:00:14.3 wlan-rs0 f0:57:a6:c5:df:91
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+LimitCORE=0
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
 
 [Install]
 WantedBy=multi-user.target

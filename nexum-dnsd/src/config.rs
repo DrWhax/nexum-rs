@@ -239,7 +239,10 @@ impl DnsConfig {
 /// Rejects control chars and non-DNS-label bytes.
 pub fn normalize_dns_suffix(raw: &str) -> String {
     let trimmed = raw.trim().trim_start_matches('.').trim_end_matches('.');
-    if trimmed.is_empty() || trimmed.len() > 253 {
+    if trimmed.is_empty() || trimmed.len() > 253 || trimmed.contains("..") {
+        return String::new();
+    }
+    if trimmed.split('.').any(|lbl| lbl.is_empty() || lbl.len() > 63) {
         return String::new();
     }
     if !trimmed

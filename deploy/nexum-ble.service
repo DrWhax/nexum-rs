@@ -1,7 +1,7 @@
 [Unit]
 Description=Hardened 100% Pure-Rust Kernel-Free BLE HID Host (nexum-ble Travel Mode — zero bluetooth.ko)
 After=systemd-udev-settle.service usbguard-rs-desktop.service
-Conflicts=nexum-bt.service nexum-bthost.service
+Conflicts=bluetooth.service nexum-bt.service nexum-bthost.service
 
 [Service]
 Type=simple

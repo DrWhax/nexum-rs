@@ -364,17 +364,7 @@ async fn main() -> Result<()> {
         revoke_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                _ = revoke_tick.tick() => {
-                    // Disconnect links the policy no longer permits (pairing window closed,
-                    // allowlist entry removed, policy tightened) even if they are idle.
-                    let cmds = rx_fw.lock().await.revoke_stale_links();
-                    for cmd in cmds {
-                        if let Err(e) = rx_usb.send_hci_command(&cmd).await {
-                            warn!("Failed sending firewall revocation disconnect: {e}");
-                            rx_fw.lock().await.cancel_fw_reply(&cmd);
-                        }
-                    }
-                }
+                biased;
                 maybe_evt = rx.events.recv() => {
                     let Some(evt) = maybe_evt else {
                         bail!("USB Interrupt IN reader exited unexpectedly");
@@ -409,10 +399,44 @@ async fn main() -> Result<()> {
                     }
                     write_vhci_checked(&rx_vhci, HCI_EVENT_PKT, &evt).await?;
                 }
+                _ = revoke_tick.tick() => {
+                    // Disconnect links the policy no longer permits (pairing window closed,
+                    // allowlist entry removed, policy tightened) even if they are idle.
+                    let cmds = rx_fw.lock().await.revoke_stale_links();
+                    for cmd in cmds {
+                        if let Err(e) = rx_usb.send_hci_command(&cmd).await {
+                            warn!("Failed sending firewall revocation disconnect: {e}");
+                            rx_fw.lock().await.cancel_fw_reply(&cmd);
+                        }
+                    }
+                }
                 maybe_acl = rx.acl.recv() => {
                     let Some(acl) = maybe_acl else {
                         bail!("USB Bulk IN reader exited unexpectedly");
                     };
+                    // Drain any queued HCI events first so Disconnection_Complete / Connection_Complete
+                    // always update firewall handle state before ACL frames are evaluated!
+                    while let Ok(evt) = rx.events.try_recv() {
+                        match rx_fw.lock().await.filter_event(&evt) {
+                            Verdict::Allow => {
+                                if let Some(new_alt) = rx_tracker.lock().await.on_hci_event(&evt)
+                                    && let Some(sco) = &rx_sco_ctrl
+                                {
+                                    sco.set_alt(new_alt).await?;
+                                }
+                                write_vhci_checked(&rx_vhci, HCI_EVENT_PKT, &evt).await?;
+                            }
+                            Verdict::Drop { reason, reply_cmd } => {
+                                debug!(reason, "Dropped HCI Event before /dev/vhci");
+                                if let Some(cmd) = reply_cmd
+                                    && let Err(e) = rx_usb.send_hci_command(&cmd).await
+                                {
+                                    warn!("Failed sending firewall reply command to controller: {e}");
+                                    rx_fw.lock().await.cancel_fw_reply(&cmd);
+                                }
+                            }
+                        }
+                    }
                     trace!(len = acl.len(), "USB -> VHCI ACL Data");
                     let frames = match rx_fw.lock().await.filter_acl(&acl) {
                         AclVerdict::Forward(frames) => frames,

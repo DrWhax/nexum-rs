@@ -603,8 +603,16 @@ fn poll_ipv6(wi: &mut WorkerIface, secret: &[u8; 32], now: Instant) -> Option<Wo
             }
         }
         wi.next_rs_tx = None;
-        wi.last_v6_lease = Some(ra.lease.clone());
-        updated_v6 = Some(ra.lease);
+        let prev_gw = wi.last_v6_lease.as_ref().and_then(|l| l.gateway);
+        let is_secondary_non_default =
+            ra.lease.gateway.is_none() && prev_gw.is_some() && prev_gw != ra.lease.router_src;
+        if !is_secondary_non_default {
+            wi.last_v6_lease = Some(ra.lease.clone());
+        }
+        // Do not let a secondary router_lifetime==0 RA clobber an already-pending primary RA in this tick
+        if !is_secondary_non_default || updated_v6.as_ref().is_none_or(|u| u.gateway.is_none()) {
+            updated_v6 = Some(ra.lease);
+        }
     }
 
     // Expire stale DHCPv6 transaction IDs after DHCPV6_XID_TTL
@@ -631,6 +639,7 @@ fn poll_ipv6(wi: &mut WorkerIface, secret: &[u8; 32], now: Instant) -> Option<Wo
             let lease = wi.last_v6_lease.get_or_insert_with(|| ValidatedLeaseV6 {
                 iface: wi.init.name.clone(),
                 addresses: Vec::new(),
+                router_src: None,
                 gateway: None,
                 router_lifetime_secs: 0,
                 dns_servers: Vec::new(),

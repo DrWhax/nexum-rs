@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
 
 # Root oneshot preparation helper for unprivileged `nexum-wifi.service`.
 # Verifies Intel AX201 VID/PID/class & sole IOMMU group membership BEFORE binding to vfio-pci,

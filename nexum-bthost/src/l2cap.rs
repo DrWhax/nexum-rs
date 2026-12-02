@@ -366,6 +366,9 @@ impl L2capManager {
             if ch.psm != PSM_SDP && !self.encrypted_and_verified {
                 return (Vec::new(), Vec::new());
             }
+            if payload.len() > ch.local_mtu as usize {
+                return (Vec::new(), Vec::new());
+            }
             return (
                 Vec::new(),
                 vec![L2capEvent::Data {
@@ -733,7 +736,7 @@ fn parse_config_options(mut opts: &[u8]) -> ConfigParseResult {
         let opt_type = raw_type & 0x7f;
         let opt_len = opts[1] as usize;
         if opts.len() < 2 + opt_len {
-            break;
+            return ConfigParseResult::UnknownMandatoryOption(raw_type);
         }
         let body = &opts[2..2 + opt_len];
         opts = &opts[2 + opt_len..];
@@ -745,8 +748,8 @@ fn parse_config_options(mut opts: &[u8]) -> ConfigParseResult {
                 // Flush Timeout: accept
             }
             0x04 => {
-                // Retransmission & Flow Control: only Basic Mode (mode=0) supported!
-                if !body.is_empty() && body[0] != 0x00 {
+                // Retransmission & Flow Control: must be 9 bytes and Basic Mode (mode=0)!
+                if opt_len != 9 || body[0] != 0x00 {
                     return ConfigParseResult::RejectNonBasicRfc;
                 }
             }

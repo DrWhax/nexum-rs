@@ -161,7 +161,7 @@ pub fn parse_router_advertisement(
                             break;
                         }
                         let addr = Ipv6Addr::from(<[u8; 16]>::try_from(chunk).ok()?);
-                        if !addr.is_loopback() && !addr.is_unspecified() && !addr.is_multicast() {
+                        if is_allowed_ipv6_dns_server(addr) {
                             dns_servers.push(addr);
                         }
                     }
@@ -195,6 +195,7 @@ pub fn parse_router_advertisement(
     let lease = ValidatedLeaseV6 {
         iface: iface.to_string(),
         addresses,
+        router_src: Some(src),
         gateway: if router_lifetime_secs > 0 {
             Some(src)
         } else {
@@ -282,8 +283,24 @@ pub const MAX_LEASE_V6_ADDRS: usize = 4;
 /// Largest valid lifetime accepted (the worker clamps RA lifetimes to one day); rejects infinity.
 pub const MAX_LEASE_V6_LIFETIME: u32 = 86_400;
 
+pub fn is_allowed_ipv6_dns_server(ip: Ipv6Addr) -> bool {
+    let addr = std::net::IpAddr::V6(ip);
+    let seg = ip.segments();
+    !nexum_dnsd::resolver::is_always_forbidden_ip(addr)
+        && !nexum_dnsd::resolver::is_tailscale_or_link_local_ip(addr)
+        && ip.to_ipv4_mapped().is_none()
+        && !(seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0)
+        && (seg[0] & 0xffc0) != 0xfec0
+        && !(seg[0] == 0x0064 && seg[1] == 0xff9b)
+}
+
 /// Strict security validation for IPv6 leases — enforced in BOTH worker and supervisor!
 pub fn validate_lease_v6(lease: &ValidatedLeaseV6) -> Result<()> {
+    if let Some(rs) = lease.router_src
+        && !is_ipv6_link_local(rs)
+    {
+        bail!("Refusing non-link-local IPv6 router source {rs}");
+    }
     if let Some(gw) = lease.gateway
         && !is_ipv6_link_local(gw)
     {
@@ -298,11 +315,7 @@ pub fn validate_lease_v6(lease: &ValidatedLeaseV6) -> Result<()> {
         bail!("Refusing IPv6 lease with too many DNS servers/search domains");
     }
     for &dns in &lease.dns_servers {
-        if dns.is_loopback()
-            || dns.is_unspecified()
-            || dns.is_multicast()
-            || dns.to_ipv4_mapped().is_some()
-        {
+        if !is_allowed_ipv6_dns_server(dns) {
             bail!("Refusing forbidden IPv6 DNS server {dns}");
         }
     }
@@ -364,7 +377,7 @@ pub fn parse_dhcpv6_reply(
     if let Some(DhcpOption::DomainNameServers(list)) = msg.opts().get(OptionCode::DomainNameServers)
     {
         for &ip in list.iter().take(4) {
-            if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() {
+            if is_allowed_ipv6_dns_server(ip) {
                 dns.push(ip);
             }
         }
@@ -585,6 +598,12 @@ pub fn recv_icmpv6_with_hoplimit(fd: std::os::fd::RawFd) -> std::io::Result<(Vec
     if n < 0 {
         return Err(std::io::Error::last_os_error());
     }
+    if (msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC)) != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Truncated ICMPv6 packet or ancillary cmsg",
+        ));
+    }
     buf.truncate(n as usize);
     let src = Ipv6Addr::from(src_sa.sin6_addr.s6_addr);
     let mut hoplimit = 0u8;
@@ -612,6 +631,7 @@ mod tests {
         let base = ValidatedLeaseV6 {
             iface: "wlan-rs0".into(),
             addresses: vec![("2001:db8:1::1".parse().unwrap(), 64, 3600, 7200)],
+            router_src: Some("fe80::1".parse().unwrap()),
             gateway: Some("fe80::1".parse().unwrap()),
             router_lifetime_secs: 1800,
             dns_servers: vec![],

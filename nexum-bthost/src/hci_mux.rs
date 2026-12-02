@@ -51,6 +51,10 @@ pub const DUAL_MODE_EVENT_MASK: u64 = 0x3fff_ffff_ffff_ffff;
 
 /// Bit 25 in `HCI_Set_Event_Mask_Page_2` enables `EncryptionChangeV2 (0x59)` instead of `0x08`.
 const EVENT_MASK_PAGE2_ENCRYPTION_CHANGE_V2_BIT: u64 = 1u64 << 25;
+/// `HCI_LE_Set_Event_Mask` (`0x2001`) + unused LE advertising report bits (nexum-ble uses Filter Accept List).
+const OP_LE_SET_EVENT_MASK: u16 = 0x2001;
+const LE_ADV_REPORT_EVENT_MASK_BITS: u64 = (1 << 1) | (1 << 10) | (1 << 12) | (1 << 14);
+const EVT_SYNC_CONN_COMPLETE: u8 = 0x2c;
 
 const CMD_TIMEOUT: Duration = Duration::from_secs(3);
 const STALE_OWNER_TTL: Duration = Duration::from_secs(15);
@@ -197,6 +201,16 @@ impl HciMuxState {
             bytes[3..11].copy_from_slice(&filtered.to_le_bytes());
         }
 
+        // Strip unused LE advertising report bits in `HCI_LE_Set_Event_Mask` so unauthenticated
+        // nearby advertisers cannot crash `trouble-host` (`unwrap!` on advertising reports).
+        if opcode == OP_LE_SET_EVENT_MASK && bytes.len() == 11 && bytes[2] == 8 {
+            let req_mask = u64::from_le_bytes([
+                bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10],
+            ]);
+            let filtered = req_mask & !LE_ADV_REPORT_EVENT_MASK_BITS;
+            bytes[3..11].copy_from_slice(&filtered.to_le_bytes());
+        }
+
         PreparedCommand::Forward { opcode, bytes }
     }
 
@@ -330,8 +344,8 @@ impl HciMuxState {
                     },
                 }
             }
-            EVT_CONN_COMPLETE if plen >= 3 => {
-                // Evict any stale LE handle on a fresh BR/EDR Connection_Complete(status=0).
+            EVT_CONN_COMPLETE | EVT_SYNC_CONN_COMPLETE if plen >= 3 => {
+                // Evict any stale LE handle on a fresh BR/EDR ACL or eSCO Connection_Complete(status=0).
                 if evt[2] == 0 {
                     let handle = u16::from_le_bytes([evt[3], evt[4]]) & 0x0fff;
                     self.le_handles.remove(&handle);
@@ -366,17 +380,26 @@ impl HciMuxState {
                     debug!(handle, subevt, "HciMux registered BLE connection handle");
                     self.le_handles.insert(handle);
                 }
-                let disposable = matches!(
+                // Drop unused LE advertising report subevents before `trouble-host`:
+                // nexum-ble connects strictly via Filter Accept List and never runs a scanner.
+                let unused_adv = matches!(
                     subevt,
                     LE_SUBEVT_ADV_REPORT
                         | LE_SUBEVT_DIRECT_ADV_REPORT
                         | LE_SUBEVT_EXT_ADV_REPORT
                         | LE_SUBEVT_PERIODIC_ADV_REPORT
                 );
+                if unused_adv {
+                    return RoutedEvents {
+                        classic: None,
+                        ble: None,
+                        ble_disposable: true,
+                    };
+                }
                 RoutedEvents {
                     classic: None,
                     ble: Some(evt),
-                    ble_disposable: disposable,
+                    ble_disposable: false,
                 }
             }
             EVT_DISCONN_COMPLETE if plen >= 4 => {
@@ -787,7 +810,8 @@ pub fn spawn_hci_mux(
             st: &mut HciMuxState,
             usb: &UsbBtTransport,
             cl_evt_tx: &mpsc::Sender<Vec<u8>>,
-            ble_evt_tx: Option<&mpsc::Sender<Vec<u8>>>,
+            ble_evt_tx: &mut Option<mpsc::Sender<Vec<u8>>>,
+            classic_lost: &AtomicBool,
         ) {
             while st.in_flight.is_none() {
                 let Some((owner, raw)) = st.cmd_queue.pop_front() else {
@@ -797,12 +821,17 @@ pub fn spawn_hci_mux(
                     PreparedCommand::Drop => {}
                     PreparedCommand::Synthesize { owner, event } => match owner {
                         CmdOwner::Ble => {
-                            if let Some(btx) = ble_evt_tx {
-                                send_bounded(btx, event, "ble_evt_synth").await;
+                            if let Some(ref btx) = *ble_evt_tx
+                                && !send_bounded(btx, event, "ble_evt_synth").await
+                            {
+                                warn!("SECURITY: Closing BLE event channel after dropped synthesized reply (fail-closed)");
+                                *ble_evt_tx = None;
                             }
                         }
                         CmdOwner::Classic => {
-                            send_bounded(cl_evt_tx, event, "classic_evt_synth").await;
+                            if !send_bounded(cl_evt_tx, event, "classic_evt_synth").await {
+                                classic_lost.store(true, Ordering::Release);
+                            }
                         }
                     },
                     PreparedCommand::Forward { opcode, bytes } => {
@@ -817,14 +846,16 @@ pub fn spawn_hci_mux(
                             st.in_flight = None;
                             // Unblock bt-hci ExternalController immediately with HardwareFailure!
                             if owner == CmdOwner::Ble
-                                && let Some(btx) = ble_evt_tx
-                            {
-                                send_bounded(
+                                && let Some(ref btx) = *ble_evt_tx
+                                && !send_bounded(
                                     btx,
                                     synth_cmd_status_hw_failure(opcode),
                                     "ble_cmd_fail",
                                 )
-                                .await;
+                                .await
+                            {
+                                warn!("SECURITY: Closing BLE event channel after dropped cmd-failure event (fail-closed)");
+                                *ble_evt_tx = None;
                             }
                             continue;
                         }
@@ -844,7 +875,7 @@ pub fn spawn_hci_mux(
                         break;
                     };
                     dispatch_event(&mut st, evt, &cl_evt_tx, &mut ble_evt_tx, &classic_events_lost_mux).await;
-                    pump_cmd_queue(&mut st, &usb_mux, &cl_evt_tx, ble_evt_tx.as_ref()).await;
+                    pump_cmd_queue(&mut st, &usb_mux, &cl_evt_tx, &mut ble_evt_tx, &classic_events_lost_mux).await;
                 }
                 acl_opt = rx.acl.recv() => {
                     let Some(acl) = acl_opt else {
@@ -856,7 +887,7 @@ pub fn spawn_hci_mux(
                     while let Ok(evt) = rx.events.try_recv() {
                         dispatch_event(&mut st, evt, &cl_evt_tx, &mut ble_evt_tx, &classic_events_lost_mux).await;
                     }
-                    pump_cmd_queue(&mut st, &usb_mux, &cl_evt_tx, ble_evt_tx.as_ref()).await;
+                    pump_cmd_queue(&mut st, &usb_mux, &cl_evt_tx, &mut ble_evt_tx, &classic_events_lost_mux).await;
 
                     match st.route_acl_owner(&acl) {
                         CmdOwner::Ble => {
@@ -882,19 +913,24 @@ pub fn spawn_hci_mux(
                             && let Some(ref btx) = ble_evt_tx
                         {
                             let op = u16::from_le_bytes([cmd.bytes[0], cmd.bytes[1]]);
-                            send_bounded(btx, synth_cmd_status_hw_failure(op), "ble_cmd_drop").await;
+                            if !send_bounded(btx, synth_cmd_status_hw_failure(op), "ble_cmd_drop").await {
+                                warn!("SECURITY: Closing BLE event channel after dropped cmd-drop event (fail-closed)");
+                                ble_evt_tx = None;
+                            }
                         }
                     }
-                    pump_cmd_queue(&mut st, &usb_mux, &cl_evt_tx, ble_evt_tx.as_ref()).await;
+                    pump_cmd_queue(&mut st, &usb_mux, &cl_evt_tx, &mut ble_evt_tx, &classic_events_lost_mux).await;
                 }
                 _ = watchdog.tick() => {
                     if let Some((op, owner)) = st.expire_in_flight_if_stale(Instant::now()) {
                         if owner == CmdOwner::Ble
                             && let Some(ref btx) = ble_evt_tx
+                            && !send_bounded(btx, synth_cmd_status_hw_failure(op), "ble_cmd_timeout").await
                         {
-                            send_bounded(btx, synth_cmd_status_hw_failure(op), "ble_cmd_timeout").await;
+                            warn!("SECURITY: Closing BLE event channel after dropped cmd-timeout event (fail-closed)");
+                            ble_evt_tx = None;
                         }
-                        pump_cmd_queue(&mut st, &usb_mux, &cl_evt_tx, ble_evt_tx.as_ref()).await;
+                        pump_cmd_queue(&mut st, &usb_mux, &cl_evt_tx, &mut ble_evt_tx, &classic_events_lost_mux).await;
                     }
                 }
             }
@@ -1002,10 +1038,10 @@ mod tests {
         let _ = st.route_event(le_conn_v2);
         assert!(st.le_handles.contains(&0x0041));
 
-        // Disposable LE Advertising Report marked `ble_disposable = true`
+        // Unused LE Advertising Report dropped before trouble-host (`ble = None`)
         let adv = vec![EVT_LE_META, 4, LE_SUBEVT_EXT_ADV_REPORT, 1, 0, 0];
         let r_adv = st.route_event(adv);
-        assert!(r_adv.ble.is_some() && r_adv.ble_disposable);
+        assert!(r_adv.ble.is_none() && r_adv.ble_disposable);
 
         // 6. ACL demux routes handle 0x0040 to BLE and handle 0x000c to Classic!
         assert_eq!(st.route_acl_owner(&[0x40, 0x20, 4, 0]), CmdOwner::Ble);

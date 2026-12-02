@@ -308,6 +308,12 @@ impl MouseTranslator {
                         let constant = it.data & 0x01 != 0;
                         let variable = it.data & 0x02 != 0;
                         let relative = it.data & 0x04 != 0;
+                        if g.report_size == 0 {
+                            // USB HID 1.11 §6.2.2.8: every Main item must clear Local state!
+                            usages.clear();
+                            usage_min = None;
+                            return Ok(());
+                        }
                         if g.report_count > MAX_REPORT_BITS {
                             bail!(
                                 "HID Report Count {} exceeds {MAX_REPORT_BITS}",

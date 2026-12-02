@@ -7,6 +7,13 @@ Before=nexum-eth.service nexum-netd.service
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/local/libexec/nexum-eth-prep.sh eth-rs0 00:e0:4c:33:69:b8
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+LimitCORE=0
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
 
 [Install]
 WantedBy=multi-user.target

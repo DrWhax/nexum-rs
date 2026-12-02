@@ -10,6 +10,8 @@ Type=simple
 ExecStart=/usr/local/bin/nexum-tray --start-hidden
 Restart=on-failure
 RestartSec=3
+LimitCORE=0
+UMask=0077
 
 [Install]
 WantedBy=graphical-session.target

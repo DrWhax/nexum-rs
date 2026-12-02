@@ -1797,87 +1797,98 @@ const MAX_SCAN_ENTRIES_PER_CHANNEL: usize = 48;
 /// Insert a discovered AP into the scan table keyed by `(bssid, ssid, channel, rsn_ie_raw)`.
 /// Enforces per-BSSID and per-channel quotas and evicts weakest-RSSI non-priority entries when
 /// full so spoofed Channel-1 floods cannot poison a real AP's SSID/channel or crowd out 5 GHz APs.
-pub(crate) fn insert_scan_ap(
+pub(crate) fn scan_security_rank(sec: &crate::ieee80211::WifiSecurity) -> u8 {
+    use crate::ieee80211::WifiSecurity;
+    match sec {
+        WifiSecurity::Wpa3Sae => 4,
+        WifiSecurity::Wpa2Wpa3Transition => 3,
+        WifiSecurity::Wpa2Psk => 2,
+        WifiSecurity::Wpa2Enterprise => 1,
+        WifiSecurity::Wpa | WifiSecurity::Wep | WifiSecurity::Open => 0,
+    }
+}
+
+fn insert_scan_ap(
     aps: &mut BTreeMap<ScanEntryKey, ScannedAp>,
     ap: ScannedAp,
     priority_ssids: &[String],
 ) {
     let key: ScanEntryKey = (ap.bssid, ap.ssid.clone(), ap.channel, ap.rsn_ie_raw.clone());
     if let Some(existing) = aps.get_mut(&key) {
-        existing.beacons_seen += 1;
+        existing.beacons_seen = existing.beacons_seen.saturating_add(1);
         if ap.rssi_dbm > existing.rssi_dbm {
-            existing.rssi_dbm = ap.rssi_dbm;
+            // Refresh capability & PHY fields from the stronger authentic beacon so a weak
+            // spoofed first beacon cannot permanently poison WMM/VHT/HE/beacon_interval.
+            let seen = existing.beacons_seen;
+            *existing = ap;
+            existing.beacons_seen = seen;
         }
         return;
     }
 
     let is_priority = !ap.ssid.is_empty() && priority_ssids.iter().any(|s| s == &ap.ssid);
+    let in_rank = (is_priority, scan_security_rank(&ap.security), ap.rssi_dbm);
+    let entry_rank = |v: &ScannedAp| {
+        let v_prio = !v.ssid.is_empty() && priority_ssids.iter().any(|s| s == &v.ssid);
+        (v_prio, scan_security_rank(&v.security), v.rssi_dbm)
+    };
 
-    // Per-BSSID quota: prevent 1 spoofed BSSID with 256 random RSN IEs from filling the table.
+    // Determine all required evictions BEFORE mutating `aps` so a failed per-channel or global
+    // quota check never evicts a per-BSSID entry without inserting `ap`.
+    let mut victims = Vec::new();
+
+    // Per-BSSID quota: prevent 1 spoofed BSSID with 256 random RSN IEs from filling the table,
+    // while ALWAYS allowing higher-priority or higher-security (WPA3-SAE/Transition) beacons to
+    // evict weaker entries (e.g. 4 spoofed Ch1 WPA2-PSK beacons cannot block a 5GHz WPA3-SAE AP).
     let bssid_count = aps.keys().filter(|k| k.0 == ap.bssid).count();
     if bssid_count >= MAX_SCAN_ENTRIES_PER_BSSID {
         if let Some(victim) = aps
             .iter()
-            .filter(|(k, v)| {
-                k.0 == ap.bssid
-                    && !(is_priority
-                        && !v.ssid.is_empty()
-                        && priority_ssids.iter().any(|s| s == &v.ssid))
-            })
-            .filter(|(_, v)| {
-                let v_prio = !v.ssid.is_empty() && priority_ssids.iter().any(|s| s == &v.ssid);
-                (is_priority && !v_prio) || (is_priority == v_prio && ap.rssi_dbm > v.rssi_dbm)
-            })
-            .min_by_key(|(_, v)| v.rssi_dbm)
+            .filter(|(k, v)| k.0 == ap.bssid && in_rank > entry_rank(v))
+            .min_by_key(|(_, v)| entry_rank(v))
             .map(|(k, _)| k.clone())
         {
-            aps.remove(&victim);
+            victims.push(victim);
         } else {
             return;
         }
     }
 
     // Per-channel quota: prevent a flood on Channel 1 from filling all 256 slots before 5 GHz!
-    let ch_count = aps.keys().filter(|k| k.2 == ap.channel).count();
+    let ch_count = aps
+        .keys()
+        .filter(|k| k.2 == ap.channel && !victims.contains(k))
+        .count();
     if ch_count >= MAX_SCAN_ENTRIES_PER_CHANNEL {
         if let Some(victim) = aps
             .iter()
-            .filter(|(k, v)| {
-                let v_prio = !v.ssid.is_empty() && priority_ssids.iter().any(|s| s == &v.ssid);
-                k.2 == ap.channel
-                    && ((is_priority && !v_prio)
-                        || (is_priority == v_prio && ap.rssi_dbm > v.rssi_dbm))
-            })
-            .min_by_key(|(_, v)| v.rssi_dbm)
+            .filter(|(k, v)| k.2 == ap.channel && !victims.contains(k) && in_rank > entry_rank(v))
+            .min_by_key(|(_, v)| entry_rank(v))
             .map(|(k, _)| k.clone())
         {
-            aps.remove(&victim);
+            victims.push(victim);
         } else {
             return;
         }
     }
 
-    // Global cap: evict weakest non-priority entry (or weakest priority if incoming is stronger)
-    if aps.len() >= MAX_SCAN_ENTRIES {
-        let victim = aps
+    // Global cap: evict weakest entry by (priority, security_rank, rssi)
+    if aps.len().saturating_sub(victims.len()) >= MAX_SCAN_ENTRIES {
+        if let Some(victim) = aps
             .iter()
-            .filter(|(_, v)| {
-                let v_prio = !v.ssid.is_empty() && priority_ssids.iter().any(|s| s == &v.ssid);
-                (is_priority && !v_prio) || (is_priority == v_prio && ap.rssi_dbm > v.rssi_dbm)
-            })
-            .min_by_key(|(_, v)| {
-                let v_prio = !v.ssid.is_empty() && priority_ssids.iter().any(|s| s == &v.ssid);
-                (v_prio, v.rssi_dbm)
-            })
-            .map(|(k, _)| k.clone());
-        match victim {
-            Some(v) => {
-                aps.remove(&v);
-            }
-            None => return,
+            .filter(|(k, v)| !victims.contains(k) && in_rank > entry_rank(v))
+            .min_by_key(|(_, v)| entry_rank(v))
+            .map(|(k, _)| k.clone())
+        {
+            victims.push(victim);
+        } else {
+            return;
         }
     }
 
+    for v in victims {
+        aps.remove(&v);
+    }
     aps.insert(key, ap);
 }
 
@@ -1930,6 +1941,42 @@ mod tests {
                 ap.channel = ((i % 11) + 1) as u8;
             }
             insert_scan_ap(&mut aps, ap, &priority);
+        }
+
+        // Regression: 4 spoofed Ch1 WPA2-PSK beacons copying (real_bssid, "HomeWiFi") with
+        // 4 distinct RSN IEs MUST NOT fill the per-BSSID quota and block the 5 GHz WPA3-SAE AP!
+        for j in 0..4u8 {
+            let mut fake_rsn = vec![0x30, 0x14, 0x01, 0x00];
+            fake_rsn.push(j);
+            let spoof_wpa2 = ScannedAp {
+                bssid: real_bssid,
+                ssid: "HomeWiFi".into(),
+                channel: 1,
+                rssi_dbm: -25,
+                security: crate::ieee80211::WifiSecurity::Wpa2Psk,
+                rsn_ie_raw: fake_rsn,
+                rsn_mfpc: false,
+                rsn_mfpr: false,
+                rsn_psk_sha256: false,
+                wifi6_he: false,
+                he_bss_color: 0,
+                he_bss_color_disabled: false,
+                he_32bit_ba: false,
+                he_ack_enabled: false,
+                he_default_pe_dur: 0,
+                he_txop_rts_th: 0,
+                ht_cap: true,
+                ht_secondary_offset: 0,
+                vht_cap: false,
+                vht_chan_width: 0,
+                vht_center_ch: 0,
+                vht_center_ch1: 0,
+                wmm_supported: true,
+                beacon_interval: 100,
+                capability: 0x0011,
+                beacons_seen: 1,
+            };
+            insert_scan_ap(&mut aps, spoof_wpa2, &priority);
         }
 
         // Now real 5 GHz WPA3-SAE AP arrives on Ch 36 with SAME (real_bssid, real_rsn)

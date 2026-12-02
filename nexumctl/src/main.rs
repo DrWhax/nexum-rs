@@ -117,15 +117,15 @@ enum AudioCmd {
         #[arg(long, default_value_t = 120)]
         secs: u64,
     },
-    /// Accept the pending pairing for MAC (pass --code when the device displays a 6-digit code)
+    /// Accept the pending pairing for MAC (pass --id from `nexumctl audio status`, plus --code if the device shows one)
     Confirm {
         mac: String,
+        /// Confirmation sequence ID shown by `nexumctl audio status` (required to prevent TOCTOU swaps)
+        #[arg(long)]
+        id: u64,
         /// 6-digit numeric comparison code displayed on the remote device (required if it has a display)
         #[arg(long)]
         code: Option<u32>,
-        /// Confirmation sequence ID shown by `nexumctl audio status` (optional; binds against TOCTOU swaps)
-        #[arg(long)]
-        id: Option<u64>,
     },
     /// Reject the pending pairing for MAC
     Reject { mac: String },
@@ -337,15 +337,12 @@ fn ipc_call<Req: Serialize, Resp: DeserializeOwned>(sock: &str, req: &Req) -> Re
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
 
-    let mut wire = serde_json::to_string(req)?;
-    wire.push('\n');
-    let write_res = stream.write_all(wire.as_bytes()).and_then(|_| stream.flush());
-    unsafe {
-        for b in wire.as_bytes_mut() {
-            std::ptr::write_volatile(b, 0);
-        }
-    }
-    write_res?;
+    let mut wire = zeroize::Zeroizing::new(Vec::with_capacity(512));
+    serde_json::to_writer(&mut *wire, req)?;
+    wire.push(b'\n');
+    stream.write_all(&wire)?;
+    stream.flush()?;
+    drop(wire);
 
     let mut reader = BufReader::new(stream).take(262_144);
     let mut line = String::new();
@@ -843,7 +840,10 @@ fn main() -> Result<()> {
                     };
                     let dns_st = dns_call(&DnsControlRequest::EnableCaptivePortal { secs })?;
                     if !no_open {
-                        let _ = Command::new("/usr/bin/xdg-open").arg(&clean_url).spawn();
+                        if let Err(e) = Command::new("/usr/bin/xdg-open").arg(&clean_url).spawn() {
+                            let _ = dns_call(&DnsControlRequest::DisableCaptivePortal);
+                            bail!("Failed launching /usr/bin/xdg-open ({e}); rolled back captive DNS mode");
+                        }
                     }
                     if cli.json {
                         println!(
@@ -996,7 +996,7 @@ fn main() -> Result<()> {
                     bthost_call(&BtHostRequest::OpenPairing { secs, addr: mac.clone() })?;
                     bthost_call(&BtHostRequest::Connect { addr: mac })?
                 }
-                AudioCmd::Confirm { mac, code, id } => {
+                AudioCmd::Confirm { mac, id, code } => {
                     let cur = bthost_call(&BtHostRequest::Status)?;
                     let Some(p) = cur.pending_confirmation else {
                         bail!("No pending pairing confirmation");
@@ -1008,11 +1008,9 @@ fn main() -> Result<()> {
                             sanitize_display(&mac, 24)
                         );
                     }
-                    if let Some(expected_id) = id
-                        && expected_id != p.confirm_id
-                    {
+                    if id != p.confirm_id {
                         bail!(
-                            "Confirmation ID mismatch (requested {expected_id}, current pending is {})",
+                            "Confirmation ID mismatch (requested {id}, current pending is {})",
                             p.confirm_id
                         );
                     }
@@ -1024,8 +1022,9 @@ fn main() -> Result<()> {
                                 p.numeric_value
                             ),
                             None => bail!(
-                                "Remote device has a display; verify code {:06} on the device and pass --code {:06}",
+                                "Remote device has a display; verify code {:06} on the device and pass --id {} --code {:06}",
                                 p.numeric_value,
+                                p.confirm_id,
                                 p.numeric_value
                             ),
                         }
@@ -1040,7 +1039,7 @@ fn main() -> Result<()> {
                     bthost_call(&BtHostRequest::ConfirmPairing {
                         addr: mac,
                         accept: true,
-                        confirm_id: Some(p.confirm_id),
+                        confirm_id: Some(id),
                         numeric_value: Some(code.unwrap_or(p.numeric_value)),
                     })?
                 }
