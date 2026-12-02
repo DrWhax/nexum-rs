@@ -1124,6 +1124,27 @@ async fn run_hid_device_worker<'a, 'stack, C>(
                                 conn.disconnect();
                                 break;
                             };
+                            // CRITICAL: Prevent SMP IdentityAddressInformation (0x09) spoofing!
+                            // A malicious peripheral paired in mouse-only mode MUST NEVER be able to
+                            // claim another bonded device's identity address (e.g. a bonded keyboard)
+                            // and overwrite its LTK in trouble-host RAM or bonds.json!
+                            if new_bond.identity.addr != target_addr {
+                                warn!(
+                                    %target,
+                                    "SECURITY: Rejecting BLE SMP IdentityAddressInformation mismatch (spoofed identity address) — rolling back RAM bond & disconnecting!"
+                                );
+                                let bs = bond_lock.lock().await;
+                                let _ = stack.remove_bond_information(new_bond.identity);
+                                for b in bs
+                                    .bonds
+                                    .iter()
+                                    .filter(|b| b.identity.addr == new_bond.identity.addr)
+                                {
+                                    let _ = stack.add_bond_information(b.clone());
+                                }
+                                conn.disconnect();
+                                break;
+                            }
                             let mut bs = bond_lock.lock().await;
                             let prev_bonds = bs.bonds.clone();
                             // Replace by peer address: an IRK change must not leave a stale duplicate.
@@ -1210,6 +1231,7 @@ async fn run_hid_device_worker<'a, 'stack, C>(
             &target_str,
             device_name,
             allow_keyboard,
+            requires_auth,
             cfg,
             bond_lock,
             status_lock,
@@ -1236,6 +1258,14 @@ async fn run_hid_device_worker<'a, 'stack, C>(
     }
 }
 
+fn security_level_satisfies(level: SecurityLevel, requires_auth: bool) -> bool {
+    match level {
+        SecurityLevel::NoEncryption => false,
+        SecurityLevel::Encrypted => !requires_auth,
+        SecurityLevel::EncryptedAuthenticated => true,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_hogp_session<'a, 'stack, C>(
     stack: &'a Stack<'stack, C, DefaultPacketPool>,
@@ -1245,6 +1275,7 @@ async fn run_hogp_session<'a, 'stack, C>(
     target_str: &str,
     device_name: &str,
     allow_keyboard: bool,
+    requires_auth: bool,
     cfg: &BleHostConfig,
     bond_lock: &tokio::sync::Mutex<BondStore>,
     status_lock: &tokio::sync::Mutex<BleUhidStatus>,
@@ -1257,7 +1288,69 @@ where
         .await
         .map_err(|e| anyhow!("GattClient::new failed: {e:?}"))?;
 
-    let session_res = join(client.task(), async {
+    let conn_monitor = async {
+        loop {
+            match conn.next().await {
+                ConnectionEvent::Disconnected { reason } => {
+                    info!(%target, ?reason, "BLE HID peripheral disconnected");
+                    break;
+                }
+                ConnectionEvent::BondLost => {
+                    warn!(%target, "SECURITY: BLE BondLost mid-session — tearing down /dev/uhid!");
+                    conn.disconnect();
+                    break;
+                }
+                ConnectionEvent::PairingComplete {
+                    security_level,
+                    bond,
+                } => {
+                    // Any mid-session re-pairing/re-encryption that drops security, introduces an
+                    // unbonded key, or alters our pinned bond triggers immediate /dev/uhid teardown!
+                    if !security_level_satisfies(security_level, requires_auth) || bond.is_some() {
+                        warn!(%target, ?security_level, "SECURITY: Unexpected/downgraded BLE PairingComplete mid-session — tearing down /dev/uhid!");
+                        conn.disconnect();
+                        break;
+                    }
+                    let still_valid = {
+                        let bs = bond_lock.lock().await;
+                        let target_addr_check = bs.bonds.iter().find(|b| {
+                            b.identity.addr.addr.raw() == target.0
+                        });
+                        target_addr_check.is_some_and(|exp| {
+                            let auth_ok = !matches!(exp.security_level, SecurityLevel::EncryptedAuthenticated)
+                                || matches!(security_level, SecurityLevel::EncryptedAuthenticated);
+                            auth_ok
+                                && stack.with_bond_information(|bonds| {
+                                    bonds.iter().any(|b| {
+                                        b.is_bonded
+                                            && b.identity.addr == exp.identity.addr
+                                            && b.ltk == exp.ltk
+                                    })
+                                })
+                        })
+                    };
+                    if !still_valid {
+                        warn!(%target, "SECURITY: Mid-session BLE bond/LTK verification failed — tearing down /dev/uhid!");
+                        conn.disconnect();
+                        break;
+                    }
+                }
+                ConnectionEvent::PairingFailed(err) => {
+                    warn!(%target, ?err, "SECURITY: BLE SMP failure mid-session — tearing down /dev/uhid!");
+                    conn.disconnect();
+                    break;
+                }
+                ConnectionEvent::RequestConnectionParams(req) => {
+                    let _ = req.accept(None, stack).await;
+                }
+                _ => {}
+            }
+        }
+    };
+
+    // Run `conn_monitor` concurrently across BOTH GATT discovery AND live HID forwarding so
+    // trouble-host's 2-slot ConnectionEvent channel can never overflow and drop security events!
+    let hogp_body = async {
         let res = async {
             let (rmap_buf, control_point_char, listeners) =
                 tokio::time::timeout(Duration::from_secs(15), async {
@@ -1407,6 +1500,15 @@ where
             if listeners.is_empty() {
                 bail!("No subscribable HID Input Reports found");
             }
+            // Re-verify live connection security level right before creating /dev/uhid:
+            // trouble-host may downgrade `security_level` to NoEncryption silently in multi-device mode!
+            let live_sec = conn
+                .security_level()
+                .map_err(|e| anyhow!("Failed reading BLE security level before UHID: {e:?}"))?;
+            if !security_level_satisfies(live_sec, requires_auth) {
+                conn.disconnect();
+                bail!("SECURITY: BLE link encryption dropped ({live_sec:?}) before UHID creation");
+            }
             if let Some(cp) = &control_point_char {
                 let _ = client.write_characteristic_without_response(cp, &[0x01]).await;
             }
@@ -1466,6 +1568,20 @@ where
                 futs.push(async move {
                     loop {
                         let data = listener.next().await;
+                        // Gate EVERY HID report on live link encryption (defends against multi-device
+                        // trouble-host EncryptionChange(OFF) not emitting a ConnectionEvent!).
+                        match conn.security_level() {
+                            Ok(sec) if security_level_satisfies(sec, requires_auth) => {}
+                            other => {
+                                warn!(
+                                    %target,
+                                    ?other,
+                                    "SECURITY: BLE link encryption lost mid-session — dropping HID report & tearing down /dev/uhid!"
+                                );
+                                conn.disconnect();
+                                break;
+                            }
+                        }
                         let bytes = data.as_ref();
                         trace!(%target, report_id, len = bytes.len(), "BLE HID Input Report -> /dev/uhid");
                         let sent = match &translator_clone {
@@ -1500,68 +1616,8 @@ where
                 });
             }
 
-            let conn_monitor = async {
-                loop {
-                    match conn.next().await {
-                        ConnectionEvent::Disconnected { reason } => {
-                            info!(%target, ?reason, "BLE HID peripheral disconnected");
-                            break;
-                        }
-                        ConnectionEvent::BondLost => {
-                            warn!(%target, "SECURITY: BLE BondLost mid-session — tearing down /dev/uhid!");
-                            conn.disconnect();
-                            break;
-                        }
-                        ConnectionEvent::PairingComplete {
-                            security_level,
-                            bond,
-                        } => {
-                            // Any mid-session re-pairing/re-encryption that drops security, introduces an
-                            // unbonded key, or alters our pinned bond triggers immediate /dev/uhid teardown!
-                            if matches!(security_level, SecurityLevel::NoEncryption) || bond.is_some() {
-                                warn!(%target, ?security_level, "SECURITY: Unexpected/downgraded BLE PairingComplete mid-session — tearing down /dev/uhid!");
-                                conn.disconnect();
-                                break;
-                            }
-                            let still_valid = {
-                                let bs = bond_lock.lock().await;
-                                let target_addr_check = bs.bonds.iter().find(|b| {
-                                    b.identity.addr.addr.raw() == target.0
-                                });
-                                target_addr_check.is_some_and(|exp| {
-                                    let auth_ok = !matches!(exp.security_level, SecurityLevel::EncryptedAuthenticated)
-                                        || matches!(security_level, SecurityLevel::EncryptedAuthenticated);
-                                    auth_ok
-                                        && stack.with_bond_information(|bonds| {
-                                            bonds.iter().any(|b| {
-                                                b.is_bonded
-                                                    && b.identity.addr == exp.identity.addr
-                                                    && b.ltk == exp.ltk
-                                            })
-                                        })
-                                })
-                            };
-                            if !still_valid {
-                                warn!(%target, "SECURITY: Mid-session BLE bond/LTK verification failed — tearing down /dev/uhid!");
-                                conn.disconnect();
-                                break;
-                            }
-                        }
-                        ConnectionEvent::PairingFailed(err) => {
-                            warn!(%target, ?err, "SECURITY: BLE SMP failure mid-session — tearing down /dev/uhid!");
-                            conn.disconnect();
-                            break;
-                        }
-                        ConnectionEvent::RequestConnectionParams(req) => {
-                            let _ = req.accept(None, stack).await;
-                        }
-                        _ => {}
-                    }
-                }
-            };
-
             let all_reports = drive_all(futs);
-            embassy_futures::select::select(conn_monitor, all_reports).await;
+            all_reports.await;
             let final_reports = report_counter.load(Ordering::Relaxed);
             update_device_status(
                 status_lock,
@@ -1585,6 +1641,16 @@ where
         }
         conn.disconnect();
         res
+    };
+
+    let session_res = join(client.task(), async {
+        match embassy_futures::select::select(conn_monitor, hogp_body).await {
+            embassy_futures::select::Either::First(()) => {
+                conn.disconnect();
+                Ok(())
+            }
+            embassy_futures::select::Either::Second(r) => r,
+        }
     })
     .await;
 

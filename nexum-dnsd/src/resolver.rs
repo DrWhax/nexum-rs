@@ -552,19 +552,88 @@ fn build_plain_resolver_from(
     builder.build().expect("valid plain resolver config")
 }
 
-/// Embedded IPv4 address of an IPv6 address that carries one: IPv4-mapped (`::ffff:a.b.c.d`),
-/// IPv4-compatible (`::a.b.c.d`), and NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48` with the IPv4 address
-/// in the last 32 bits).
+/// Embedded IPv4 address of an IPv6 address that carries one:
+/// - IPv4-mapped (`::ffff:a.b.c.d`)
+/// - SIIT IPv4-translated (`::ffff:0:a.b.c.d`, RFC 2765)
+/// - Deprecated IPv4-compatible (`::a.b.c.d`)
+/// - Well-known NAT64 (`64:ff9b::/96`)
+/// - 6to4 (`2002::/16`, IPv4 in segments 1..3)
+/// - Teredo (`2001:0000::/32`, XOR-inverted IPv4 in segments 6..8)
 fn embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
     if let Some(m) = v6.to_ipv4_mapped() {
         return Some(m);
     }
     let s = v6.segments();
     let last32 = Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
+    // SIIT IPv4-translated ::ffff:0:0/96
+    let is_siit = s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0;
+    // Deprecated IPv4-compatible ::a.b.c.d
     let is_compat = s[..6].iter().all(|&x| x == 0) && (s[6] != 0 || s[7] > 1);
+    // RFC 6052 Well-Known NAT64 64:ff9b::/96
     let is_nat64_wkp = s[0] == 0x0064 && s[1] == 0xff9b && s[2..6].iter().all(|&x| x == 0);
-    let is_nat64_local = s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001;
-    (is_compat || is_nat64_wkp || is_nat64_local).then_some(last32)
+    if is_siit || is_compat || is_nat64_wkp {
+        return Some(last32);
+    }
+    // 6to4 2002::/16 (embeds IPv4 in segments [1..3])
+    if s[0] == 0x2002 {
+        return Some(Ipv4Addr::new(
+            (s[1] >> 8) as u8,
+            s[1] as u8,
+            (s[2] >> 8) as u8,
+            s[2] as u8,
+        ));
+    }
+    // Teredo 2001:0000::/32 (embeds bitwise-inverted client IPv4 in segments [6..8])
+    if s[0] == 0x2001 && s[1] == 0x0000 {
+        let hi = !s[6];
+        let lo = !s[7];
+        return Some(Ipv4Addr::new(
+            (hi >> 8) as u8,
+            hi as u8,
+            (lo >> 8) as u8,
+            lo as u8,
+        ));
+    }
+    None
+}
+
+/// Extract all IP addresses carried by a DNS record, including `A`, `AAAA`, and `HTTPS`/`SVCB`
+/// (`ipv4hint` / `ipv6hint` SvcParams, which modern browsers and `curl` connect to directly!).
+pub fn extract_record_ips(data: &RData) -> Vec<IpAddr> {
+    use hickory_resolver::proto::rr::rdata::svcb::SvcParamValue;
+    let mut ips = Vec::new();
+    match data {
+        RData::A(a) => ips.push(IpAddr::V4(Ipv4Addr::from(*a))),
+        RData::AAAA(aaaa) => ips.push(IpAddr::V6(Ipv6Addr::from(*aaaa))),
+        RData::HTTPS(https) => {
+            for (_, val) in &https.0.svc_params {
+                match val {
+                    SvcParamValue::Ipv4Hint(hints) => {
+                        ips.extend(hints.0.iter().map(|a| IpAddr::V4(Ipv4Addr::from(*a))));
+                    }
+                    SvcParamValue::Ipv6Hint(hints) => {
+                        ips.extend(hints.0.iter().map(|a| IpAddr::V6(Ipv6Addr::from(*a))));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        RData::SVCB(svcb) => {
+            for (_, val) in &svcb.svc_params {
+                match val {
+                    SvcParamValue::Ipv4Hint(hints) => {
+                        ips.extend(hints.0.iter().map(|a| IpAddr::V4(Ipv4Addr::from(*a))));
+                    }
+                    SvcParamValue::Ipv6Hint(hints) => {
+                        ips.extend(hints.0.iter().map(|a| IpAddr::V6(Ipv6Addr::from(*a))));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    ips
 }
 
 /// Addresses that no resolver on **any** route may return: loopback, unspecified, `0.0.0.0/8`,
@@ -583,7 +652,31 @@ pub fn is_always_forbidden_ip(ip: IpAddr) -> bool {
             if let Some(v4) = embedded_ipv4(v6) {
                 return is_always_forbidden_ip(IpAddr::V4(v4));
             }
-            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast()
+            let s = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001) // RFC 8215 local-use NAT64
+        }
+    }
+}
+
+/// Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) and link-local (`169.254.0.0/16`, `fe80::/10`)
+/// addresses: permitted ONLY on `RouteKind::TailscaleSplit` (for Tailscale ranges), NEVER from
+/// untrusted Captive Portal or LAN DHCP resolvers!
+pub fn is_tailscale_or_link_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_link_local() || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = embedded_ipv4(v6) {
+                return is_tailscale_or_link_local_ip(IpAddr::V4(v4));
+            }
+            let s = v6.segments();
+            (s[0] & 0xffc0) == 0xfe80
+                || (s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0)
         }
     }
 }
@@ -606,16 +699,19 @@ pub fn is_rebinding_ip(ip: IpAddr) -> bool {
                 || o[0] >= 240 // 240.0.0.0/4 reserved
         }
         IpAddr::V6(v6) => {
-            // IPv4-mapped, IPv4-compatible and NAT64 addresses are judged by their embedded IPv4.
+            // IPv4-mapped, SIIT, IPv4-compatible, NAT64, 6to4, and Teredo are judged by their embedded IPv4.
             if let Some(v4) = embedded_ipv4(v6) {
                 return is_rebinding_ip(IpAddr::V4(v4));
             }
-            let seg0 = v6.segments()[0];
+            let s = v6.segments();
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 Unique Local (ULA, incl. Tailscale fd7a::)
-                || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 Link-Local
+                || (s[0] & 0xfe00) == 0xfc00 // fc00::/7 Unique Local (ULA, incl. Tailscale fd7a::)
+                || (s[0] & 0xffc0) == 0xfe80 // fe80::/10 Link-Local
+                || (s[0] & 0xffc0) == 0xfec0 // fec0::/10 deprecated site-local
+                || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001) // RFC 8215 local-use NAT64 (all prefix layouts)
+                || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0) // 100::/64 discard prefix
         }
     }
 }
@@ -1173,6 +1269,8 @@ impl DnsEngine {
                 // attacker-controlled DNS lives: never let them return loopback/unspecified/0.0.0.0
                 // (any form), regardless of `allow_private_answers` or the rebinding toggle.
                 let untrusted_route = route_kind != RouteKind::EncryptedDot;
+                let block_tailscale_and_ll =
+                    matches!(route_kind, RouteKind::LanSplit | RouteKind::CaptivePortal);
                 let cap_ttl = matches!(route_kind, RouteKind::LanSplit | RouteKind::CaptivePortal);
                 let mut rebind_blocked = false;
                 let mut records: Vec<Record> = Vec::new();
@@ -1190,42 +1288,34 @@ impl DnsEngine {
                     {
                         continue;
                     }
-                    if enforce_rebind {
-                        let ip_opt = match &rec.data {
-                            RData::A(a) => Some(IpAddr::V4(Ipv4Addr::from(*a))),
-                            RData::AAAA(aaaa) => Some(IpAddr::V6(Ipv6Addr::from(*aaaa))),
-                            _ => None,
-                        };
-                        if let Some(ip) = ip_opt
-                            && is_rebinding_ip(ip)
-                        {
-                            rebind_blocked = true;
-                            warn!(
-                                qname = %qname_lower,
-                                %ip,
-                                "SECURITY: Blocked DNS rebinding private/special IP from public resolver"
-                            );
-                            continue;
-                        }
+                    let rec_ips = extract_record_ips(&rec.data);
+                    if enforce_rebind
+                        && let Some(&ip) = rec_ips.iter().find(|&&ip| is_rebinding_ip(ip))
+                    {
+                        rebind_blocked = true;
+                        warn!(
+                            qname = %qname_lower,
+                            %ip,
+                            ?rtype,
+                            "SECURITY: Blocked DNS rebinding private/special IP from public resolver"
+                        );
+                        continue;
                     }
-                    if untrusted_route {
-                        let ip_opt = match &rec.data {
-                            RData::A(a) => Some(IpAddr::V4(Ipv4Addr::from(*a))),
-                            RData::AAAA(aaaa) => Some(IpAddr::V6(Ipv6Addr::from(*aaaa))),
-                            _ => None,
-                        };
-                        if let Some(ip) = ip_opt
-                            && is_always_forbidden_ip(ip)
-                        {
-                            rebind_blocked = true;
-                            warn!(
-                                qname = %qname_lower,
-                                %ip,
-                                ?route_kind,
-                                "SECURITY: Blocked loopback/unspecified answer from plaintext resolver"
-                            );
-                            continue;
-                        }
+                    if untrusted_route
+                        && let Some(&ip) = rec_ips.iter().find(|&&ip| {
+                            is_always_forbidden_ip(ip)
+                                || (block_tailscale_and_ll && is_tailscale_or_link_local_ip(ip))
+                        })
+                    {
+                        rebind_blocked = true;
+                        warn!(
+                            qname = %qname_lower,
+                            %ip,
+                            ?rtype,
+                            ?route_kind,
+                            "SECURITY: Blocked forbidden/Tailscale/link-local answer from plaintext resolver"
+                        );
+                        continue;
                     }
                     let mut rec = rec.clone();
                     if cap_ttl {
@@ -1235,17 +1325,26 @@ impl DnsEngine {
                 }
                 if rebind_blocked {
                     self.blocked_rebinding.fetch_add(1, Ordering::Relaxed);
+                    // Mutated RRset must NEVER carry stale RRSIGs or AD=1!
+                    records.retain(|r| {
+                        r.record_type() != hickory_resolver::proto::rr::RecordType::RRSIG
+                    });
                 }
                 if rebind_blocked && records.is_empty() {
                     resp.metadata.response_code = ResponseCode::Refused;
                 } else {
-                    // RFC 4035 §3.2.3 & RFC 6840 §5.8: ONLY set AD=1 when hickory-resolver
-                    // actually validated a DNSSEC chain (never forge AD=1 on unsigned domains!)
-                    // AND the client requested AD or DO.
-                    let upstream_ad = lookup.message().metadata.authentic_data;
+                    // RFC 4035 §3.2.3 & RFC 6840 §5.8: NEVER trust upstream's raw wire AD flag!
+                    // hickory-resolver 0.26 stores cryptographic DNSSEC proofs per-record in
+                    // `record.proof`, so derive AD=1 strictly from local `DnssecSummary::Secure`
+                    // across the unmutated answer set!
+                    let locally_secure = !rebind_blocked
+                        && !records.is_empty()
+                        && hickory_resolver::proto::dnssec::DnssecSummary::from_records(
+                            records.iter(),
+                        ) == hickory_resolver::proto::dnssec::DnssecSummary::Secure;
                     if route_kind == RouteKind::EncryptedDot
                         && self.cfg.dnssec
-                        && upstream_ad
+                        && locally_secure
                         && client_wants_ad
                     {
                         resp.metadata.authentic_data = true;
@@ -1334,10 +1433,16 @@ pub async fn serve_tcp(listener: TcpListener, engine: Arc<DnsEngine>) {
 
 async fn handle_tcp_client(mut stream: TcpStream, engine: Arc<DnsEngine>) -> anyhow::Result<()> {
     let _ = stream.set_nodelay(true);
-    // Support up to 16 pipelined queries on one TCP connection with a 5s per-query timeout
+    let conn_deadline = Instant::now() + Duration::from_secs(15);
+    // Support up to 16 pipelined queries on one TCP connection with a 15s total connection deadline
+    // and 2s write timeout so slow local readers cannot pin all 128 semaphore permits!
     for _ in 0..16 {
+        let Some(rem) = conn_deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        let io_wait = rem.min(Duration::from_secs(5));
         let mut len_buf = [0u8; 2];
-        match tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut len_buf)).await {
+        match tokio::time::timeout(io_wait, stream.read_exact(&mut len_buf)).await {
             Ok(Ok(_)) => {}
             _ => break,
         }
@@ -1345,8 +1450,11 @@ async fn handle_tcp_client(mut stream: TcpStream, engine: Arc<DnsEngine>) -> any
         if qlen < 12 || qlen > MAX_TCP_DNS_LEN {
             break;
         }
+        let Some(rem) = conn_deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
         let mut qbuf = vec![0u8; qlen];
-        if tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut qbuf))
+        if tokio::time::timeout(rem.min(Duration::from_secs(5)), stream.read_exact(&mut qbuf))
             .await
             .is_err()
         {
@@ -1357,7 +1465,13 @@ async fn handle_tcp_client(mut stream: TcpStream, engine: Arc<DnsEngine>) -> any
                 break;
             }
             let rlen = (reply.len() as u16).to_be_bytes();
-            if stream.write_all(&rlen).await.is_err() || stream.write_all(&reply).await.is_err() {
+            let write_ok = tokio::time::timeout(Duration::from_secs(2), async {
+                stream.write_all(&rlen).await?;
+                stream.write_all(&reply).await
+            })
+            .await
+            .is_ok_and(|r| r.is_ok());
+            if !write_ok {
                 break;
             }
         }
@@ -1378,6 +1492,19 @@ mod tests {
         assert!(is_rebinding_ip(IpAddr::V4(Ipv4Addr::new(100, 96, 133, 56))));
         assert!(is_rebinding_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
         assert!(is_rebinding_ip(IpAddr::V6("fd7a:115c:a1e0::53".parse().unwrap())));
+        // SIIT, 6to4, Teredo, RFC 8215 /48 NAT64, fec0::/10, 100::/64
+        assert!(is_rebinding_ip(IpAddr::V6("::ffff:0:127.0.0.1".parse().unwrap())));
+        assert!(is_rebinding_ip(IpAddr::V6("2002:7f00:0001::1".parse().unwrap())));
+        assert!(is_rebinding_ip(IpAddr::V6("2001:0:4136:e378:8000:63bf:80ff:fffe".parse().unwrap()))); // Teredo -> 127.0.0.1
+        assert!(is_rebinding_ip(IpAddr::V6("64:ff9b:1:0:7f00:0001:0101:0101".parse().unwrap())));
+        assert!(is_rebinding_ip(IpAddr::V6("fec0::1".parse().unwrap())));
+        assert!(is_rebinding_ip(IpAddr::V6("100::1".parse().unwrap())));
+        // Tailscale & link-local blocked on Captive/LAN routes
+        assert!(is_tailscale_or_link_local_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
+        assert!(is_tailscale_or_link_local_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))));
+        assert!(is_tailscale_or_link_local_ip(IpAddr::V6("fd7a:115c:a1e0::1".parse().unwrap())));
+        assert!(is_tailscale_or_link_local_ip(IpAddr::V6("fe80::1".parse().unwrap())));
+        assert!(!is_tailscale_or_link_local_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
         assert!(is_rebinding_ip(IpAddr::V6("fe80::1".parse().unwrap())));
 
         assert!(!is_rebinding_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));

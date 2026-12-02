@@ -137,7 +137,15 @@ impl DeviceStore {
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let euid = unsafe { libc::geteuid() };
+            if meta.uid() != euid {
+                bail!(
+                    "Refusing device store {} owned by UID {} (expected current euid {euid})",
+                    path.display(),
+                    meta.uid()
+                );
+            }
             let mode = meta.permissions().mode() & 0o777;
             if (mode & 0o077) != 0 {
                 bail!(

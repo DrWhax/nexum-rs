@@ -8,7 +8,6 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use tracing::error;
 use zeroize::Zeroize;
@@ -114,6 +113,18 @@ impl fmt::Debug for WifiControlRequest {
     }
 }
 
+impl Drop for WifiControlRequest {
+    fn drop(&mut self) {
+        if let Self::Connect {
+            passphrase: Some(p),
+            ..
+        } = self
+        {
+            p.zeroize();
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WifiControlResponse {
     pub ok: bool,
@@ -213,12 +224,12 @@ impl WifiProfileStore {
             let _ = std::fs::create_dir_all(parent);
         }
         let tmp = path.with_extension("json.tmp");
+        let _ = std::fs::remove_file(&tmp);
         let mut data = serde_json::to_vec_pretty(self)?;
         let write_res = (|| -> Result<()> {
             let mut f = std::fs::OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(&tmp)
@@ -229,7 +240,10 @@ impl WifiProfileStore {
             Ok(())
         })();
         data.zeroize();
-        write_res?;
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
         std::fs::rename(&tmp, path)
             .with_context(|| format!("Failed renaming {} -> {}", tmp.display(), path.display()))?;
         Ok(())
@@ -255,19 +269,20 @@ pub fn write_status_file(path: &Path, status: &WifiDaemonStatus) {
     redacted.saved_ssids.clear();
 
     let tmp = path.with_extension("json.tmp");
+    let _ = std::fs::remove_file(&tmp);
     if let Ok(data) = serde_json::to_vec_pretty(&redacted)
         && let Ok(mut f) = std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&tmp)
         && f.write_all(&data).is_ok()
     {
         drop(f);
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
         let _ = std::fs::rename(&tmp, path);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -289,7 +304,7 @@ mod tests {
         assert!(dbg.contains("[REDACTED]"));
         let line = serde_json::to_string(&req).unwrap();
         let decoded: WifiControlRequest = serde_json::from_str(&line).unwrap();
-        match decoded {
+        match &decoded {
             WifiControlRequest::Connect {
                 ssid,
                 band,

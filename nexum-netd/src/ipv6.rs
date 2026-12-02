@@ -127,7 +127,9 @@ pub fn parse_router_advertisement(
                 let autonomous = (pflags & 0x40) != 0;
                 let valid_lft = u32::from_be_bytes([opt[4], opt[5], opt[6], opt[7]]);
                 let pref_lft = u32::from_be_bytes([opt[8], opt[9], opt[10], opt[11]]);
-                let prefix_bytes: [u8; 16] = opt[16..32].try_into().ok()?;
+                let mut prefix_bytes: [u8; 16] = opt[16..32].try_into().ok()?;
+                // Mask to the top 64 bits BEFORE validating so `::2/64` cannot slip past as `::/64`!
+                prefix_bytes[8..16].fill(0);
                 let prefix = Ipv6Addr::from(prefix_bytes);
                 if autonomous
                     && prefix_len == 64
@@ -261,22 +263,18 @@ pub fn is_ipv6_link_local(ip: Ipv6Addr) -> bool {
     (ip.segments()[0] & 0xffc0) == 0xfe80
 }
 
-/// Reject loopback, multicast, link-local, IPv4-mapped, and Tailscale `fd7a:115c:a1e0::/48` prefixes.
+/// Strict allowlist for SLAAC / DHCPv6 prefixes: permits ONLY Global Unicast (`2000::/3`,
+/// excluding 6to4 `2002::/16` and Teredo `2001::/32`) or ULA (`fc00::/7`, excluding Tailscale
+/// `fd7a:115c:a1e0::/48`). Blocks `::/64`, `::ffff:0:0/96`, `64:ff9b::/64`, `100::/64`,
+/// `fec0::/10`, `fe80::/10`, and `ff00::/8`.
 pub fn is_allowed_ipv6_prefix(ip: Ipv6Addr) -> bool {
     let seg = ip.segments();
-    if ip.is_unspecified()
-        || ip.is_loopback()
-        || ip.is_multicast()
-        || is_ipv6_link_local(ip)
-        || ip.to_ipv4_mapped().is_some()
-    {
-        return false;
-    }
-    // Never overlap Tailscale's fd7a:115c:a1e0::/48 ULA block
-    if seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0 {
-        return false;
-    }
-    true
+    let is_gua = (seg[0] & 0xe000) == 0x2000
+        && seg[0] != 0x2002 // reject 6to4
+        && !(seg[0] == 0x2001 && seg[1] == 0x0000); // reject Teredo
+    let is_ula = (seg[0] & 0xfe00) == 0xfc00
+        && !(seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0); // reject Tailscale ULA
+    is_gua || is_ula
 }
 
 /// Most addresses accepted from one RA/DHCPv6 lease (the worker emits at most 4).
@@ -299,8 +297,19 @@ pub fn validate_lease_v6(lease: &ValidatedLeaseV6) -> Result<()> {
     if lease.dns_servers.len() > 4 || lease.search_domains.len() > 4 {
         bail!("Refusing IPv6 lease with too many DNS servers/search domains");
     }
-    if lease.search_domains.iter().any(|d| d.len() > 253) {
-        bail!("Refusing IPv6 lease with overlong search domain");
+    for &dns in &lease.dns_servers {
+        if dns.is_loopback()
+            || dns.is_unspecified()
+            || dns.is_multicast()
+            || dns.to_ipv4_mapped().is_some()
+        {
+            bail!("Refusing forbidden IPv6 DNS server {dns}");
+        }
+    }
+    for d in &lease.search_domains {
+        if d.is_empty() || d.len() > 253 || normalize_dns_suffix(d) != *d {
+            bail!("Refusing unnormalized/invalid IPv6 search domain");
+        }
     }
     for &(addr, plen, pref, valid) in &lease.addresses {
         if !is_allowed_ipv6_prefix(addr) {
@@ -488,20 +497,32 @@ pub fn open_dhcpv6_udp_socket(iface: &str) -> Result<std::os::fd::OwnedFd> {
             (&one as *const libc::c_int).cast(),
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         );
-        let _ = libc::setsockopt(
+        if libc::setsockopt(
             fd.as_raw_fd(),
             libc::IPPROTO_IPV6,
             libc::IPV6_V6ONLY,
             (&one as *const libc::c_int).cast(),
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-        let _ = libc::setsockopt(
+        ) < 0
+        {
+            bail!(
+                "setsockopt(IPV6_V6ONLY) failed on {iface}: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        if libc::setsockopt(
             fd.as_raw_fd(),
             libc::SOL_SOCKET,
             libc::SO_BINDTODEVICE,
             c_if.as_ptr().cast(),
             (iface.len() + 1) as libc::socklen_t,
-        );
+        ) < 0
+        {
+            bail!(
+                "setsockopt(SO_BINDTODEVICE={iface}) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
         let addr = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, DHCPV6_CLIENT_PORT, 0, 0);
         let sa: socket2::SockAddr = addr.into();
         if libc::bind(fd.as_raw_fd(), sa.as_ptr().cast(), sa.len()) < 0 {
@@ -512,6 +533,34 @@ pub fn open_dhcpv6_udp_socket(iface: &str) -> Result<std::os::fd::OwnedFd> {
         }
     }
     Ok(fd)
+}
+
+/// Receive one DHCPv6 UDP packet along with its source IPv6 address and UDP source port
+/// so the worker can enforce RFC 8415 §13.1 (link-local source `fe80::/10` + port `547`).
+#[cfg(target_os = "linux")]
+pub fn recv_dhcpv6_packet_from(
+    fd: std::os::fd::RawFd,
+) -> std::io::Result<(Vec<u8>, Ipv6Addr, u16)> {
+    let mut buf = vec![0u8; 2048];
+    let mut src_sa: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+    let mut sa_len = std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
+    let n = unsafe {
+        libc::recvfrom(
+            fd,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            0,
+            (&mut src_sa as *mut libc::sockaddr_in6).cast(),
+            &mut sa_len,
+        )
+    };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    buf.truncate(n as usize);
+    let src_ip = Ipv6Addr::from(src_sa.sin6_addr.s6_addr);
+    let src_port = u16::from_be(src_sa.sin6_port);
+    Ok((buf, src_ip, src_port))
 }
 
 /// Receive one ICMPv6 packet along with its source IPv6 address and IPv6 hop limit (`cmsg`).
@@ -650,5 +699,13 @@ mod tests {
 
         // Tailscale fd7a:115c:a1e0::/48 prefix MUST be rejected!
         assert!(!is_allowed_ipv6_prefix("fd7a:115c:a1e0::1".parse().unwrap()));
+
+        // Non-GUA/ULA reserved prefixes (::2/64, 64:ff9b::/96 NAT64, 2002::/16 6to4, 2001::/32 Teredo) MUST be rejected!
+        assert!(!is_allowed_ipv6_prefix("::2".parse().unwrap()));
+        assert!(!is_allowed_ipv6_prefix("64:ff9b::1".parse().unwrap()));
+        assert!(!is_allowed_ipv6_prefix("2002:c0a8:101::1".parse().unwrap()));
+        assert!(!is_allowed_ipv6_prefix("2001:0000:4136::1".parse().unwrap()));
+        assert!(is_allowed_ipv6_prefix("2001:db8:1::1".parse().unwrap()));
+        assert!(is_allowed_ipv6_prefix("fd12:3456:789a::1".parse().unwrap()));
     }
 }

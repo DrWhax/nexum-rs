@@ -58,7 +58,7 @@ impl embedded_io::ErrorType for UsbHciTransport {
     type Error = UsbHciError;
 }
 
-struct VecWriter(Vec<u8>);
+struct VecWriter(zeroize::Zeroizing<Vec<u8>>);
 
 impl embedded_io::ErrorType for VecWriter {
     type Error = UsbHciError;
@@ -95,6 +95,7 @@ impl Transport for UsbHciTransport {
         let mut channels = self.rx.lock().await;
         let UsbRxChannels { events, acl } = &mut *channels;
         let (kind, frame) = tokio::select! {
+            biased;
             maybe_evt = events.recv() => {
                 let evt = maybe_evt.ok_or_else(|| UsbHciError("USB Interrupt IN closed".into()))?;
                 (PacketKind::Event, evt)
@@ -114,7 +115,7 @@ impl Transport for UsbHciTransport {
     }
 
     async fn write<P: PacketToController>(&self, val: &P) -> Result<(), Self::Error> {
-        let mut writer = VecWriter(Vec::with_capacity(val.size()));
+        let mut writer = VecWriter(zeroize::Zeroizing::new(Vec::with_capacity(val.size())));
         val.write_hci(&mut writer)?;
         let payload = writer.0;
         trace!(kind = ?P::KIND, len = payload.len(), "trouble-host -> USB HCI packet");

@@ -12,6 +12,19 @@ OTP_MAC="${3:-f0:57:a6:c5:df:91}"
 SVC_USER="nexum-wifi"
 SVC_GROUP="nexum-wifi"
 
+if [[ ! "$PCI_DEV" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$ ]]; then
+  echo "ERROR: Invalid PCI device address: $PCI_DEV" >&2
+  exit 1
+fi
+if [[ ! "$TAP_IF" =~ ^[A-Za-z0-9_.-]{1,15}$ || "$TAP_IF" == *..* ]]; then
+  echo "ERROR: Invalid TAP interface name: $TAP_IF" >&2
+  exit 1
+fi
+if [[ ! "$OTP_MAC" =~ ^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$ ]]; then
+  echo "ERROR: Invalid MAC address: $OTP_MAC" >&2
+  exit 1
+fi
+
 DEV_SYSFS="/sys/bus/pci/devices/$PCI_DEV"
 if [[ ! -d "$DEV_SYSFS" ]]; then
   echo "ERROR: PCI device $PCI_DEV not found in sysfs" >&2

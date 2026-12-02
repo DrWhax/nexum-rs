@@ -384,6 +384,17 @@ pub fn subnet_mask_to_prefix(mask: Ipv4Addr) -> Option<u8> {
     Some(ones as u8)
 }
 
+fn cidr_overlaps(a_start: u32, a_end: u32, b_net: Ipv4Addr, b_prefix: u8) -> bool {
+    let b_mask = if b_prefix == 0 {
+        0u32
+    } else {
+        !0u32 << (32 - b_prefix)
+    };
+    let b_start = u32::from(b_net) & b_mask;
+    let b_end = b_start | !b_mask;
+    a_start <= b_end && b_start <= a_end
+}
+
 /// Strict security validation for DHCPv4 leases — enforced in BOTH worker and supervisor!
 pub fn validate_lease_v4(lease: &ValidatedLeaseV4) -> Result<()> {
     let ip = lease.address;
@@ -408,25 +419,75 @@ pub fn validate_lease_v4(lease: &ValidatedLeaseV4) -> Result<()> {
     if (ip_u32 & !mask) == 0 || (ip_u32 & !mask) == !mask {
         bail!("Refusing subnet network/broadcast address {ip}/{}", lease.prefix_len);
     }
+    // Reject any assigned CIDR subnet whose connected route would overlap Tailscale, loopback,
+    // link-local, benchmarking, multicast, or reserved ranges (blocks `100.0.0.1/9`, `169.0.0.1/8`!).
+    let net_start = ip_u32 & mask;
+    let net_end = net_start | !mask;
+    const FORBIDDEN_SUBNETS: &[(Ipv4Addr, u8)] = &[
+        (Ipv4Addr::new(0, 0, 0, 0), 8),
+        (Ipv4Addr::new(100, 64, 0, 0), 10),
+        (Ipv4Addr::new(127, 0, 0, 0), 8),
+        (Ipv4Addr::new(169, 254, 0, 0), 16),
+        (Ipv4Addr::new(198, 18, 0, 0), 15),
+        (Ipv4Addr::new(224, 0, 0, 0), 4),
+        (Ipv4Addr::new(240, 0, 0, 0), 4),
+    ];
+    for &(f_net, f_plen) in FORBIDDEN_SUBNETS {
+        if cidr_overlaps(net_start, net_end, f_net, f_plen) {
+            bail!(
+                "Refusing IPv4 subnet {ip}/{} overlapping reserved/Tailscale range {f_net}/{f_plen}",
+                lease.prefix_len
+            );
+        }
+    }
     if let Some(gw) = lease.gateway {
         let gwo = gw.octets();
+        let gw_u32 = u32::from(gw);
         if gw.is_unspecified()
             || gw.is_loopback()
+            || gw.is_link_local()
             || gw.is_multicast()
             || gw.is_broadcast()
+            || gwo[0] == 0
+            || gwo[0] >= 240
             || gw == ip
             || (gwo[0] == 100 && (gwo[1] & 0xc0) == 64)
+            || (gw_u32 & !mask) == 0
+            || (gw_u32 & !mask) == !mask
         {
             bail!("Refusing invalid/martian IPv4 gateway {gw}");
         }
         // Gateway must lie within the assigned subnet (prevents off-link route hijacking)
-        let gw_u32 = u32::from(gw);
         if (gw_u32 & mask) != (ip_u32 & mask) {
             bail!(
                 "Refusing out-of-subnet gateway {gw} for lease {ip}/{}",
                 lease.prefix_len
             );
         }
+    }
+    if lease.dns_servers.len() > 4 {
+        bail!(
+            "Refusing DHCPv4 lease with {} DNS servers (max 4)",
+            lease.dns_servers.len()
+        );
+    }
+    for &dns in &lease.dns_servers {
+        let dnso = dns.octets();
+        if dns.is_unspecified()
+            || dns.is_loopback()
+            || dns.is_link_local()
+            || dns.is_multicast()
+            || dns.is_broadcast()
+            || dnso[0] == 0
+            || dnso[0] >= 240
+        {
+            bail!("Refusing forbidden IPv4 DNS server {dns}");
+        }
+    }
+    if let Some(ref dom) = lease.domain
+        && (dom.is_empty() || dom.len() > 253 || normalize_dns_suffix(dom) != *dom)
+    {
+        bail!("Refusing unnormalized/invalid DHCPv4 domain");
     }
     if lease.lease_secs < 60 || lease.lease_secs > 86_400 {
         bail!("Lease duration {} out of bounds", lease.lease_secs);
@@ -740,5 +801,51 @@ mod tests {
         assert_eq!(sanitize_captive_portal_url("javascript:alert(1)"), None);
         assert_eq!(sanitize_captive_portal_url("https://evil.test/$(id)"), None);
         assert_eq!(sanitize_captive_portal_url("file:///etc/passwd"), None);
+
+        // 8. Wide-subnet CIDR overlap with Tailscale (100.64.0.0/10) or Link-Local (169.254.0.0/16) MUST be rejected!
+        let bad_ts_overlap = make_synthetic_reply(
+            mac,
+            xid,
+            MessageType::Ack,
+            Ipv4Addr::new(100, 0, 0, 5),
+            Ipv4Addr::new(255, 128, 0, 0), // 100.0.0.0/9 overlaps 100.64.0.0/10
+            Ipv4Addr::new(100, 0, 0, 1),
+            "Home",
+        );
+        assert!(parse_dhcpv4_ethernet("wlan-rs0", mac, xid, &bad_ts_overlap).is_none());
+
+        let bad_ll_overlap = make_synthetic_reply(
+            mac,
+            xid,
+            MessageType::Ack,
+            Ipv4Addr::new(169, 0, 0, 5),
+            Ipv4Addr::new(255, 0, 0, 0), // 169.0.0.0/8 overlaps 169.254.0.0/16
+            Ipv4Addr::new(169, 0, 0, 1),
+            "Home",
+        );
+        assert!(parse_dhcpv4_ethernet("wlan-rs0", mac, xid, &bad_ll_overlap).is_none());
+
+        // 9. Supervisor-side validate_lease_v4 rejects unnormalized domain, >4 DNS servers, and loopback DNS
+        let base_lease = ValidatedLeaseV4 {
+            iface: "wlan-rs0".into(),
+            address: Ipv4Addr::new(192, 168, 1, 82),
+            prefix_len: 24,
+            gateway: Some(Ipv4Addr::new(192, 168, 1, 254)),
+            dns_servers: vec![Ipv4Addr::new(192, 168, 1, 254)],
+            domain: Some("home.".into()),
+            server_id: Ipv4Addr::new(192, 168, 1, 254),
+            lease_secs: 3600,
+            t1_secs: 1800,
+            t2_secs: 3150,
+            mtu: None,
+            captive_portal_url: None,
+        };
+        assert!(validate_lease_v4(&base_lease).is_ok());
+        let mut bad_dns = base_lease.clone();
+        bad_dns.dns_servers.push(Ipv4Addr::new(127, 0, 0, 53));
+        assert!(validate_lease_v4(&bad_dns).is_err());
+        let mut bad_dom_norm = base_lease.clone();
+        bad_dom_norm.domain = Some("Home".into()); // not normalized (uppercase, missing trailing dot)
+        assert!(validate_lease_v4(&bad_dom_norm).is_err());
     }
 }

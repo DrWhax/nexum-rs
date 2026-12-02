@@ -82,12 +82,16 @@ fn bthost_summary(b: &BtHostStatus) -> String {
 }
 
 /// State that, when it changes, requires the tray menu/icon to be re-rendered.
-fn bthost_fingerprint(b: &Option<BtHostStatus>) -> Option<(String, u64, Option<String>)> {
+fn bthost_fingerprint(
+    b: &Option<BtHostStatus>,
+) -> Option<(String, u64, Option<(u64, String, u32, bool)>)> {
     b.as_ref().map(|s| {
         (
             bthost_summary(s),
             s.pairing_remaining_secs,
-            s.pending_confirmation.as_ref().map(|p| p.addr.clone()),
+            s.pending_confirmation
+                .as_ref()
+                .map(|p| (p.confirm_id, p.addr.clone(), p.numeric_value, p.remote_has_display)),
         )
     })
 }
@@ -451,6 +455,8 @@ impl ksni::Tray for NexumTray {
             );
             for (label, accept) in [("Accept pairing", true), ("Reject pairing", false)] {
                 let addr = p.addr.clone();
+                let confirm_id = p.confirm_id;
+                let numeric_value = p.numeric_value;
                 items.push(
                     StandardItem {
                         label: label.into(),
@@ -459,6 +465,8 @@ impl ksni::Tray for NexumTray {
                             if let Ok(s) = send_bthost_request(&BtHostRequest::ConfirmPairing {
                                 addr: addr.clone(),
                                 accept,
+                                confirm_id: Some(confirm_id),
+                                numeric_value: Some(numeric_value),
                             }) {
                                 st.bthost_status = Some(s);
                             }

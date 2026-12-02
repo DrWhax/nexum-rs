@@ -137,8 +137,13 @@ pub fn spawn_control_server(
     let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_CLIENTS));
     let handle = tokio::spawn(async move {
         loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
+            let (mut stream, _) = match listener.accept().await {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!("DNS control accept failed: {e}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
             };
             let peer_uid = match stream.peer_cred() {
                 Ok(c) => c.uid(),
@@ -212,7 +217,7 @@ pub fn spawn_control_server(
 
                 if let Ok(mut out) = serde_json::to_string(&resp) {
                     out.push('\n');
-                    let _ = stream.write_all(out.as_bytes()).await;
+                    let _ = timeout(Duration::from_secs(2), stream.write_all(out.as_bytes())).await;
                 }
             });
         }

@@ -32,8 +32,16 @@ pub enum BtHostRequest {
     OpenPairing { secs: u64, addr: String },
     ClosePairing,
     /// Accept or reject the pending SSP pairing confirmation for `addr` (see
-    /// `BtHostStatus::pending_confirmation`). Pairing never completes without this.
-    ConfirmPairing { addr: String, accept: bool },
+    /// `BtHostStatus::pending_confirmation`). When `accept == true`, `confirm_id` and
+    /// `numeric_value` MUST match the currently pending confirmation (blocks TOCTOU code swaps).
+    ConfirmPairing {
+        addr: String,
+        accept: bool,
+        #[serde(default)]
+        confirm_id: Option<u64>,
+        #[serde(default)]
+        numeric_value: Option<u32>,
+    },
     SetVolume { pct: u8 },
     StartHfpAudio { addr: String },
     StopHfpAudio,
@@ -68,6 +76,8 @@ pub struct ConnectedPeerSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PendingConfirmation {
+    #[serde(default)]
+    pub confirm_id: u64,
     pub addr: String,
     /// Six-digit Numeric Comparison code. Only meaningful when `remote_has_display` is true: the
     /// user must check that the same code is shown on the device.

@@ -10,6 +10,15 @@ HW_MAC="${2:-00:e0:4c:33:69:b8}"
 SVC_USER="nexum-eth"
 SVC_GROUP="nexum-eth"
 
+if [[ ! "$TAP_IF" =~ ^[A-Za-z0-9_.-]{1,15}$ || "$TAP_IF" == *..* ]]; then
+  echo "ERROR: Invalid TAP interface name: $TAP_IF" >&2
+  exit 1
+fi
+if [[ ! "$HW_MAC" =~ ^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$ ]]; then
+  echo "ERROR: Invalid MAC address: $HW_MAC" >&2
+  exit 1
+fi
+
 modprobe tun
 modprobe -r r8152 cdc_ether cdc_ncm 2>/dev/null || true
 

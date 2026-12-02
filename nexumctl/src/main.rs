@@ -117,8 +117,16 @@ enum AudioCmd {
         #[arg(long, default_value_t = 120)]
         secs: u64,
     },
-    /// Accept the pending pairing for MAC (check the code on the device first, if it shows one)
-    Confirm { mac: String },
+    /// Accept the pending pairing for MAC (pass --code when the device displays a 6-digit code)
+    Confirm {
+        mac: String,
+        /// 6-digit numeric comparison code displayed on the remote device (required if it has a display)
+        #[arg(long)]
+        code: Option<u32>,
+        /// Confirmation sequence ID shown by `nexumctl audio status` (optional; binds against TOCTOU swaps)
+        #[arg(long)]
+        id: Option<u64>,
+    },
     /// Reject the pending pairing for MAC
     Reject { mac: String },
     /// Close the pairing window (rejects any pending confirmation)
@@ -137,6 +145,9 @@ enum WifiCmd {
         ssid: String,
         #[arg(long)]
         password: Option<String>,
+        /// Read Wi-Fi passphrase from stdin (avoids exposing it in `/proc/<pid>/cmdline`)
+        #[arg(long, conflicts_with = "password")]
+        password_stdin: bool,
         #[arg(long, default_value = "auto")]
         band: String,
         #[arg(long)]
@@ -275,16 +286,43 @@ fn run_systemctl_interactive(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// Stop every Bluetooth stack except `keep`, then start `keep`.
+fn unit_is_active(unit: &str) -> bool {
+    Command::new("/usr/bin/systemctl")
+        .args(["is-active", "--quiet", unit])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Stop every Bluetooth stack except `keep`, then start `keep`. Fails closed if any unit to be
+/// stopped cannot be stopped or remains active.
 fn switch_bt_stack(keep: &[&str]) -> Result<()> {
-    let stop: Vec<&str> = BT_STACK_UNITS
+    let to_stop: Vec<&str> = BT_STACK_UNITS
         .iter()
         .copied()
         .filter(|u| !keep.contains(u))
         .collect();
-    let mut args = vec!["stop"];
-    args.extend(stop);
-    let _ = run_systemctl_interactive(&args);
+    let active_stop: Vec<&str> = to_stop
+        .iter()
+        .copied()
+        .filter(|u| unit_is_active(u))
+        .collect();
+    if !active_stop.is_empty() {
+        let mut args = vec!["stop"];
+        args.extend_from_slice(&active_stop);
+        run_systemctl_interactive(&args)?;
+    }
+    let still_active: Vec<&str> = to_stop
+        .iter()
+        .copied()
+        .filter(|u| unit_is_active(u))
+        .collect();
+    if !still_active.is_empty() {
+        bail!(
+            "Failed stopping Bluetooth service(s): {}",
+            still_active.join(", ")
+        );
+    }
     if !keep.is_empty() {
         let mut args = vec!["start"];
         args.extend_from_slice(keep);
@@ -323,7 +361,8 @@ fn ipc_call<Req: Serialize, Resp: DeserializeOwned>(sock: &str, req: &Req) -> Re
 fn wifi_call(req: &WifiControlRequest) -> Result<WifiDaemonStatus> {
     let resp: WifiControlResponse = ipc_call(DEFAULT_WIFI_CONTROL_SOCKET, req)?;
     if !resp.ok {
-        bail!("{}", resp.error.unwrap_or_else(|| "Wi-Fi command failed".into()));
+        let msg = resp.error.unwrap_or_else(|| "Wi-Fi command failed".into());
+        bail!("{}", sanitize_display(&msg, 200));
     }
     Ok(resp.status)
 }
@@ -331,28 +370,28 @@ fn wifi_call(req: &WifiControlRequest) -> Result<WifiDaemonStatus> {
 fn eth_call(req: &EthControlRequest) -> Result<EthDaemonStatus> {
     match ipc_call::<_, EthControlResponse>(DEFAULT_ETH_CONTROL_SOCKET, req)? {
         EthControlResponse::Status(s) => Ok(s),
-        EthControlResponse::Error { message } => bail!("{message}"),
+        EthControlResponse::Error { message } => bail!("{}", sanitize_display(&message, 200)),
     }
 }
 
 fn net_call(req: &NetControlRequest) -> Result<NetDaemonStatus> {
     match ipc_call::<_, NetControlResponse>(DEFAULT_NET_CONTROL_SOCKET, req)? {
         NetControlResponse::Status(s) => Ok(s),
-        NetControlResponse::Error { message } => bail!("{message}"),
+        NetControlResponse::Error { message } => bail!("{}", sanitize_display(&message, 200)),
     }
 }
 
 fn dns_call(req: &DnsControlRequest) -> Result<DnsDaemonStatus> {
     match ipc_call::<_, DnsControlResponse>(DEFAULT_DNS_CONTROL_SOCKET, req)? {
         DnsControlResponse::Status(s) => Ok(s),
-        DnsControlResponse::Error { message } => bail!("{message}"),
+        DnsControlResponse::Error { message } => bail!("{}", sanitize_display(&message, 200)),
     }
 }
 
 fn bt_call(req: &ControlRequest) -> Result<DaemonStatus> {
     match ipc_call::<_, ControlResponse>(DEFAULT_CONTROL_SOCKET, req)? {
         ControlResponse::Status(s) => Ok(s),
-        ControlResponse::Error { message } => bail!("{message}"),
+        ControlResponse::Error { message } => bail!("{}", sanitize_display(&message, 200)),
     }
 }
 
@@ -378,16 +417,23 @@ fn print_bthost(s: &BtHostStatus) {
         let addr = sanitize_display(&p.addr, 24);
         if p.remote_has_display {
             println!(
-                "  PAIRING CONFIRMATION PENDING for {addr}: code {:06} — accept ONLY if the device shows the same code ({}s left)",
-                p.numeric_value, p.expires_in_secs
+                "  PAIRING CONFIRMATION PENDING (id={}) for {addr}: code {:06} — accept ONLY if the device shows the same code ({}s left)",
+                p.confirm_id, p.numeric_value, p.expires_in_secs
+            );
+            println!(
+                "  -> nexumctl audio confirm {addr} --code {:06} --id {}   |   nexumctl audio reject {addr}",
+                p.numeric_value, p.confirm_id
             );
         } else {
             println!(
-                "  PAIRING CONFIRMATION PENDING for {addr} (device has no display; accept only if you are pairing it right now, {}s left)",
-                p.expires_in_secs
+                "  PAIRING CONFIRMATION PENDING (id={}) for {addr} (device has no display; accept only if you are pairing it right now, {}s left)",
+                p.confirm_id, p.expires_in_secs
+            );
+            println!(
+                "  -> nexumctl audio confirm {addr} --id {}   |   nexumctl audio reject {addr}",
+                p.confirm_id
             );
         }
-        println!("  -> nexumctl audio confirm {addr}   |   nexumctl audio reject {addr}");
     }
     for d in &s.paired_devices {
         println!("  paired: {}", sanitize_display(d, 80));
@@ -666,11 +712,29 @@ fn main() -> Result<()> {
             WifiCmd::Connect {
                 ssid,
                 password,
+                password_stdin,
                 band,
                 min_security,
                 random_mac,
                 hardware_mac,
             } => {
+                let passphrase = if password_stdin {
+                    let mut raw = zeroize::Zeroizing::new(String::new());
+                    std::io::stdin()
+                        .lock()
+                        .take(512)
+                        .read_line(&mut raw)
+                        .context("Failed reading Wi-Fi passphrase from stdin")?;
+                    while raw.ends_with('\n') || raw.ends_with('\r') {
+                        raw.pop();
+                    }
+                    if raw.is_empty() {
+                        bail!("--password-stdin received an empty passphrase");
+                    }
+                    Some(std::mem::take(&mut *raw))
+                } else {
+                    password
+                };
                 let randomize_mac = if random_mac {
                     Some(true)
                 } else if hardware_mac {
@@ -680,7 +744,7 @@ fn main() -> Result<()> {
                 };
                 let st = wifi_call(&WifiControlRequest::Connect {
                     ssid,
-                    passphrase: password,
+                    passphrase,
                     band: Some(band),
                     min_security,
                     randomize_mac,
@@ -932,12 +996,60 @@ fn main() -> Result<()> {
                     bthost_call(&BtHostRequest::OpenPairing { secs, addr: mac.clone() })?;
                     bthost_call(&BtHostRequest::Connect { addr: mac })?
                 }
-                AudioCmd::Confirm { mac } => {
-                    bthost_call(&BtHostRequest::ConfirmPairing { addr: mac, accept: true })?
+                AudioCmd::Confirm { mac, code, id } => {
+                    let cur = bthost_call(&BtHostRequest::Status)?;
+                    let Some(p) = cur.pending_confirmation else {
+                        bail!("No pending pairing confirmation");
+                    };
+                    if !p.addr.eq_ignore_ascii_case(&mac) {
+                        bail!(
+                            "Pending confirmation is for {}, not {}",
+                            sanitize_display(&p.addr, 24),
+                            sanitize_display(&mac, 24)
+                        );
+                    }
+                    if let Some(expected_id) = id
+                        && expected_id != p.confirm_id
+                    {
+                        bail!(
+                            "Confirmation ID mismatch (requested {expected_id}, current pending is {})",
+                            p.confirm_id
+                        );
+                    }
+                    if p.remote_has_display {
+                        match code {
+                            Some(c) if c == p.numeric_value => {}
+                            Some(c) => bail!(
+                                "Numeric code mismatch ({c:06} != pending {:06}); refusing confirmation",
+                                p.numeric_value
+                            ),
+                            None => bail!(
+                                "Remote device has a display; verify code {:06} on the device and pass --code {:06}",
+                                p.numeric_value,
+                                p.numeric_value
+                            ),
+                        }
+                    } else if let Some(c) = code
+                        && c != p.numeric_value
+                    {
+                        bail!(
+                            "Numeric code mismatch ({c:06} != pending {:06}); refusing confirmation",
+                            p.numeric_value
+                        );
+                    }
+                    bthost_call(&BtHostRequest::ConfirmPairing {
+                        addr: mac,
+                        accept: true,
+                        confirm_id: Some(p.confirm_id),
+                        numeric_value: Some(code.unwrap_or(p.numeric_value)),
+                    })?
                 }
-                AudioCmd::Reject { mac } => {
-                    bthost_call(&BtHostRequest::ConfirmPairing { addr: mac, accept: false })?
-                }
+                AudioCmd::Reject { mac } => bthost_call(&BtHostRequest::ConfirmPairing {
+                    addr: mac,
+                    accept: false,
+                    confirm_id: None,
+                    numeric_value: None,
+                })?,
                 AudioCmd::Lock => bthost_call(&BtHostRequest::ClosePairing)?,
                 AudioCmd::Connect { mac } => bthost_call(&BtHostRequest::Connect { addr: mac })?,
                 AudioCmd::Disconnect { mac } => {

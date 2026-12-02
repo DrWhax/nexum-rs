@@ -337,6 +337,14 @@ impl HciFirewall {
 
     pub fn remove_allow(&mut self, addr: BdAddr) -> bool {
         let removed = self.cfg.allowlist.remove(&addr);
+        self.host_initiated.remove(&addr);
+        // Demote any existing HostInitiated link for this address so revoke_stale_links()
+        // immediately disconnects it and handle_permitted() blocks its ACL/SCO traffic!
+        for a in self.admitted.values_mut() {
+            if a.addr == addr && a.via == Via::HostInitiated {
+                a.via = Via::Allowlist;
+            }
+        }
         if removed {
             info!(%addr, "Removed peer from firewall allowlist");
         }
@@ -389,13 +397,15 @@ impl HciFirewall {
         if self.cfg.allowlist.contains(&addr) {
             return Some(Via::Allowlist);
         }
+        // When a pairing window is open, classify non-allowlisted links as Via::Pairing even if
+        // outbound (`bluetoothctl connect`) so closing the window without allowlisting revokes them!
+        if self.is_pairing_open() && self.pairing_target.is_none_or(|t| t == addr) {
+            return Some(Via::Pairing);
+        }
         let now = Instant::now();
         self.host_initiated.retain(|_, exp| *exp > now);
         if self.host_initiated.contains_key(&addr) {
             return Some(Via::HostInitiated);
-        }
-        if self.is_pairing_open() && self.pairing_target.is_none_or(|t| t == addr) {
-            return Some(Via::Pairing);
         }
         None
     }
@@ -418,7 +428,7 @@ impl HciFirewall {
     /// Whether an admitted link is still permitted under the current policy.
     fn still_valid(&mut self, a: Admitted) -> bool {
         match a.via {
-            Via::HostInitiated => true,
+            Via::HostInitiated => !self.cfg.allowlist_only || self.cfg.allowlist.contains(&a.addr),
             Via::Open => !self.allowlist_policy_active() || self.cfg.allowlist.contains(&a.addr),
             Via::Allowlist => self.cfg.allowlist.contains(&a.addr),
             Via::Pairing => {
@@ -467,6 +477,21 @@ impl HciFirewall {
             *entry = entry.saturating_add(1);
         }
         build_command(opcode, params)
+    }
+
+    /// Roll back a `record_fw_reply` counter when sending the HCI command over USB fails, so the
+    /// next legitimate `bluetooth.ko` command with the same opcode doesn't have its status swallowed.
+    pub fn cancel_fw_reply(&mut self, cmd: &[u8]) {
+        if cmd.len() >= 2 {
+            let opcode = u16::from_le_bytes([cmd[0], cmd[1]]);
+            if let Some(cnt) = self.pending_fw_cmds.get_mut(&opcode) {
+                if *cnt <= 1 {
+                    self.pending_fw_cmds.remove(&opcode);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+        }
     }
 
     fn insert_host_initiated(&mut self, addr: BdAddr, exp: Instant) {

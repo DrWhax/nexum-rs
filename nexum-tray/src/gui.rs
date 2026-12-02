@@ -294,7 +294,7 @@ impl ControlPanelApp {
 
     fn spawn_allow_and_pair(&mut self, dev: &BluezDevice) {
         let addr = dev.address.clone();
-        let name = dev.display_name().to_string();
+        let name = sanitize_display(dev.display_name(), 48);
         let path = dev.path.clone();
         let already_paired = dev.paired;
         let sock = self.sock_path.clone();
@@ -340,7 +340,7 @@ impl ControlPanelApp {
 
     fn spawn_connect(&mut self, dev: &BluezDevice) {
         let addr = dev.address.clone();
-        let name = dev.display_name().to_string();
+        let name = sanitize_display(dev.display_name(), 48);
         let path = dev.path.clone();
         let sock = self.sock_path.clone();
         let tx = self.bg_tx.clone();
@@ -365,7 +365,7 @@ impl ControlPanelApp {
     }
 
     fn spawn_disconnect(&mut self, dev: &BluezDevice) {
-        let name = dev.display_name().to_string();
+        let name = sanitize_display(dev.display_name(), 48);
         let path = dev.path.clone();
         let tx = self.bg_tx.clone();
 
@@ -392,7 +392,7 @@ impl ControlPanelApp {
             return;
         };
         let addr = dev.address.clone();
-        let name = dev.display_name().to_string();
+        let name = sanitize_display(dev.display_name(), 48);
         let path = dev.path.clone();
         let sock = self.sock_path.clone();
         let tx = self.bg_tx.clone();
@@ -908,6 +908,8 @@ impl ControlPanelApp {
                 BtHostRequest::ConfirmPairing {
                     addr: p.addr.clone(),
                     accept,
+                    confirm_id: Some(p.confirm_id),
+                    numeric_value: Some(p.numeric_value),
                 },
                 &msg,
             );
@@ -1067,7 +1069,7 @@ impl ControlPanelApp {
                     ui.add_space(4.0);
                     ui.colored_label(
                         egui::Color32::from_rgb(248, 113, 113),
-                        format!("Last error: {err}"),
+                        format!("Last error: {}", sanitize_display(err, 160)),
                     );
                 }
             } else {
@@ -1113,9 +1115,10 @@ impl ControlPanelApp {
 
         // 2. Password Prompt Card (when connecting to an unsaved WPA2 network)
         if let Some(target_ssid) = self.wifi_selected_ssid.clone() {
+            let target_ssid_disp = sanitize_display(&target_ssid, 48);
             card(ui, |ui| {
                 ui.label(
-                    egui::RichText::new(format!("Connect to {target_ssid}"))
+                    egui::RichText::new(format!("Connect to {target_ssid_disp}"))
                         .strong(),
                 );
                 ui.horizontal(|ui| {
@@ -1126,6 +1129,7 @@ impl ControlPanelApp {
                             .desired_width(240.0),
                     );
                     if ui.button("Connect").clicked() && !self.wifi_passphrase_input.is_empty() {
+                        // WifiControlRequest implements Drop zeroization on `passphrase`.
                         let pass = std::mem::take(&mut self.wifi_passphrase_input);
                         let rand_mac = self.wifi_randomize_mac;
                         self.wifi_selected_ssid = None;
@@ -1137,7 +1141,7 @@ impl ControlPanelApp {
                                 min_security: None,
                                 randomize_mac: Some(rand_mac),
                             },
-                            &format!("Connecting to {target_ssid}…"),
+                            &format!("Connecting to {target_ssid_disp}…"),
                         );
                     }
                     if ui.button("Cancel").clicked() {
@@ -1203,11 +1207,12 @@ impl ControlPanelApp {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if ap.saved && ui.small_button("Forget").clicked() {
+                                        let disp = sanitize_display(&ap.ssid, 48);
                                         self.exec_wifi_cmd(
                                             WifiControlRequest::Forget {
                                                 ssid: ap.ssid.clone(),
                                             },
-                                            &format!("Forgot {}…", ap.ssid),
+                                            &format!("Forgot {disp}…"),
                                         );
                                     }
                                     if is_current {
@@ -1217,6 +1222,7 @@ impl ControlPanelApp {
                                         );
                                     } else if ap.saved || ap.security == "Open" {
                                         if ui.small_button("Connect").clicked() {
+                                            let disp = sanitize_display(&ap.ssid, 48);
                                             self.exec_wifi_cmd(
                                                 WifiControlRequest::Connect {
                                                     ssid: ap.ssid.clone(),
@@ -1225,7 +1231,7 @@ impl ControlPanelApp {
                                                     min_security: None,
                                                     randomize_mac: None,
                                                 },
-                                                &format!("Connecting to {}…", ap.ssid),
+                                                &format!("Connecting to {disp}…"),
                                             );
                                         }
                                     } else if ui.small_button("Connect…").clicked() {
@@ -1282,7 +1288,7 @@ impl eframe::App for ControlPanelApp {
             .devices
             .iter()
             .filter(|d| d.has_real_name())
-            .map(|d| (d.address.clone(), d.display_name().to_string()))
+            .map(|d| (d.address.clone(), sanitize_display(d.display_name(), 48)))
             .collect();
 
         let busy = self.busy_action.is_some();

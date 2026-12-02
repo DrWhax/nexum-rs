@@ -371,6 +371,7 @@ async fn main() -> Result<()> {
                     for cmd in cmds {
                         if let Err(e) = rx_usb.send_hci_command(&cmd).await {
                             warn!("Failed sending firewall revocation disconnect: {e}");
+                            rx_fw.lock().await.cancel_fw_reply(&cmd);
                         }
                     }
                 }
@@ -391,6 +392,7 @@ async fn main() -> Result<()> {
                                 && let Err(e) = rx_usb.send_hci_command(&cmd).await
                             {
                                 warn!("Failed sending firewall reply command to controller: {e}");
+                                rx_fw.lock().await.cancel_fw_reply(&cmd);
                             }
                             continue;
                         }

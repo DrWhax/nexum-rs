@@ -238,6 +238,7 @@ fn ap_satisfies_security_policy(
         return false;
     }
     match min_security {
+        None => true,
         Some("wpa3") => matches!(
             sec,
             WifiSecurity::Wpa3Sae | WifiSecurity::Wpa2Wpa3Transition
@@ -246,7 +247,8 @@ fn ap_satisfies_security_policy(
             sec,
             WifiSecurity::Wpa2Psk | WifiSecurity::Wpa3Sae | WifiSecurity::Wpa2Wpa3Transition
         ),
-        _ => true,
+        // Fail closed on any unknown/miscased policy string (never silently weaken security!)
+        Some(_) => false,
     }
 }
 
@@ -665,6 +667,10 @@ fn connect_and_bridge(
             }
 
             for pkt in mvm.drain_rx(40)? {
+                if pkt.group_id == LEGACY_GROUP && pkt.cmd_id == 0x1c {
+                    mgmt_txq.on_tx_resp(pkt.sequence);
+                    continue;
+                }
                 if pkt.group_id == LEGACY_GROUP && pkt.cmd_id == REPLY_RX_MPDU_CMD {
                     if let Some(RxFrame::AuthResp {
                         algo,
@@ -781,6 +787,10 @@ fn connect_and_bridge(
                 next_tx = Instant::now() + Duration::from_millis(500);
             }
             for pkt in mvm.drain_rx(40)? {
+                if pkt.group_id == LEGACY_GROUP && pkt.cmd_id == 0x1c {
+                    mgmt_txq.on_tx_resp(pkt.sequence);
+                    continue;
+                }
                 if pkt.group_id == LEGACY_GROUP && pkt.cmd_id == REPLY_RX_MPDU_CMD {
                     if let Some(RxFrame::AuthResp {
                         algo, seq, status, ..
@@ -828,6 +838,10 @@ fn connect_and_bridge(
             next_tx = Instant::now() + Duration::from_millis(500);
         }
         for pkt in mvm.drain_rx(40)? {
+            if pkt.group_id == LEGACY_GROUP && pkt.cmd_id == 0x1c {
+                mgmt_txq.on_tx_resp(pkt.sequence);
+                continue;
+            }
             if pkt.group_id == LEGACY_GROUP && pkt.cmd_id == REPLY_RX_MPDU_CMD {
                 if let Some(RxFrame::AssocResp { status, aid, capability, .. }) =
                     parse_rx_mpdu_frame(&pkt.payload, &ap.bssid, &our_mac)
@@ -902,6 +916,10 @@ fn connect_and_bridge(
         let hs_deadline = Instant::now() + Duration::from_secs(6);
         while Instant::now() < hs_deadline && !encrypted && !SHUTDOWN.load(Ordering::Relaxed) {
             for pkt in mvm.drain_rx(40)? {
+                if pkt.group_id == LEGACY_GROUP && pkt.cmd_id == 0x1c {
+                    mgmt_txq.on_tx_resp(pkt.sequence);
+                    continue;
+                }
                 if pkt.group_id == LEGACY_GROUP && pkt.cmd_id == REPLY_RX_MPDU_CMD {
                     match parse_rx_mpdu_frame(&pkt.payload, &ap.bssid, &our_mac) {
                         Some(RxFrame::Data {
@@ -920,6 +938,10 @@ fn connect_and_bridge(
                             };
                             match action {
                                 EapolAction::SendM2(m2) => {
+                                    if mgmt_txq.is_full() {
+                                        warn!(protocol = hs_label, "mgmt_txq full during M1 flood; skipping M2 transmit");
+                                        continue;
+                                    }
                                     let frame = build_data_frame(
                                         ap.bssid,
                                         our_mac,
@@ -929,14 +951,17 @@ fn connect_and_bridge(
                                         next_seq(),
                                         false,
                                     );
-                                    mgmt_txq.send_80211_frame(
+                                    if let Err(e) = mgmt_txq.send_80211_frame(
                                         mvm.regs(),
                                         &frame,
                                         24,
                                         false,
                                         true,
                                         Some(basic_rate),
-                                    )?;
+                                    ) {
+                                        warn!(protocol = hs_label, err = %e, "Failed transmitting M2; awaiting next AP M1");
+                                        continue;
+                                    }
                                     info!(protocol = hs_label, "4-Way Handshake: received M1 -> sent signed M2!");
                                 }
                                 EapolAction::SendM4AndInstall { m4, tk, gtk } => {
@@ -1418,6 +1443,7 @@ fn connect_and_bridge(
                             src,
                             ethertype,
                             protected: rx_prot,
+                            ptk_unicast,
                             payload,
                             rssi_dbm,
                             ..
@@ -1428,8 +1454,9 @@ fn connect_and_bridge(
                                 continue;
                             }
                             last_rx_activity = Instant::now();
-                            // On encrypted links RSSI is taken only from MIC-verified protected frames.
-                            if encrypted && rx_prot {
+                            // On encrypted links RSSI is taken ONLY from PTK-encrypted unicast frames
+                            // (key_id == 0, non-multicast) so Hole196 peers knowing the shared GTK cannot spoof RSSI.
+                            if encrypted && ptk_unicast {
                                 current_rssi_dbm =
                                     ((current_rssi_dbm as i16 * 3 + rssi_dbm as i16) / 4) as i8;
                             }
@@ -1945,26 +1972,30 @@ fn read_line_with_deadline(
     Ok(Zeroizing::new(s))
 }
 
-fn spawn_control_server(
-    sock_path: PathBuf,
-    control_uid: Option<u32>,
-    status: Arc<Mutex<WifiDaemonStatus>>,
-    cmd_tx: mpsc::SyncSender<DaemonCmd>,
-) -> Result<()> {
+fn bind_control_socket(sock_path: &Path, control_uid: Option<u32>) -> Result<UnixListener> {
     if let Some(parent) = sock_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::remove_file(&sock_path);
-    let listener = UnixListener::bind(&sock_path)
+    let _ = std::fs::remove_file(sock_path);
+    let listener = UnixListener::bind(sock_path)
         .with_context(|| format!("Failed binding Wi-Fi control socket {}", sock_path.display()))?;
     // Socket inode allows connect() when `--control-uid` is configured; kernel SO_PEERCRED strictly gates every peer
     let mode = if control_uid.is_some() { 0o666 } else { 0o600 };
-    let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(mode));
+    let _ = std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(mode));
     info!(
         socket = %sock_path.display(),
         control_uid = ?control_uid,
         "Listening on nexum-wifi Unix control socket (SO_PEERCRED enforced)"
     );
+    Ok(listener)
+}
+
+fn spawn_control_server(
+    listener: UnixListener,
+    control_uid: Option<u32>,
+    status: Arc<Mutex<WifiDaemonStatus>>,
+    cmd_tx: mpsc::SyncSender<DaemonCmd>,
+) -> Result<()> {
 
     const MAX_CONCURRENT_CLIENTS: usize = 8;
     let active_clients = Arc::new(AtomicUsize::new(0));
@@ -2023,9 +2054,9 @@ fn spawn_control_server(
                     Ok(s) if !s.trim().is_empty() => s,
                     _ => return,
                 };
-                let parsed = serde_json::from_str::<WifiControlRequest>(line.trim());
+                let mut parsed = serde_json::from_str::<WifiControlRequest>(line.trim());
                 drop(line);
-                let resp = match parsed {
+                let resp = match &mut parsed {
                     Ok(WifiControlRequest::Status) => WifiControlResponse {
                         ok: true,
                         error: None,
@@ -2055,7 +2086,7 @@ fn spawn_control_server(
                         min_security,
                         randomize_mac,
                     }) => {
-                        let norm_band = band.unwrap_or_else(|| "auto".into());
+                        let norm_band = band.clone().unwrap_or_else(|| "auto".into());
                         let valid_min_sec = matches!(
                             min_security.as_deref(),
                             None | Some("wpa3") | Some("wpa2")
@@ -2095,14 +2126,14 @@ fn spawn_control_server(
                                 status: status.lock().unwrap().clone(),
                             }
                         } else {
-                            let safe_ssid = sanitize_ssid_display(&ssid);
+                            let safe_ssid = sanitize_ssid_display(ssid);
                             if cmd_tx
                                 .try_send(DaemonCmd::Connect {
-                                    ssid,
-                                    passphrase: passphrase.map(Zeroizing::new),
+                                    ssid: std::mem::take(ssid),
+                                    passphrase: passphrase.take().map(Zeroizing::new),
                                     band: norm_band,
-                                    min_security,
-                                    randomize_mac,
+                                    min_security: min_security.take(),
+                                    randomize_mac: *randomize_mac,
                                 })
                                 .is_err()
                             {
@@ -2133,7 +2164,9 @@ fn spawn_control_server(
                         }
                     }
                     Ok(WifiControlRequest::Forget { ssid }) => {
-                        let _ = cmd_tx.try_send(DaemonCmd::Forget { ssid });
+                        let _ = cmd_tx.try_send(DaemonCmd::Forget {
+                            ssid: std::mem::take(ssid),
+                        });
                         let st = status.lock().unwrap().clone();
                         WifiControlResponse {
                             ok: true,
@@ -2182,7 +2215,11 @@ fn run_daemon(
     }));
     write_status_file(&args.status_file, &shared_status.lock().unwrap());
 
-    // VFIO PCI/DMA/MSIX, TAP wlan-rs0, and firmware are now open in memory:
+    // Pre-bind Unix control socket BEFORE applying Landlock + Seccomp-BPF so `WifiVfio` can kill
+    // socket/connect/bind/listen/chmod* post-sandbox (blocks abstract Unix socket confinement bypass).
+    let control_listener = bind_control_socket(&args.control_socket, args.control_uid)?;
+
+    // VFIO PCI/DMA/MSIX, TAP wlan-rs0, firmware, and control.sock are now open in memory:
     // confine filesystem via Landlock strictly to our runtime & state directories and
     // install the WifiVfio x86_64 Seccomp-BPF allowlist BEFORE spawning control threads!
     {
@@ -2212,7 +2249,7 @@ fn run_daemon(
 
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<DaemonCmd>(16);
     spawn_control_server(
-        args.control_socket.clone(),
+        control_listener,
         args.control_uid,
         Arc::clone(&shared_status),
         cmd_tx,
@@ -2247,6 +2284,7 @@ fn run_daemon(
                     force_scan = true;
                 }
                 DaemonCmd::Disconnect => {
+                    auth_failures = 0;
                     desired_target = None;
                     let _ = tap.set_carrier(false);
                     let mut s = shared_status.lock().unwrap();
@@ -2266,6 +2304,7 @@ fn run_daemon(
                     write_status_file(&args.status_file, &s);
                 }
                 DaemonCmd::Forget { ssid } => {
+                    auth_failures = 0;
                     profiles.profiles.remove(&ssid);
                     if profiles.last_ssid.as_deref() == Some(ssid.as_str()) {
                         profiles.last_ssid = None;
@@ -2344,6 +2383,7 @@ fn run_daemon(
                         s.last_error = None;
                         write_status_file(&args.status_file, &s);
                     }
+                    auth_failures = 0;
                     desired_target = Some(DesiredTarget {
                         ssid,
                         passphrase: effective_pass,
@@ -2378,11 +2418,18 @@ fn run_daemon(
             write_status_file(&args.status_file, &s);
         }
 
+        let mut verified_connection = false;
         let cycle_res: Result<Option<DaemonCmd>> = (|| {
             let (mut mvm, nvm) = boot_ax201(dev, regs, ucode, msix_fds, args.alive_timeout_secs)?;
             // Declared AFTER `mvm` so AX201 DMA halts BEFORE `mvm`'s Gen2DmaState unmaps on exit or error!
             let _stop_hw_before_dma_unmap = ResetOnDrop(regs);
-            let aps = mvm.scan_wifi(&nvm, Duration::from_secs(10))?;
+            let mut priority_ssids: Vec<String> = profiles.saved_ssids();
+            if let Some(ref target) = desired_target
+                && !priority_ssids.contains(&target.ssid)
+            {
+                priority_ssids.push(target.ssid.clone());
+            }
+            let aps = mvm.scan_wifi_prioritized(&nvm, Duration::from_secs(10), &priority_ssids)?;
             if SHUTDOWN.load(Ordering::Relaxed) {
                 return Ok(None);
             }
@@ -2428,13 +2475,28 @@ fn run_daemon(
                     s.state = format!("Connecting to {}…", sanitize_ssid_display(ssid));
                     write_status_file(&args.status_file, &s);
                 }
-                let candidates = select_target_aps(
+                let raw_candidates = select_target_aps(
                     &aps,
                     ssid,
                     band,
                     pass.is_some(),
                     min_sec.as_deref(),
                 )?;
+                // Deduplicate by BSSID and cap attempts per cycle (max 3) so a rogue AP flooding
+                // 256 fake BSSIDs cannot force 256 back-to-back SAE online password guesses!
+                const MAX_CANDIDATES_PER_CYCLE: usize = 3;
+                let mut seen_bssids: Vec<[u8; 6]> = Vec::new();
+                let mut candidates: Vec<&ScannedAp> = Vec::new();
+                for ap in raw_candidates {
+                    if seen_bssids.contains(&ap.bssid) {
+                        continue;
+                    }
+                    seen_bssids.push(ap.bssid);
+                    candidates.push(ap);
+                    if candidates.len() >= MAX_CANDIDATES_PER_CYCLE {
+                        break;
+                    }
+                }
                 let mut last_err = None;
                 for (cand_idx, ap) in candidates.iter().enumerate() {
                     if cand_idx > 0 {
@@ -2451,6 +2513,7 @@ fn run_daemon(
                         our_mac
                     };
                     let mut on_connected = |verified_pin: &str| {
+                        verified_connection = true;
                         let existing_pin = profiles
                             .profiles
                             .get(ssid)
@@ -2552,11 +2615,14 @@ fn run_daemon(
             Ok(None)
         })();
 
-        match &cycle_res {
-            Err(e) if e.downcast_ref::<AuthAttemptFailed>().is_some() => {
-                auth_failures = auth_failures.saturating_add(1);
-            }
-            _ => auth_failures = 0,
+        // Reset `auth_failures` ONLY after a verified cryptographic connection (never on scan-miss
+        // or downgrade-rejection errors, which an attacker could trigger to clear exponential backoff!).
+        if verified_connection {
+            auth_failures = 0;
+        } else if let Err(e) = &cycle_res
+            && e.downcast_ref::<AuthAttemptFailed>().is_some()
+        {
+            auth_failures = auth_failures.saturating_add(1);
         }
         match cycle_res {
             Ok(Some(cmd)) => pending_cmd = Some(cmd),
@@ -2615,9 +2681,15 @@ fn run_daemon(
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+// Synchronous main() — NEVER use #[tokio::main] here so the process stays strictly
+// single-threaded when apply_landlock() runs (no pre-existing unconfined worker threads!).
+fn main() -> Result<()> {
     let args = Args::parse();
+    if let Some(ref ms) = args.min_security
+        && !matches!(ms.as_str(), "wpa2" | "wpa3")
+    {
+        bail!("Invalid --min-security '{ms}' (expected 'wpa2' or 'wpa3')");
+    }
 
     unsafe {
         // Prevent ptrace attachment and core dumps containing Wi-Fi PSKs/PMKs/PTKs
@@ -2656,10 +2728,10 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    let passphrase = if let Some(path) = &args.passphrase_file {
+    let passphrase: Option<Zeroizing<String>> = if let Some(path) = &args.passphrase_file {
         let mut raw = std::fs::read_to_string(path)
             .with_context(|| format!("Failed reading passphrase file {}", path.display()))?;
-        let trimmed = raw.lines().next().unwrap_or("").trim_end_matches('\r').to_owned();
+        let trimmed = Zeroizing::new(raw.lines().next().unwrap_or("").trim_end_matches('\r').to_owned());
         raw.zeroize();
         if trimmed.is_empty() {
             bail!("Passphrase file {} is empty", path.display());
@@ -2786,7 +2858,7 @@ async fn main() -> Result<()> {
                     ap,
                     mac,
                     mac,
-                    passphrase.as_deref(),
+                    passphrase.as_deref().map(|s| s.as_str()),
                     min_sec,
                     None,
                     None,

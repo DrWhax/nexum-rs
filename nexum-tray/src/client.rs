@@ -187,38 +187,61 @@ pub fn set_bluetooth(on: bool) -> Result<()> {
     switch_mode(if on { preferred_bt_mode() } else { StackMode::Stopped })
 }
 
+fn stop_active_units(units: &[&str]) -> Result<()> {
+    let active: Vec<&str> = units
+        .iter()
+        .copied()
+        .filter(|u| is_service_active(u))
+        .collect();
+    if !active.is_empty() {
+        let mut args = Vec::with_capacity(1 + active.len());
+        args.push("stop");
+        args.extend_from_slice(&active);
+        run_systemctl(&args)?;
+    }
+    let still_active: Vec<&str> = units
+        .iter()
+        .copied()
+        .filter(|u| is_service_active(u))
+        .collect();
+    if !still_active.is_empty() {
+        bail!(
+            "Failed stopping Bluetooth service(s): {}",
+            still_active.join(", ")
+        );
+    }
+    Ok(())
+}
+
 pub fn switch_mode(target: StackMode) -> Result<()> {
     match target {
         StackMode::VhciFirewall => {
-            let _ = run_systemctl(&["stop", "nexum-ble.service", "nexum-bthost.service"]);
+            stop_active_units(&["nexum-ble.service", "nexum-bthost.service"])?;
             run_systemctl(&["start", "nexum-bt.service", "bluetooth.service"])?;
         }
         StackMode::KernelFreeBle => {
-            let _ = run_systemctl(&[
-                "stop",
+            stop_active_units(&[
                 "bluetooth.service",
                 "nexum-bt.service",
                 "nexum-bthost.service",
-            ]);
+            ])?;
             run_systemctl(&["start", "nexum-ble.service"])?;
         }
         StackMode::BtHost => {
-            let _ = run_systemctl(&[
-                "stop",
+            stop_active_units(&[
                 "bluetooth.service",
                 "nexum-bt.service",
                 "nexum-ble.service",
-            ]);
+            ])?;
             run_systemctl(&["start", "nexum-bthost.service"])?;
         }
         StackMode::Stopped => {
-            let _ = run_systemctl(&[
-                "stop",
+            stop_active_units(&[
                 "bluetooth.service",
                 "nexum-bt.service",
                 "nexum-ble.service",
                 "nexum-bthost.service",
-            ]);
+            ])?;
         }
     }
     Ok(())

@@ -354,14 +354,16 @@ fn extract_rsn_ie(key_data: &[u8]) -> Option<&[u8]> {
 }
 
 const MAX_PENDING_M1_CANDIDATES: usize = 16;
+const MAX_M2_REPLIES_PER_HANDSHAKE: u8 = 12;
 
 pub struct Wpa2Handshake {
     pmk: [u8; 32],
     aa: [u8; 6],
     spa: [u8; 6],
     snonce: [u8; 32],
-    /// Up to 4 unauthenticated `(ANonce, PTK)` candidates so a spoofed M1 cannot clobber the real AP's M1.
+    /// Up to 16 unauthenticated `(ANonce, PTK)` candidates so a spoofed M1 cannot clobber the real AP's M1.
     pending_m1: Vec<([u8; 32], Ptk)>,
+    m2_sent_count: u8,
     ptk: Option<Ptk>,
     rsn_ie: Vec<u8>,
     expected_ap_rsn_ie: Option<Vec<u8>>,
@@ -425,6 +427,7 @@ impl Wpa2Handshake {
             spa,
             snonce,
             pending_m1: Vec::new(),
+            m2_sent_count: 0,
             ptk: None,
             rsn_ie,
             expected_ap_rsn_ie: ap_rsn_ie.filter(|r| !r.is_empty()).map(|r| r.to_vec()),
@@ -453,6 +456,7 @@ impl Wpa2Handshake {
             spa,
             snonce,
             pending_m1: Vec::new(),
+            m2_sent_count: 0,
             ptk: None,
             rsn_ie: WPA3_SAE_CCMP_RSN_IE.to_vec(),
             expected_ap_rsn_ie: ap_rsn_ie.filter(|r| !r.is_empty()).map(|r| r.to_vec()),
@@ -548,6 +552,11 @@ impl Wpa2Handshake {
             if self.ptk_installed {
                 return Ok(EapolAction::Ignore);
             }
+            // Cap total M2 replies per handshake so an unauthenticated M1 flood cannot exhaust mgmt_txq
+            if self.m2_sent_count >= MAX_M2_REPLIES_PER_HANDSHAKE {
+                return Ok(EapolAction::Ignore);
+            }
+            self.m2_sent_count = self.m2_sent_count.saturating_add(1);
             // Preserve the first M1 candidate (index 0) and up to 15 additional unique ANonces
             // so a post-M1 flood of spoofed M1s can NEVER evict the real AP's M1!
             let kck = if let Some((_, existing_ptk)) = self

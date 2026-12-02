@@ -229,7 +229,10 @@ pub struct SaeSession {
 
 impl Drop for SaeSession {
     fn drop(&mut self) {
-        self.pwe = ProjectivePoint::IDENTITY;
+        unsafe {
+            std::ptr::write_volatile(&mut self.pwe, ProjectivePoint::IDENTITY);
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
         self.rand_scalar.zeroize();
         self.commit_scalar.zeroize();
         self.candidates.clear();

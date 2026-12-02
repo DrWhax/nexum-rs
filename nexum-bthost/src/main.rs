@@ -269,6 +269,7 @@ struct PeerContext {
     disconnecting: bool,
     expected_sc: bool,
     ssp_active: bool,
+    ssp_user_confirmed: bool,
     allow_hfp: bool,
     encrypted: bool,
     encryption_key_size: u8,
@@ -310,6 +311,7 @@ impl PeerContext {
             disconnecting: false,
             expected_sc,
             ssp_active: false,
+            ssp_user_confirmed: false,
             allow_hfp: policy.allow_hfp,
             encrypted: false,
             encryption_key_size: 0,
@@ -334,6 +336,7 @@ impl PeerContext {
 
     fn revoke_security(&mut self) {
         self.ssp_active = false;
+        self.ssp_user_confirmed = false;
         self.authenticated = false;
         self.cipher_verified = false;
         self.encrypted = false;
@@ -400,11 +403,13 @@ struct ActiveSco {
 const PAIRING_CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
 const IO_CAP_DISPLAY_ONLY: u8 = 0x00;
 const IO_CAP_DISPLAY_YES_NO: u8 = 0x01;
+const IO_CAP_KEYBOARD_ONLY: u8 = 0x02;
 const IO_CAP_NO_INPUT_NO_OUTPUT: u8 = 0x03;
 /// MITM protection required + General Bonding.
 const AUTH_REQ_MITM_GENERAL_BONDING: u8 = 0x05;
 
 struct PendingConfirm {
+    confirm_id: u64,
     addr: BdAddr,
     numeric_value: u32,
     remote_io_cap: Option<u8>,
@@ -424,6 +429,8 @@ struct HostState {
     audio_sink: Option<BdAddr>,
     /// Remote SSP IO capabilities from IO_Capability_Response, per address (pairing attempts only).
     remote_io_cap: HashMap<BdAddr, u8>,
+    /// Monotonic confirmation ID bound into `ConfirmPairing` to block TOCTOU code swaps.
+    next_confirm_id: u64,
     /// SSP User Confirmation held until the user accepts/rejects it (or it times out).
     pending_confirm: Option<PendingConfirm>,
     outbound_pending: HashMap<BdAddr, Instant>,
@@ -546,6 +553,7 @@ impl HostState {
                 .then(|| self.pairing_target.map(|a| a.to_string()))
                 .flatten(),
             pending_confirmation: self.pending_confirm.as_ref().map(|p| PendingConfirmation {
+                confirm_id: p.confirm_id,
                 addr: p.addr.to_string(),
                 numeric_value: p.numeric_value,
                 remote_has_display: p.remote_io_cap == Some(IO_CAP_DISPLAY_YES_NO),
@@ -914,6 +922,7 @@ async fn main() -> Result<()> {
         pairing_target: None,
         audio_sink: None,
         remote_io_cap: HashMap::new(),
+        next_confirm_id: 1,
         pending_confirm: None,
         outbound_pending: HashMap::new(),
         inbound_accepted: HashMap::new(),
@@ -948,6 +957,9 @@ async fn main() -> Result<()> {
     let mut usb_disconnected = false;
 
     loop {
+        if hci_rx.events_lost.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            fail_closed_after_event_loss(&mut state, &hci_tx, sco_opt.as_ref()).await;
+        }
         // `biased;` prioritizes HCI Events (encryption/disconnect/credits) strictly over ACL RX!
         tokio::select! {
             biased;
@@ -993,6 +1005,10 @@ async fn main() -> Result<()> {
                     if let Some(evt) = parsed {
                         handle_hci_event(&mut state, &hci_tx, sco_opt.as_ref(), evt).await;
                     }
+                }
+                if hci_rx.events_lost.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    fail_closed_after_event_loss(&mut state, &hci_tx, sco_opt.as_ref()).await;
+                    continue;
                 }
                 handle_acl_rx(&mut state, &hci_tx, &acl_bytes).await;
                 state.flush_acl_tx(&hci_tx).await;
@@ -1212,6 +1228,7 @@ async fn handle_hci_event(
                     .find(|p| p.addr == addr && !p.disconnecting)
                 {
                     p.ssp_active = true;
+                    p.ssp_user_confirmed = false;
                 }
                 info!(%addr, "SSP IO Capability Request during pairing window");
                 // DisplayYesNo + MITM: the user confirms every pairing in the tray/CLI, and a
@@ -1257,16 +1274,50 @@ async fn handle_hci_event(
                 let _ = usb.send_hci_command(&cmd_user_confirm_reply(prev.addr, false)).await;
             }
             let remote_io_cap = state.remote_io_cap.get(&addr).copied();
-            info!(%addr, ?remote_io_cap, "SSP pairing awaiting user confirmation");
+            let confirm_id = state.next_confirm_id;
+            state.next_confirm_id = state.next_confirm_id.wrapping_add(1).max(1);
+            info!(%addr, confirm_id, ?remote_io_cap, "SSP pairing awaiting user confirmation");
             state.pending_confirm = Some(PendingConfirm {
+                confirm_id,
                 addr,
                 numeric_value,
                 remote_io_cap,
                 deadline: Instant::now() + PAIRING_CONFIRM_TIMEOUT,
             });
         }
-        BredrHciEvent::IoCapabilityResponse { addr, io_cap, auth_req } => {
+        BredrHciEvent::IoCapabilityResponse {
+            addr,
+            io_cap,
+            oob_data_present,
+            auth_req,
+        } => {
             if state.pairing_open_for(addr) {
+                // Reject OOB_Data_Present != 0 (would bypass UserConfirmationRequest with local r=0!)
+                // and KeyboardOnly (0x02, unsupported Passkey Entry) immediately.
+                if oob_data_present != 0 || io_cap == IO_CAP_KEYBOARD_ONLY {
+                    warn!(
+                        %addr,
+                        io_cap,
+                        oob_data_present,
+                        auth_req,
+                        "SECURITY: Rejecting peer SSP IO capability (OOB/KeyboardOnly bypass blocked) — disconnecting!"
+                    );
+                    let mut drop_handles = Vec::new();
+                    for (&h, p) in &mut state.peers {
+                        if p.addr == addr {
+                            p.revoke_security();
+                            drop_handles.push(h);
+                        }
+                    }
+                    state.teardown_peer_sco(addr, usb, sco_opt).await;
+                    for h in drop_handles {
+                        state.purge_handle_tx(h);
+                        let _ = usb
+                            .send_hci_command(&cmd_disconnect(h, REASON_INSUFFICIENT_SECURITY))
+                            .await;
+                    }
+                    return;
+                }
                 debug!(%addr, io_cap, auth_req, "Remote SSP IO capability");
                 state.remote_io_cap.insert(addr, io_cap);
             }
@@ -1284,6 +1335,7 @@ async fn handle_hci_event(
                 for (&h, p) in &mut state.peers {
                     if p.addr == addr {
                         p.ssp_active = false;
+                        p.ssp_user_confirmed = false;
                         if unpaired {
                             p.revoke_security();
                             drop_handles.push(h);
@@ -1309,10 +1361,9 @@ async fn handle_hci_event(
         } => {
             let valid_session = state.pairing_open_for(addr)
                 && state.store.find_by_addr(addr).is_none()
-                && state
-                    .peers
-                    .values()
-                    .any(|p| p.addr == addr && p.ssp_active && !p.disconnecting);
+                && state.peers.values().any(|p| {
+                    p.addr == addr && p.ssp_active && p.ssp_user_confirmed && !p.disconnecting
+                });
             let safe_key =
                 is_safe_ssp_link_key_type(key_type) && state.key_type_acceptable_for(addr, key_type);
             if !valid_session || !safe_key {
@@ -2356,15 +2407,41 @@ async fn handle_control_request(
             }
             Err(e) => BtHostResponse::Error { message: e },
         },
-        BtHostRequest::ConfirmPairing { addr, accept } => match BdAddr::parse(&addr) {
+        BtHostRequest::ConfirmPairing {
+            addr,
+            accept,
+            confirm_id,
+            numeric_value,
+        } => match BdAddr::parse(&addr) {
             Ok(mac) => {
-                let Some(p) = state.pending_confirm.take_if(|p| p.addr == mac) else {
+                let Some(p) = state.pending_confirm.as_ref().filter(|p| p.addr == mac) else {
                     return BtHostResponse::Error {
                         message: format!("No pairing confirmation is pending for {mac}"),
                     };
                 };
+                if accept {
+                    let id_ok = confirm_id == Some(p.confirm_id);
+                    let code_ok = numeric_value == Some(p.numeric_value);
+                    if !id_ok || !code_ok {
+                        return BtHostResponse::Error {
+                            message: format!(
+                                "Stale or mismatched SSP confirmation for {mac} (refresh and verify the 6-digit code)"
+                            ),
+                        };
+                    }
+                }
+                let p = state.pending_confirm.take().unwrap();
                 let accept = accept && Instant::now() < p.deadline && state.pairing_open_for(mac);
-                info!(%mac, accept, "User answered SSP pairing confirmation");
+                if accept {
+                    for peer in state
+                        .peers
+                        .values_mut()
+                        .filter(|peer| peer.addr == mac && peer.ssp_active && !peer.disconnecting)
+                    {
+                        peer.ssp_user_confirmed = true;
+                    }
+                }
+                info!(%mac, confirm_id = p.confirm_id, accept, "User answered SSP pairing confirmation");
                 let _ = usb.send_hci_command(&cmd_user_confirm_reply(mac, accept)).await;
                 BtHostResponse::Status(state.status_snapshot())
             }

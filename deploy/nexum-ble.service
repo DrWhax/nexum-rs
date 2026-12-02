@@ -1,7 +1,7 @@
 [Unit]
 Description=Hardened 100% Pure-Rust Kernel-Free BLE HID Host (nexum-ble Travel Mode — zero bluetooth.ko)
 After=systemd-udev-settle.service usbguard-rs-desktop.service
-Conflicts=nexum-bt.service
+Conflicts=nexum-bt.service nexum-bthost.service
 
 [Service]
 Type=simple
@@ -32,7 +32,7 @@ PrivateIPC=yes
 PrivateNetwork=yes
 ProtectProc=invisible
 ProcSubset=pid
-InaccessiblePaths=-/var/lib/nexum-wifi -/run/nexum-wifi -/run/nexum-netd -/run/nexum-dnsd
+InaccessiblePaths=-/var/lib/nexum-wifi -/var/lib/nexum-bt -/var/lib/nexum-bthost -/run/nexum-wifi -/run/nexum-bt -/run/nexum-bthost -/run/nexum-netd -/run/nexum-dnsd -/run/nexum-eth
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes

@@ -40,7 +40,10 @@ pub const EVT_LE_META: u8 = 0x3e;
 const LE_SUBEVT_CONN_COMPLETE: u8 = 0x01;
 const LE_SUBEVT_ADV_REPORT: u8 = 0x02;
 const LE_SUBEVT_ENH_CONN_COMPLETE: u8 = 0x0a;
+const LE_SUBEVT_DIRECT_ADV_REPORT: u8 = 0x0b;
 const LE_SUBEVT_EXT_ADV_REPORT: u8 = 0x0d;
+const LE_SUBEVT_PERIODIC_ADV_REPORT: u8 = 0x0f;
+const BLE_EVT_ADV_HEADROOM: usize = 32;
 const LE_SUBEVT_ENH_CONN_COMPLETE_V2: u8 = 0x29;
 
 /// Combined BR/EDR + LE Meta (bit 61) HCI event mask (`0x3fff_ffff_ffff_ffff`).
@@ -363,7 +366,13 @@ impl HciMuxState {
                     debug!(handle, subevt, "HciMux registered BLE connection handle");
                     self.le_handles.insert(handle);
                 }
-                let disposable = matches!(subevt, LE_SUBEVT_ADV_REPORT | LE_SUBEVT_EXT_ADV_REPORT);
+                let disposable = matches!(
+                    subevt,
+                    LE_SUBEVT_ADV_REPORT
+                        | LE_SUBEVT_DIRECT_ADV_REPORT
+                        | LE_SUBEVT_EXT_ADV_REPORT
+                        | LE_SUBEVT_PERIODIC_ADV_REPORT
+                );
                 RoutedEvents {
                     classic: None,
                     ble: Some(evt),
@@ -725,7 +734,7 @@ pub fn spawn_hci_mux(
     let classic_events_lost = Arc::new(AtomicBool::new(false));
     let classic_events_lost_mux = Arc::clone(&classic_events_lost);
 
-    let (ble_evt_tx, ble_acl_tx, ble_transport) = if enable_ble {
+    let (mut ble_evt_tx, ble_acl_tx, ble_transport) = if enable_ble {
         let (be_tx, be_rx) = mpsc::channel::<Vec<u8>>(128);
         let (ba_tx, ba_rx) = mpsc::channel::<Vec<u8>>(128);
         let tr = BleMuxTransport {
@@ -747,7 +756,7 @@ pub fn spawn_hci_mux(
             st: &mut HciMuxState,
             evt: Vec<u8>,
             cl_evt_tx: &mpsc::Sender<Vec<u8>>,
-            ble_evt_tx: Option<&mpsc::Sender<Vec<u8>>>,
+            ble_evt_tx: &mut Option<mpsc::Sender<Vec<u8>>>,
             classic_lost: &AtomicBool,
         ) {
             let routed = st.route_event(evt);
@@ -757,13 +766,19 @@ pub fn spawn_hci_mux(
                 classic_lost.store(true, Ordering::Release);
             }
             if let Some(b) = routed.ble
-                && let Some(btx) = ble_evt_tx
+                && let Some(btx) = ble_evt_tx.as_ref()
             {
                 if routed.ble_disposable {
-                    // Never block HciMux on disposable LE advertising reports!
-                    let _ = btx.try_send(b);
-                } else {
-                    send_bounded(btx, b, "ble_evt").await;
+                    // Reserve channel headroom for critical BLE security/control events
+                    // so an advertising flood can never starve EncryptionChange or CmdComplete!
+                    if btx.capacity() >= BLE_EVT_ADV_HEADROOM {
+                        let _ = btx.try_send(b);
+                    }
+                } else if !send_bounded(btx, b, "ble_evt").await {
+                    // Fail closed: dropping a critical BLE event (EncryptionChange/Disconnect/CmdComplete)
+                    // closes the BLE event channel so BleMuxTransport shuts down and tears down /dev/uhid!
+                    warn!("SECURITY: Critical BLE HCI event dropped by HciMux — closing BLE channel (fail closed)");
+                    *ble_evt_tx = None;
                 }
             }
         }
@@ -828,7 +843,7 @@ pub fn spawn_hci_mux(
                         warn!("HciMux: USB Interrupt IN closed");
                         break;
                     };
-                    dispatch_event(&mut st, evt, &cl_evt_tx, ble_evt_tx.as_ref(), &classic_events_lost_mux).await;
+                    dispatch_event(&mut st, evt, &cl_evt_tx, &mut ble_evt_tx, &classic_events_lost_mux).await;
                     pump_cmd_queue(&mut st, &usb_mux, &cl_evt_tx, ble_evt_tx.as_ref()).await;
                 }
                 acl_opt = rx.acl.recv() => {
@@ -839,7 +854,7 @@ pub fn spawn_hci_mux(
                     // Drain all pending HCI events first so LE_Connection_Complete / EncryptionChange
                     // NEVER lag behind ACL frames!
                     while let Ok(evt) = rx.events.try_recv() {
-                        dispatch_event(&mut st, evt, &cl_evt_tx, ble_evt_tx.as_ref(), &classic_events_lost_mux).await;
+                        dispatch_event(&mut st, evt, &cl_evt_tx, &mut ble_evt_tx, &classic_events_lost_mux).await;
                     }
                     pump_cmd_queue(&mut st, &usb_mux, &cl_evt_tx, ble_evt_tx.as_ref()).await;
 

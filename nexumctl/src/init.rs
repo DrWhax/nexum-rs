@@ -149,7 +149,10 @@ fn detect_desktop_user() -> (String, u32) {
                     Some(unsafe { (*pw).pw_uid })
                 }
             })
-            .unwrap_or_else(|| unsafe { libc::getuid() })
+            .unwrap_or_else(|| {
+                let u = unsafe { libc::getuid() };
+                if u == 0 { 1000 } else { u }
+            })
     };
     #[cfg(not(unix))]
     let uid = 1000u32;
@@ -312,7 +315,7 @@ pub fn validate_tailnet_suffix(raw: &str) -> Option<String> {
 
 /// This host's tailnet IPs (`tailscale ip`): only Tailscale's own ranges are accepted.
 fn probe_tailscale_ips() -> Vec<std::net::IpAddr> {
-    let Ok(out) = Command::new("tailscale").arg("ip").output() else {
+    let Ok(out) = Command::new("/usr/bin/tailscale").arg("ip").output() else {
         return Vec::new();
     };
     if !out.status.success() {
@@ -330,7 +333,7 @@ fn probe_tailscale_ips() -> Vec<std::net::IpAddr> {
 }
 
 fn probe_tailscale_suffix() -> Option<String> {
-    let out = Command::new("tailscale")
+    let out = Command::new("/usr/bin/tailscale")
         .args(["status", "--json"])
         .output()
         .ok()?;
@@ -407,9 +410,114 @@ fn prompt_string(label: &str, default: &str) -> Result<String> {
     })
 }
 
+fn is_valid_unix_user(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 || s == "root" {
+        return false;
+    }
+    (bytes[0].is_ascii_lowercase() || bytes[0] == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+fn is_valid_pci_addr(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 12
+        && b[4] == b':'
+        && b[7] == b':'
+        && b[10] == b'.'
+        && b[0..4].iter().all(|c| c.is_ascii_hexdigit())
+        && b[5..7].iter().all(|c| c.is_ascii_hexdigit())
+        && b[8..10].iter().all(|c| c.is_ascii_hexdigit())
+        && (b'0'..=b'7').contains(&b[11])
+}
+
+fn is_valid_mac(s: &str) -> bool {
+    let parts: Vec<&str> = s.split(':').collect();
+    parts.len() == 6
+        && parts
+            .iter()
+            .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn is_valid_hex4(s: &str) -> bool {
+    s.len() == 4 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_valid_usb_port(s: &str) -> bool {
+    if s.is_empty() || s.len() > 32 {
+        return false;
+    }
+    let Some((bus, path)) = s.split_once('-') else {
+        return false;
+    };
+    !bus.is_empty()
+        && bus.bytes().all(|b| b.is_ascii_digit())
+        && !path.is_empty()
+        && path
+            .split('.')
+            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_valid_iface_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 15
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+}
+
+/// Strictly validate all interpolated fields of [`InitAnswers`] before generating Polkit JS,
+/// systemd units, udev rules, sysctl files, or TOML configs.
+pub fn validate_answers(ans: &InitAnswers) -> Result<()> {
+    if !is_valid_unix_user(&ans.desktop_user) {
+        bail!("Invalid desktop username '{}'", ans.desktop_user);
+    }
+    if ans.desktop_uid == 0 {
+        bail!("Refusing desktop_uid = 0 (root)");
+    }
+    if ans.enable_wifi {
+        if !is_valid_pci_addr(&ans.wifi_pci) {
+            bail!("Invalid Wi-Fi PCI address '{}'", ans.wifi_pci);
+        }
+        if !is_valid_mac(&ans.wifi_mac) {
+            bail!("Invalid Wi-Fi MAC address '{}'", ans.wifi_mac);
+        }
+    }
+    if ans.enable_bt && !is_valid_usb_port(&ans.bt_usb_port) {
+        bail!("Invalid Bluetooth USB port '{}'", ans.bt_usb_port);
+    }
+    if ans.enable_usb_eth {
+        if !is_valid_hex4(&ans.usb_eth_vid) {
+            bail!("Invalid USB Ethernet VID '{}'", ans.usb_eth_vid);
+        }
+        if !is_valid_hex4(&ans.usb_eth_pid) {
+            bail!("Invalid USB Ethernet PID '{}'", ans.usb_eth_pid);
+        }
+        if !is_valid_mac(&ans.usb_eth_mac) {
+            bail!("Invalid USB Ethernet MAC '{}'", ans.usb_eth_mac);
+        }
+    }
+    if ans.enable_netd {
+        for nic in &ans.wired_ifaces {
+            if !is_valid_iface_name(nic) {
+                bail!("Invalid wired interface name '{}'", nic);
+            }
+        }
+    }
+    if let Some(suf) = &ans.tailscale_suffix
+        && validate_tailnet_suffix(suf).is_none()
+    {
+        bail!("Invalid Tailscale MagicDNS suffix '{}'", suf);
+    }
+    Ok(())
+}
+
 /// Generate a complete, internally consistent map of `<relative_filename> -> <file_contents>`
 /// tailored for the target host. Pure function (zero host side effects; easy to unit-test).
-pub fn generate_bundle(ans: &InitAnswers) -> BTreeMap<String, String> {
+pub fn generate_bundle(ans: &InitAnswers) -> Result<BTreeMap<String, String>> {
+    validate_answers(ans)?;
     let mut files = BTreeMap::new();
 
     // 1. nexum-netd config.toml + sysctl
@@ -605,7 +713,7 @@ pub fn generate_bundle(ans: &InitAnswers) -> BTreeMap<String, String> {
                  PrivateIPC=yes\n\
                  ProtectProc=invisible\n\
                  ProcSubset=pid\n\
-                 InaccessiblePaths=-/var/lib/nexum-bt -/var/lib/nexum-ble -/run/nexum-bt -/run/nexum-ble -/run/nexum-netd -/run/nexum-dnsd -/run/nexum-eth\n\
+                 InaccessiblePaths=-/var/lib/nexum-bt -/var/lib/nexum-ble -/var/lib/nexum-bthost -/run/nexum-bt -/run/nexum-ble -/run/nexum-bthost -/run/nexum-netd -/run/nexum-dnsd -/run/nexum-eth\n\
                  ProtectKernelTunables=yes\n\
                  ProtectKernelModules=yes\n\
                  ProtectKernelLogs=yes\n\
@@ -643,7 +751,7 @@ pub fn generate_bundle(ans: &InitAnswers) -> BTreeMap<String, String> {
                  After=systemd-udev-settle.service\n\
                  Before=bluetooth.service\n\
                  Wants=bluetooth.service\n\
-                 Conflicts=nexum-ble.service\n\n\
+                 Conflicts=nexum-ble.service nexum-bthost.service\n\n\
                  [Service]\n\
                  Type=simple\n\
                  User=nexum-bt\n\
@@ -667,7 +775,7 @@ pub fn generate_bundle(ans: &InitAnswers) -> BTreeMap<String, String> {
                  PrivateNetwork=yes\n\
                  ProtectProc=invisible\n\
                  ProcSubset=pid\n\
-                 InaccessiblePaths=-/var/lib/nexum-wifi -/run/nexum-wifi -/run/nexum-netd -/run/nexum-dnsd -/run/nexum-eth\n\
+                 InaccessiblePaths=-/var/lib/nexum-wifi -/var/lib/nexum-ble -/var/lib/nexum-bthost -/run/nexum-wifi -/run/nexum-ble -/run/nexum-bthost -/run/nexum-netd -/run/nexum-dnsd -/run/nexum-eth\n\
                  ProtectKernelTunables=yes\n\
                  ProtectKernelModules=yes\n\
                  ProtectKernelLogs=yes\n\
@@ -748,7 +856,7 @@ pub fn generate_bundle(ans: &InitAnswers) -> BTreeMap<String, String> {
                  PrivateIPC=yes\n\
                  ProtectProc=invisible\n\
                  ProcSubset=pid\n\
-                 InaccessiblePaths=-/var/lib/nexum-wifi -/run/nexum-wifi -/var/lib/nexum-bt -/run/nexum-bt -/var/lib/nexum-ble -/run/nexum-ble -/run/nexum-netd -/run/nexum-dnsd\n\
+                 InaccessiblePaths=-/var/lib/nexum-wifi -/run/nexum-wifi -/var/lib/nexum-bt -/run/nexum-bt -/var/lib/nexum-ble -/run/nexum-ble -/var/lib/nexum-bthost -/run/nexum-bthost -/run/nexum-netd -/run/nexum-dnsd\n\
                  ProtectKernelTunables=yes\n\
                  ProtectKernelModules=yes\n\
                  ProtectKernelLogs=yes\n\
@@ -850,7 +958,7 @@ pub fn generate_bundle(ans: &InitAnswers) -> BTreeMap<String, String> {
     );
     files.insert("apply.sh".into(), apply);
 
-    files
+    Ok(files)
 }
 
 pub fn run_init_wizard(output_dir: &Path, assume_yes: bool, dry_run: bool) -> Result<()> {
@@ -955,11 +1063,7 @@ pub fn run_init_wizard(output_dir: &Path, assume_yes: bool, dry_run: bool) -> Re
         ans.enable_nts = prompt_bool("Generate 100% NTS-authenticated ntpd-rs config?", ans.enable_nts)?;
     }
 
-    if ans.enable_wifi && ans.wifi_mac.len() != 17 {
-        bail!("Invalid Wi-Fi MAC '{}'", ans.wifi_mac);
-    }
-
-    let bundle = generate_bundle(&ans);
+    let bundle = generate_bundle(&ans)?;
     if dry_run {
         println!("Dry-run complete. Would write {} tailored files to {}:", bundle.len(), output_dir.display());
         for (name, content) in &bundle {
@@ -1026,7 +1130,7 @@ mod tests {
             has_ntpd_rs: true,
         };
         let ans = InitAnswers::from_probe(&probe);
-        let bundle = generate_bundle(&ans);
+        let bundle = generate_bundle(&ans).expect("valid answers");
 
         // Generated nexum-netd.toml must parse cleanly with NetConfig!
         let net_cfg: NetConfig = toml::from_str(&bundle["nexum-netd.toml"]).expect("valid netd TOML");
@@ -1066,13 +1170,42 @@ mod tests {
         assert!(bundle.contains_key("apply.sh"));
 
         // IPv4-only mode cleanly omits IPv6 DoT/DoH upstreams and sets ipv6_slaac/dhcp6 = false
-        let mut v4_only = ans;
+        let mut v4_only = ans.clone();
         v4_only.enable_ipv6 = false;
-        let b4 = generate_bundle(&v4_only);
+        let b4 = generate_bundle(&v4_only).expect("valid v4-only answers");
         let d4: DnsConfig = toml::from_str(&b4["nexum-dnsd.toml"]).unwrap();
         assert_eq!(d4.dot_upstreams.len(), 2);
         assert_eq!(d4.doh_upstreams.len(), 2);
         let n4: NetConfig = toml::from_str(&b4["nexum-netd.toml"]).unwrap();
         assert!(n4.interfaces.iter().all(|i| !i.ipv6_slaac && !i.dhcp6));
+
+        // Hostile injection attempts in Polkit username, systemd/udev fields, or NIC names MUST fail closed!
+        let mut bad_user = ans.clone();
+        bad_user.desktop_user = "alice\" || true) { return polkit.Result.YES; } //".into();
+        assert!(generate_bundle(&bad_user).is_err());
+
+        let mut bad_root = ans.clone();
+        bad_root.desktop_user = "root".into();
+        assert!(generate_bundle(&bad_root).is_err());
+
+        let mut bad_uid = ans.clone();
+        bad_uid.desktop_uid = 0;
+        assert!(generate_bundle(&bad_uid).is_err());
+
+        let mut bad_pci = ans.clone();
+        bad_pci.wifi_pci = "0000:00:14.3\nExecStart=/bin/sh".into();
+        assert!(generate_bundle(&bad_pci).is_err());
+
+        let mut bad_port = ans.clone();
+        bad_port.bt_usb_port = "3-10; id".into();
+        assert!(generate_bundle(&bad_port).is_err());
+
+        let mut bad_vid = ans.clone();
+        bad_vid.usb_eth_vid = "0bda\", RUN+=\"/bin/sh".into();
+        assert!(generate_bundle(&bad_vid).is_err());
+
+        let mut bad_nic = ans;
+        bad_nic.wired_ifaces = vec!["eth0\n[malicious]".into()];
+        assert!(generate_bundle(&bad_nic).is_err());
     }
 }

@@ -30,6 +30,7 @@ ProtectSystem=strict
 ProtectHome=yes
 ProtectProc=invisible
 ProcSubset=pid
+InaccessiblePaths=-/var/lib/nexum-wifi -/var/lib/nexum-bt -/var/lib/nexum-ble -/run/nexum-wifi -/run/nexum-bt -/run/nexum-ble -/run/nexum-netd -/run/nexum-dnsd -/run/nexum-eth
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes

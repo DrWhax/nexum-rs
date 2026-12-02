@@ -131,8 +131,13 @@ pub fn spawn_control_server(
     let client_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_CONTROL_CLIENTS));
     let handle = tokio::spawn(async move {
         loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
+            let (mut stream, _) = match listener.accept().await {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!("Control socket accept failed: {e}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
             };
             let peer_uid = match stream.peer_cred() {
                 Ok(cred) => cred.uid(),

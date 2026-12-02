@@ -203,6 +203,8 @@ pub fn apply_landlock(allowed_paths: &[(&Path, LandlockAccess)]) -> Result<u32> 
     const SYS_LANDLOCK_RESTRICT_SELF: libc::c_long = 446;
     const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
     const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+    const LANDLOCK_RESTRICT_SELF_TSYNC: u32 = 1 << 3; // ABI v8+
+    const LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0; // ABI v6+
 
     // Access bits (Linux include/uapi/linux/landlock.h)
     const FS_EXECUTE: u64 = 1 << 0;
@@ -225,6 +227,8 @@ pub fn apply_landlock(allowed_paths: &[(&Path, LandlockAccess)]) -> Result<u32> 
     #[repr(C)]
     struct RulesetAttr {
         handled_access_fs: u64,
+        handled_access_net: u64,
+        scoped: u64,
     }
     #[repr(C, packed)]
     struct PathBeneathAttr {
@@ -278,14 +282,30 @@ pub fn apply_landlock(allowed_paths: &[(&Path, LandlockAccess)]) -> Result<u32> 
         handled |= FS_IOCTL_DEV;
     }
 
+    // ABI v6+ scopes: block connecting to abstract Unix domain sockets created outside this
+    // Landlock domain (critical for daemons sharing the host network namespace like nexum-wifi/eth).
+    let scoped = if abi >= 6 {
+        LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET
+    } else {
+        0
+    };
     let attr = RulesetAttr {
         handled_access_fs: handled,
+        handled_access_net: 0,
+        scoped,
+    };
+    let attr_size = if abi >= 6 {
+        std::mem::size_of::<RulesetAttr>()
+    } else if abi >= 4 {
+        2 * std::mem::size_of::<u64>()
+    } else {
+        std::mem::size_of::<u64>()
     };
     let ruleset_fd = unsafe {
         libc::syscall(
             SYS_LANDLOCK_CREATE_RULESET,
             &attr as *const RulesetAttr,
-            std::mem::size_of::<RulesetAttr>(),
+            attr_size,
             0u32,
         )
     };
@@ -377,17 +397,40 @@ pub fn apply_landlock(allowed_paths: &[(&Path, LandlockAccess)]) -> Result<u32> 
         bail!("prctl(PR_SET_NO_NEW_PRIVS) failed: {err}");
     }
 
-    let rc = unsafe { libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0u32) };
+    // ABI v8+ LANDLOCK_RESTRICT_SELF_TSYNC atomically restricts EVERY thread in the process
+    // (including pre-existing background threads like nusb's event thread) and propagates no_new_privs.
+    let restrict_flags = if abi >= 8 {
+        LANDLOCK_RESTRICT_SELF_TSYNC
+    } else {
+        if let Ok(status_txt) = std::fs::read_to_string("/proc/self/status")
+            && let Some(threads) = status_txt
+                .lines()
+                .find_map(|l| l.strip_prefix("Threads:"))
+                .and_then(|v| v.trim().parse::<u32>().ok())
+            && threads > 1
+        {
+            warn!(
+                abi,
+                threads,
+                "Applying per-thread Landlock on a multi-threaded process without ABI v8 TSYNC; pre-existing sibling threads remain unconfined"
+            );
+        }
+        0u32
+    };
+
+    let rc = unsafe { libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, restrict_flags) };
     unsafe { libc::close(ruleset_fd) };
     if rc < 0 {
         bail!(
-            "landlock_restrict_self failed: {}",
+            "landlock_restrict_self(flags=0x{restrict_flags:x}) failed: {}",
             std::io::Error::last_os_error()
         );
     }
 
     info!(
         abi,
+        tsync = abi >= 8,
+        abstract_unix_scoped = abi >= 6,
         allowed_paths = allowed_paths.len(),
         "Applied in-process Landlock LSM confinement"
     );
@@ -619,33 +662,37 @@ pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
             ]);
         }
         SeccompProfile::WifiVfio => {
-            // VT-d VFIO Wi-Fi daemon AFTER opening /dev/vfio/*, /dev/net/tun, firmware, and control.sock:
+            // VT-d VFIO Wi-Fi daemon AFTER opening /dev/vfio/*, /dev/net/tun, firmware, and pre-bound control.sock:
             // Landlock restricts filesystem ops strictly to /run/nexum-wifi & /var/lib/nexum-wifi.
+            // Kills socket/connect/bind/listen & chmod* (all files created via O_CREAT|O_EXCL mode 0600).
+            kill_nrs.extend_from_slice(&[
+                41,  // socket
+                42,  // connect
+                49,  // bind
+                50,  // listen
+                90,  // chmod
+                91,  // fchmod
+                268, // fchmodat
+                452, // fchmodat2
+            ]);
             allow_nrs.extend_from_slice(&[
                 8,   // lseek
                 16,  // ioctl (VFIO DMA/IRQ/reset & TAP)
                 17,  // pread64 (PCI config space on VFIO device fd)
                 18,  // pwrite64 (PCI config space on VFIO device fd)
-                41,  // socket (AF_UNIX only; systemd RestrictAddressFamilies=AF_UNIX)
-                42,  // connect
-                43,  // accept
-                49,  // bind
-                50,  // listen
+                43,  // accept (pre-bound control.sock)
                 53,  // socketpair
                 56,  // clone (control socket handler thread)
                 74,  // fsync (atomic profiles.json durability)
                 82,  // rename (atomic status.json & profiles.json)
                 87,  // unlink
-                90,  // chmod (0600 profiles.json / 0666 control.sock)
-                91,  // fchmod
                 218, // set_tid_address
                 257, // openat (confined by Landlock)
                 262, // newfstatat
                 263, // unlinkat
                 264, // renameat
-                268, // fchmodat
                 273, // set_robust_list
-                288, // accept4
+                288, // accept4 (pre-bound control.sock)
                 293, // pipe2
                 316, // renameat2
                 332, // statx
@@ -653,31 +700,35 @@ pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
             ]);
         }
         SeccompProfile::BtVhci => {
-            // USB Bluetooth + HCI/L2CAP firewall AFTER opening USB device, /dev/vhci, firmware, control.sock:
+            // USB Bluetooth + HCI/L2CAP firewall AFTER opening USB device, /dev/vhci, firmware, pre-bound control.sock:
             // Landlock restricts filesystem ops strictly to /run/nexum-bt & /var/lib/nexum-bt.
+            // Kills socket/connect/bind/listen & chmod* post-sandbox.
+            kill_nrs.extend_from_slice(&[
+                41,  // socket
+                42,  // connect
+                49,  // bind
+                50,  // listen
+                90,  // chmod
+                91,  // fchmod
+                268, // fchmodat
+                452, // fchmodat2
+            ]);
             allow_nrs.extend_from_slice(&[
                 8,   // lseek
                 16,  // ioctl (USBDEVFS_* on pre-opened usbfs FD + FIONBIO)
-                41,  // socket (AF_UNIX only; systemd RestrictAddressFamilies=AF_UNIX)
-                42,  // connect
-                43,  // accept
-                49,  // bind
-                50,  // listen
+                43,  // accept (pre-bound control.sock)
                 53,  // socketpair
                 56,  // clone (SCO isochronous worker thread)
                 74,  // fsync
                 82,  // rename (atomic allowlist.txt)
                 87,  // unlink
-                90,  // chmod
-                91,  // fchmod
                 218, // set_tid_address
                 257, // openat (confined by Landlock)
                 262, // newfstatat
                 263, // unlinkat
                 264, // renameat
-                268, // fchmodat
                 273, // set_robust_list
-                288, // accept4
+                288, // accept4 (pre-bound control.sock)
                 293, // pipe2
                 316, // renameat2
                 332, // statx
@@ -753,32 +804,33 @@ pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
             ]);
         }
         SeccompProfile::EthUsb => {
-            // Pure-Rust USB CDC-ECM Ethernet driver AFTER opening usbfs FD, TAP eth-rs0, and control.sock:
+            // Pure-Rust USB CDC-NCM/ECM Ethernet driver AFTER opening usbfs FD, TAP eth-rs0, and pre-bound control.sock:
             // Landlock restricts filesystem ops strictly to /run/nexum-eth.
+            // Kills socket/connect/bind/listen & chmod* (mirrors BtHost).
+            kill_nrs.extend_from_slice(&[
+                41,  // socket
+                42,  // connect
+                49,  // bind
+                50,  // listen
+                90,  // chmod
+                91,  // fchmod
+                268, // fchmodat
+                452, // fchmodat2
+            ]);
             allow_nrs.extend_from_slice(&[
                 8,   // lseek
                 16,  // ioctl (USBDEVFS_* on pre-opened usbfs FD + TUNSETCARRIER + FIONBIO)
-                41,  // socket (AF_UNIX only; systemd RestrictAddressFamilies=AF_UNIX)
-                42,  // connect
-                43,  // accept
-                49,  // bind
-                50,  // listen
+                43,  // accept (pre-bound control.sock)
                 53,  // socketpair
                 56,  // clone (nusb / async worker)
-                82,  // rename
-                87,  // unlink
-                90,  // chmod
-                91,  // fchmod
+                87,  // unlink (clean up control.sock on exit)
                 218, // set_tid_address
                 257, // openat (confined by Landlock to /run/nexum-eth)
                 262, // newfstatat
                 263, // unlinkat
-                264, // renameat
-                268, // fchmodat
                 273, // set_robust_list
-                288, // accept4
+                288, // accept4 (pre-bound control.sock)
                 293, // pipe2
-                316, // renameat2
                 332, // statx
                 435, // clone3
             ]);
@@ -921,7 +973,19 @@ pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(all(target_os = "linux", not(target_arch = "x86_64")))]
+pub fn apply_seccomp(profile: SeccompProfile) -> Result<()> {
+    if std::env::var_os("NEXUM_ALLOW_NO_SECCOMP").is_some_and(|v| v == "1") {
+        warn!(?profile, "Seccomp-BPF not implemented for this Linux arch; continuing WITHOUT seccomp (NEXUM_ALLOW_NO_SECCOMP=1)");
+        return Ok(());
+    }
+    bail!(
+        "In-process Seccomp-BPF is only implemented for x86_64 Linux; refusing to run {profile:?} unconfined. \
+         Set NEXUM_ALLOW_NO_SECCOMP=1 to override."
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
 pub fn apply_seccomp(_profile: SeccompProfile) -> Result<()> {
     Ok(())
 }
@@ -1045,27 +1109,61 @@ mod tests {
             );
         }
 
-        // Test 6: BtHost explicitly kills socket() and chmod() with SIGSYS
-        for kill_chmod in [false, true] {
-            let pid6 = unsafe { libc::fork() };
-            assert!(pid6 >= 0);
-            if pid6 == 0 {
-                apply_seccomp(SeccompProfile::BtHost).expect("BtHost seccomp install");
-                if kill_chmod {
-                    let p = std::ffi::CString::new("/tmp/nonexistent").unwrap();
-                    unsafe { libc::chmod(p.as_ptr(), 0o600) };
-                } else {
-                    unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        // Test 6: WifiVfio, BtVhci, BtHost, and EthUsb all explicitly kill socket() and chmod() with SIGSYS
+        for prof in [
+            SeccompProfile::WifiVfio,
+            SeccompProfile::BtVhci,
+            SeccompProfile::BtHost,
+            SeccompProfile::EthUsb,
+        ] {
+            for kill_chmod in [false, true] {
+                let pid6 = unsafe { libc::fork() };
+                assert!(pid6 >= 0);
+                if pid6 == 0 {
+                    apply_seccomp(prof).expect("seccomp install");
+                    if kill_chmod {
+                        let p = std::ffi::CString::new("/tmp/nonexistent").unwrap();
+                        unsafe { libc::chmod(p.as_ptr(), 0o600) };
+                    } else {
+                        unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+                    }
+                    unsafe { libc::_exit(99) };
                 }
-                unsafe { libc::_exit(99) };
+                let mut status6 = 0;
+                unsafe { libc::waitpid(pid6, &mut status6, 0) };
+                assert!(
+                    libc::WIFSIGNALED(status6) && libc::WTERMSIG(status6) == libc::SIGSYS,
+                    "{prof:?} must kill {} with SIGSYS (status={status6})",
+                    if kill_chmod { "chmod" } else { "socket" }
+                );
             }
-            let mut status6 = 0;
-            unsafe { libc::waitpid(pid6, &mut status6, 0) };
-            assert!(
-                libc::WIFSIGNALED(status6) && libc::WTERMSIG(status6) == libc::SIGSYS,
-                "BtHost must kill {} with SIGSYS (status={status6})",
-                if kill_chmod { "chmod" } else { "socket" }
-            );
         }
+
+        // Test 7: On Landlock ABI v8+, LANDLOCK_RESTRICT_SELF_TSYNC restricts pre-existing sibling threads too!
+        let pid7 = unsafe { libc::fork() };
+        assert!(pid7 >= 0);
+        if pid7 == 0 {
+            let (tx_ready, rx_ready) = std::sync::mpsc::channel::<()>();
+            let (tx_go, rx_go) = std::sync::mpsc::channel::<()>();
+            let worker = std::thread::spawn(move || {
+                let _ = tx_ready.send(());
+                let _ = rx_go.recv();
+                std::fs::File::open("/etc/passwd").is_err()
+            });
+            rx_ready.recv().unwrap();
+            let abi = apply_landlock(&[]).expect("apply_landlock TSYNC");
+            let _ = tx_go.send(());
+            let sibling_blocked = worker.join().unwrap();
+            if abi >= 8 {
+                assert!(
+                    sibling_blocked,
+                    "Landlock ABI v8+ TSYNC must restrict pre-existing sibling threads"
+                );
+            }
+            unsafe { libc::_exit(0) };
+        }
+        let mut status7 = 0;
+        unsafe { libc::waitpid(pid7, &mut status7, 0) };
+        assert!(libc::WIFEXITED(status7) && libc::WEXITSTATUS(status7) == 0);
     }
 }

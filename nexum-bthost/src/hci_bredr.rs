@@ -133,6 +133,7 @@ pub enum BredrHciEvent {
     IoCapabilityResponse {
         addr: BdAddr,
         io_cap: u8,
+        oob_data_present: u8,
         auth_req: u8,
     },
     UserConfirmationRequest {
@@ -305,6 +306,7 @@ pub fn parse_bredr_event(evt: &[u8]) -> Option<BredrHciEvent> {
         EVT_IO_CAP_RESPONSE if p.len() >= 9 => Some(BredrHciEvent::IoCapabilityResponse {
             addr: BdAddr([p[0], p[1], p[2], p[3], p[4], p[5]]),
             io_cap: p[6],
+            oob_data_present: p[7],
             auth_req: p[8],
         }),
         EVT_USER_CONFIRM_REQUEST if p.len() >= 10 => Some(BredrHciEvent::UserConfirmationRequest {
@@ -659,7 +661,7 @@ mod tests {
         // [code, len, addr(6), io_cap, oob, auth_req]
         let ev = [EVT_IO_CAP_RESPONSE, 9, 1, 2, 3, 4, 5, 6, 0x03, 0x00, 0x04];
         match parse_bredr_event(&ev) {
-            Some(BredrHciEvent::IoCapabilityResponse { addr, io_cap, auth_req }) => {
+            Some(BredrHciEvent::IoCapabilityResponse { addr, io_cap, oob_data_present: _, auth_req }) => {
                 assert_eq!(addr.0, [1, 2, 3, 4, 5, 6]);
                 assert_eq!((io_cap, auth_req), (0x03, 0x04));
             }

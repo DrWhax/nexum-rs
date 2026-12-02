@@ -318,9 +318,12 @@ pub enum RxFrame {
         src: [u8; 6],
         ethertype: u16,
         protected: bool,
+        /// True ONLY when `protected && !outer_is_mcast && key_id == 0` (PTK-encrypted unicast
+        /// from the AP, never Hole196 GTK-encrypted multicast/broadcast from a peer on the BSS).
+        ptk_unicast: bool,
         payload: Vec<u8>,
-        /// Firmware RSSI of the carrying MPDU. For `protected` frames this comes from a frame that
-        /// passed hardware CCMP/GCMP MIC verification, so it cannot be spoofed by an outsider.
+        /// Firmware RSSI of the carrying MPDU. For `ptk_unicast` frames this comes from a unicast
+        /// PTK frame verified by hardware CCMP/GCMP MIC (cannot be spoofed by outsiders or peers).
         rssi_dbm: i8,
     },
 }
@@ -625,6 +628,7 @@ pub fn parse_rx_mpdu_frames_checked(
                             src,
                             ethertype,
                             protected,
+                            ptk_unicast: protected,
                             payload: data_payload,
                             rssi_dbm: extract_mpdu_rssi(payload),
                         });
@@ -878,6 +882,7 @@ fn parse_rx_mpdu_frame_checked(
         }
 
         let protected = (fc & IEEE80211_FCTL_PROTECTED) != 0;
+        let mut ptk_unicast = false;
         if protected {
             let sec_alg = status & IWL_RX_MPDU_STATUS_SEC_MASK;
             if sec_alg == IWL_RX_MPDU_STATUS_SEC_CCM || sec_alg == IWL_RX_MPDU_STATUS_SEC_GCM {
@@ -891,6 +896,7 @@ fn parse_rx_mpdu_frame_checked(
                 if (!outer_is_mcast && key_id != 0) || (outer_is_mcast && key_id == 0) {
                     return None;
                 }
+                ptk_unicast = !outer_is_mcast && key_id == 0;
                 if let Some(rf) = replay.as_deref_mut() {
                     let ok = if outer_is_mcast {
                         rf.check_gtk(key_id, pn)
@@ -966,6 +972,7 @@ fn parse_rx_mpdu_frame_checked(
             src,
             ethertype,
             protected,
+            ptk_unicast,
             payload: data_payload,
             rssi_dbm: extract_mpdu_rssi(payload),
         });
@@ -1530,11 +1537,17 @@ fn parse_rsn_akms(
         return;
     }
     let akm_cnt = u16::from_le_bytes([body[akm_off], body[akm_off + 1]]) as usize;
+    let Some(akm_end) = akm_off
+        .checked_add(2)
+        .and_then(|v| akm_cnt.checked_mul(4).and_then(|n| v.checked_add(n)))
+    else {
+        return;
+    };
+    if akm_end > body.len() {
+        return; // Truncated AKM list: never misread partial AKM bytes as RSN Capabilities
+    }
     let mut pos = akm_off + 2;
     for _ in 0..akm_cnt {
-        if pos + 4 > body.len() {
-            break;
-        }
         if body[pos..pos + 3] == [0x00, 0x0f, 0xac] {
             match body[pos + 3] {
                 1 | 3 | 5 => *has_eap = true,
@@ -1554,10 +1567,10 @@ fn parse_rsn_akms(
         let rsn_cap = u16::from_le_bytes([body[pos], body[pos + 1]]);
         *mfpr = (rsn_cap & 0x0040) != 0;
         *mfpc = (rsn_cap & 0x0080) != 0;
-        // IEEE 802.11-2020 §12.6.14: WPA3-SAE mandates 802.11w PMF Capable (MFPC)
-        if *has_sae && !*mfpc {
-            *has_sae = false;
-        }
+    }
+    // IEEE 802.11-2020 §12.6.14: WPA3-SAE mandates 802.11w PMF Capable (MFPC), even if RSN Cap was omitted!
+    if *has_sae && !*mfpc {
+        *has_sae = false;
     }
 }
 
@@ -1575,9 +1588,9 @@ mod tests {
         frame[34..36].copy_from_slice(&0x0011u16.to_le_bytes());
         frame.extend_from_slice(&[0, 7]);
         frame.extend_from_slice(b"MEO-Lab");
-        let rsn: [u8; 22] = [
+        let rsn: [u8; 24] = [
             0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x02, 0x00,
-            0x00, 0x0f, 0xac, 0x02, 0x00, 0x0f, 0xac, 0x08,
+            0x00, 0x0f, 0xac, 0x02, 0x00, 0x0f, 0xac, 0x08, 0x80, 0x00, // RSN Cap: MFPC=1 (required for SAE)
         ];
         frame.push(48);
         frame.push(rsn.len() as u8);
@@ -1604,6 +1617,25 @@ mod tests {
         assert!(ap.wifi6_he && ap.ht_cap && ap.vht_cap && ap.wmm_supported);
         // Primary CH 48 vs Center CH 42 => +30 MHz => width=2 (80MHz), ctrl_pos=0x05!
         assert_eq!(ap.phy_width_and_ctrl_pos(), (2, 0x05));
+
+        // Regression: an RSN IE advertising SAE (AKM 8) while omitting RSN Capabilities (MFPC=0)
+        // MUST NOT be treated as WPA3-SAE (IEEE 802.11-2020 §12.6.14 mandates MFPC=1).
+        let rsn_no_cap: [u8; 22] = [
+            0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x02, 0x00,
+            0x00, 0x0f, 0xac, 0x02, 0x00, 0x0f, 0xac, 0x08,
+        ];
+        let (mut psk, mut sae, mut eap, mut mfpc, mut mfpr, mut psk256) =
+            (false, false, false, false, false, false);
+        parse_rsn_akms(
+            &rsn_no_cap,
+            &mut psk,
+            &mut sae,
+            &mut eap,
+            &mut mfpc,
+            &mut mfpr,
+            &mut psk256,
+        );
+        assert!(psk && !sae && !eap && !mfpc && !mfpr && !psk256);
     }
 
     #[test]

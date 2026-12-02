@@ -42,9 +42,11 @@ pub struct ManagedIfaceState {
     pub ipv4_lease: Option<(ValidatedLeaseV4, Instant)>,
     pub static_ipv4: Option<(Ipv4Addr, u8, Option<Ipv4Addr>)>,
     pub ipv6_lease: Option<ValidatedLeaseV6>,
-    /// Global IPv6 addresses netd installed from RA/DHCPv6 leases, with when each was last
-    /// advertised. Bounded to [`MAX_INSTALLED_V6_ADDRS`]: the least recently advertised address is
-    /// deleted first, so a rogue router cannot accumulate unbounded kernel address/route state.
+    /// Deadline after which the active IPv6 default router (`fe80::`) expires and must be flushed.
+    pub ipv6_gw_expires: Option<Instant>,
+    /// Global IPv6 addresses netd installed from RA/DHCPv6 leases, with each entry's expiry time.
+    /// Bounded to [`MAX_INSTALLED_V6_ADDRS`]: expired entries are pruned first, and once full with
+    /// live addresses new entries are rejected instead of evicting legitimate ones on a rogue RA flood.
     pub installed_v6: Vec<(Ipv6Addr, Instant)>,
 }
 
@@ -319,10 +321,12 @@ pub async fn apply_static_profile(
     flush_iface_ipv4(handle, state.ifindex, None).await;
     flush_iface_default_routes_v4(handle, state.ifindex).await;
     state.ipv4_lease = None;
-    // A static profile without SLAAC must not keep untrusted RA/DHCPv6 state (addresses, DNS).
+    // A static profile without SLAAC must not keep untrusted RA/DHCPv6 state (addresses, routes, DNS).
     if !prof.ipv6_slaac {
         flush_iface_global_ipv6(handle, state.ifindex).await;
+        flush_iface_default_routes_v6(handle, state.ifindex).await;
         state.ipv6_lease = None;
+        state.ipv6_gw_expires = None;
         state.installed_v6.clear();
     }
 
@@ -365,7 +369,7 @@ pub async fn apply_static_profile(
 pub async fn apply_lease_v6(
     handle: &Handle,
     state: &mut ManagedIfaceState,
-    lease: ValidatedLeaseV6,
+    mut lease: ValidatedLeaseV6,
     dnsd_sock: &Path,
 ) -> Result<()> {
     if lease.iface != state.cfg.name {
@@ -373,27 +377,29 @@ pub async fn apply_lease_v6(
     }
     validate_lease_v6(&lease)?;
 
-    // Track what we install and evict the least recently advertised addresses beyond the cap.
+    // Prune expired tracked addresses first; once full with live addresses, reject new ones
+    // rather than evicting legitimate addresses during a rogue RA prefix flood.
     let now = Instant::now();
-    for &(addr, ..) in &lease.addresses {
-        match state.installed_v6.iter_mut().find(|(a, _)| *a == addr) {
-            Some(entry) => entry.1 = now,
-            None => state.installed_v6.push((addr, now)),
+    state.installed_v6.retain(|&(_, exp)| exp > now);
+    let mut admitted_addrs = Vec::with_capacity(lease.addresses.len());
+    for &(addr, plen, pref, valid) in &lease.addresses {
+        let exp = now + Duration::from_secs(valid.min(86_400) as u64);
+        if let Some(entry) = state.installed_v6.iter_mut().find(|(a, _)| *a == addr) {
+            entry.1 = exp;
+            admitted_addrs.push((addr, plen, pref, valid));
+        } else if state.installed_v6.len() < MAX_INSTALLED_V6_ADDRS {
+            state.installed_v6.push((addr, exp));
+            admitted_addrs.push((addr, plen, pref, valid));
+        } else {
+            warn!(
+                iface = %state.cfg.name,
+                addr = %addr,
+                "IPv6 address cap ({MAX_INSTALLED_V6_ADDRS}) reached with live entries; refusing new address"
+            );
         }
     }
-    while state.installed_v6.len() > MAX_INSTALLED_V6_ADDRS {
-        let (idx, _) = state
-            .installed_v6
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, (_, seen))| *seen)
-            .expect("non-empty");
-        let (old, _) = state.installed_v6.remove(idx);
-        warn!(iface = %state.cfg.name, addr = %old, "IPv6 address cap reached; removing least recently advertised address");
-        delete_iface_ipv6(handle, state.ifindex, old).await;
-    }
 
-    for &(addr, plen, pref, valid) in &lease.addresses {
+    for &(addr, plen, pref, valid) in &admitted_addrs {
         let mut add_req = handle
             .address()
             .add(state.ifindex, IpAddr::V6(addr), plen)
@@ -407,15 +413,30 @@ pub async fn apply_lease_v6(
             .push(AddressAttribute::CacheInfo(cache));
         let _ = add_req.execute().await;
     }
-    if let Some(gw) = lease.gateway {
-        let route = RouteMessageBuilder::<Ipv6Addr>::new()
-            .destination_prefix(Ipv6Addr::UNSPECIFIED, 0)
-            .gateway(gw)
-            .output_interface(state.ifindex)
-            .priority(state.cfg.metric)
-            .protocol(RouteProtocol::Ra)
-            .build();
-        let _ = handle.route().add(route).replace().execute().await;
+    lease.addresses = admitted_addrs;
+
+    let prev_gw = state.ipv6_lease.as_ref().and_then(|v| v.gateway);
+    match lease.gateway {
+        Some(gw) => {
+            if prev_gw != Some(gw) {
+                flush_iface_default_routes_v6(handle, state.ifindex).await;
+            }
+            let route = RouteMessageBuilder::<Ipv6Addr>::new()
+                .destination_prefix(Ipv6Addr::UNSPECIFIED, 0)
+                .gateway(gw)
+                .output_interface(state.ifindex)
+                .priority(state.cfg.metric)
+                .protocol(RouteProtocol::Ra)
+                .build();
+            let _ = handle.route().add(route).replace().execute().await;
+            let ttl = (lease.router_lifetime_secs as u64).clamp(60, 9000);
+            state.ipv6_gw_expires = Some(now + Duration::from_secs(ttl));
+        }
+        None => {
+            // RA with router_lifetime == 0 withdraws the default route (RFC 4861 §6.3.4).
+            flush_iface_default_routes_v6(handle, state.ifindex).await;
+            state.ipv6_gw_expires = None;
+        }
     }
     info!(
         iface = %state.cfg.name,
@@ -452,8 +473,10 @@ pub async fn flush_interface_leases(
     flush_iface_ipv4(handle, state.ifindex, None).await;
     flush_iface_default_routes_v4(handle, state.ifindex).await;
     flush_iface_global_ipv6(handle, state.ifindex).await;
+    flush_iface_default_routes_v6(handle, state.ifindex).await;
     state.ipv4_lease = None;
     state.ipv6_lease = None;
+    state.ipv6_gw_expires = None;
     state.installed_v6.clear();
     let _ = send_dnsd_cmd(
         dnsd_sock,
@@ -482,24 +505,6 @@ async fn flush_iface_ipv4(handle: &Handle, ifindex: u32, keep: Option<Ipv4Addr>)
                 let _ = handle.address().del(msg.clone()).execute().await;
                 break;
             }
-        }
-    }
-}
-
-async fn delete_iface_ipv6(handle: &Handle, ifindex: u32, target: Ipv6Addr) {
-    let mut stream = handle
-        .address()
-        .get()
-        .set_link_index_filter(ifindex)
-        .execute();
-    while let Ok(Some(msg)) = stream.try_next().await {
-        if msg
-            .attributes
-            .iter()
-            .any(|a| matches!(a, AddressAttribute::Address(IpAddr::V6(ip)) if *ip == target))
-        {
-            let _ = handle.address().del(msg).execute().await;
-            return;
         }
     }
 }
@@ -543,6 +548,27 @@ async fn flush_iface_default_routes_v4(handle: &Handle, ifindex: u32) {
     }
 }
 
+pub async fn flush_iface_default_routes_v6(handle: &Handle, ifindex: u32) {
+    let route = RouteMessageBuilder::<Ipv6Addr>::new().build();
+    let mut stream = handle.route().get(route).execute();
+    while let Ok(Some(msg)) = stream.try_next().await {
+        if msg.header.destination_prefix_length != 0 {
+            continue;
+        }
+        let matches_oif = msg
+            .attributes
+            .iter()
+            .any(|a| matches!(a, RouteAttribute::Oif(idx) if *idx == ifindex));
+        let has_gw = msg
+            .attributes
+            .iter()
+            .any(|a| matches!(a, RouteAttribute::Gateway(RouteAddress::Inet6(_))));
+        if matches_oif && has_gw {
+            let _ = handle.route().del(msg).execute().await;
+        }
+    }
+}
+
 async fn push_dns_update(state: &ManagedIfaceState, dnsd_sock: &Path) {
     let (servers, search_domains) = state.effective_dns();
     let req = if servers.is_empty() && search_domains.is_empty() {
@@ -567,6 +593,6 @@ async fn send_dnsd_cmd(dnsd_sock: &Path, req: &DnsControlRequest) -> Result<()> 
         tokio::time::timeout(Duration::from_secs(1), UnixStream::connect(dnsd_sock)).await??;
     let mut wire = serde_json::to_string(req)?;
     wire.push('\n');
-    stream.write_all(wire.as_bytes()).await?;
+    tokio::time::timeout(Duration::from_secs(2), stream.write_all(wire.as_bytes())).await??;
     Ok(())
 }

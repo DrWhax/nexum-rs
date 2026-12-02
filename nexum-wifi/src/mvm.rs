@@ -986,6 +986,18 @@ impl<'a> MvmClient<'a> {
     /// Configure UMAC scanner (`SCAN_CFG_CMD` API v5) and run a passive 2.4 + 5 GHz Wi-Fi scan,
     /// returning all discovered access points sorted by signal strength (strongest first).
     pub fn scan_wifi(&mut self, nvm: &NvmInfo, timeout: Duration) -> Result<Vec<ScannedAp>> {
+        self.scan_wifi_prioritized(nvm, timeout, &[])
+    }
+
+    /// Passive 2.4 + 5 GHz Wi-Fi scan that prioritizes `priority_ssids` (saved / target SSIDs)
+    /// against scan-table exhaustion and keys entries by `(bssid, ssid, channel, rsn_ie_raw)` so
+    /// spoofed Channel-1 beacons can neither shadow a real AP nor bypass SAE downgrade locking.
+    pub fn scan_wifi_prioritized(
+        &mut self,
+        nvm: &NvmInfo,
+        timeout: Duration,
+        priority_ssids: &[String],
+    ) -> Result<Vec<ScannedAp>> {
         let tx_chains = if nvm.tx_chains != 0 { nvm.tx_chains } else { 0x3 };
         let rx_chains = if nvm.rx_chains != 0 { nvm.rx_chains } else { 0x3 };
 
@@ -1106,10 +1118,10 @@ impl<'a> MvmClient<'a> {
         }
 
         // 3. Collect REPLY_RX_MPDU_CMD (0xc1) Beacons until SCAN_COMPLETE_UMAC (0x0f) or timeout.
-        // Key by `(bssid, rsn_ie_raw)` (capped at 256 entries) so a single spoofed Open/tampered-RSN
-        // Beacon with the real AP's BSSID can NEVER poison the real AP's WPA2/WPA3 scan entry!
-        const MAX_SCAN_ENTRIES: usize = 256;
-        let mut aps: BTreeMap<([u8; 6], Vec<u8>), ScannedAp> = BTreeMap::new();
+        // Key by `(bssid, ssid, channel, rsn_ie_raw)` with per-BSSID & per-channel quotas and
+        // RSSI/priority-aware eviction so spoofed beacons on Channel 1 can NEVER poison a real AP
+        // entry or exhaust the 256-entry cap before 5 GHz channels are scanned!
+        let mut aps: BTreeMap<ScanEntryKey, ScannedAp> = BTreeMap::new();
         let mut raw_mpdus = 0usize;
         let deadline = Instant::now() + timeout;
         let mut scan_done = false;
@@ -1122,18 +1134,7 @@ impl<'a> MvmClient<'a> {
                 if pkt.group_id == LEGACY_GROUP && pkt.cmd_id == REPLY_RX_MPDU_CMD {
                     raw_mpdus += 1;
                     if let Some(ap) = parse_rx_mpdu_scan_frame(&pkt.payload) {
-                        let key = (ap.bssid, ap.rsn_ie_raw.clone());
-                        if let Some(existing) = aps.get_mut(&key) {
-                            existing.beacons_seen += 1;
-                            if ap.rssi_dbm > existing.rssi_dbm {
-                                existing.rssi_dbm = ap.rssi_dbm;
-                            }
-                            if existing.ssid.is_empty() && !ap.ssid.is_empty() {
-                                existing.ssid = ap.ssid;
-                            }
-                        } else if aps.len() < MAX_SCAN_ENTRIES {
-                            aps.insert(key, ap);
-                        }
+                        insert_scan_ap(&mut aps, ap, priority_ssids);
                     }
                 } else if pkt.cmd_id == SCAN_COMPLETE_UMAC
                     || pkt.cmd_id == SCAN_ITERATION_COMPLETE_UMAC
@@ -1787,9 +1788,187 @@ impl<'a> MvmClient<'a> {
     }
 }
 
+type ScanEntryKey = ([u8; 6], String, u8, Vec<u8>);
+
+const MAX_SCAN_ENTRIES: usize = 256;
+const MAX_SCAN_ENTRIES_PER_BSSID: usize = 4;
+const MAX_SCAN_ENTRIES_PER_CHANNEL: usize = 48;
+
+/// Insert a discovered AP into the scan table keyed by `(bssid, ssid, channel, rsn_ie_raw)`.
+/// Enforces per-BSSID and per-channel quotas and evicts weakest-RSSI non-priority entries when
+/// full so spoofed Channel-1 floods cannot poison a real AP's SSID/channel or crowd out 5 GHz APs.
+pub(crate) fn insert_scan_ap(
+    aps: &mut BTreeMap<ScanEntryKey, ScannedAp>,
+    ap: ScannedAp,
+    priority_ssids: &[String],
+) {
+    let key: ScanEntryKey = (ap.bssid, ap.ssid.clone(), ap.channel, ap.rsn_ie_raw.clone());
+    if let Some(existing) = aps.get_mut(&key) {
+        existing.beacons_seen += 1;
+        if ap.rssi_dbm > existing.rssi_dbm {
+            existing.rssi_dbm = ap.rssi_dbm;
+        }
+        return;
+    }
+
+    let is_priority = !ap.ssid.is_empty() && priority_ssids.iter().any(|s| s == &ap.ssid);
+
+    // Per-BSSID quota: prevent 1 spoofed BSSID with 256 random RSN IEs from filling the table.
+    let bssid_count = aps.keys().filter(|k| k.0 == ap.bssid).count();
+    if bssid_count >= MAX_SCAN_ENTRIES_PER_BSSID {
+        if let Some(victim) = aps
+            .iter()
+            .filter(|(k, v)| {
+                k.0 == ap.bssid
+                    && !(is_priority
+                        && !v.ssid.is_empty()
+                        && priority_ssids.iter().any(|s| s == &v.ssid))
+            })
+            .filter(|(_, v)| {
+                let v_prio = !v.ssid.is_empty() && priority_ssids.iter().any(|s| s == &v.ssid);
+                (is_priority && !v_prio) || (is_priority == v_prio && ap.rssi_dbm > v.rssi_dbm)
+            })
+            .min_by_key(|(_, v)| v.rssi_dbm)
+            .map(|(k, _)| k.clone())
+        {
+            aps.remove(&victim);
+        } else {
+            return;
+        }
+    }
+
+    // Per-channel quota: prevent a flood on Channel 1 from filling all 256 slots before 5 GHz!
+    let ch_count = aps.keys().filter(|k| k.2 == ap.channel).count();
+    if ch_count >= MAX_SCAN_ENTRIES_PER_CHANNEL {
+        if let Some(victim) = aps
+            .iter()
+            .filter(|(k, v)| {
+                let v_prio = !v.ssid.is_empty() && priority_ssids.iter().any(|s| s == &v.ssid);
+                k.2 == ap.channel
+                    && ((is_priority && !v_prio)
+                        || (is_priority == v_prio && ap.rssi_dbm > v.rssi_dbm))
+            })
+            .min_by_key(|(_, v)| v.rssi_dbm)
+            .map(|(k, _)| k.clone())
+        {
+            aps.remove(&victim);
+        } else {
+            return;
+        }
+    }
+
+    // Global cap: evict weakest non-priority entry (or weakest priority if incoming is stronger)
+    if aps.len() >= MAX_SCAN_ENTRIES {
+        let victim = aps
+            .iter()
+            .filter(|(_, v)| {
+                let v_prio = !v.ssid.is_empty() && priority_ssids.iter().any(|s| s == &v.ssid);
+                (is_priority && !v_prio) || (is_priority == v_prio && ap.rssi_dbm > v.rssi_dbm)
+            })
+            .min_by_key(|(_, v)| {
+                let v_prio = !v.ssid.is_empty() && priority_ssids.iter().any(|s| s == &v.ssid);
+                (v_prio, v.rssi_dbm)
+            })
+            .map(|(k, _)| k.clone());
+        match victim {
+            Some(v) => {
+                aps.remove(&v);
+            }
+            None => return,
+        }
+    }
+
+    aps.insert(key, ap);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_table_blocks_ch1_bssid_ssid_shadowing_and_256_entry_exhaustion() {
+        let mut aps = BTreeMap::new();
+        let priority = vec!["HomeWiFi".to_string()];
+        let real_bssid = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60];
+        let real_rsn = vec![0x30, 0x14, 0x01, 0x00];
+
+        // Attacker sends bogus SSID copying (real_bssid, real_rsn) on Ch 1 + floods 255 dummy APs
+        for i in 0u16..256 {
+            let mut ap = ScannedAp {
+                bssid: if i == 0 {
+                    real_bssid
+                } else {
+                    [0xaa, 0xbb, (i >> 8) as u8, i as u8, 0x01, 0x02]
+                },
+                ssid: format!("FakeAP-{i}"),
+                channel: 1,
+                rssi_dbm: -45,
+                security: crate::ieee80211::WifiSecurity::Wpa2Psk,
+                rsn_ie_raw: real_rsn.clone(),
+                rsn_mfpc: true,
+                rsn_mfpr: false,
+                rsn_psk_sha256: false,
+                wifi6_he: false,
+                he_bss_color: 0,
+                he_bss_color_disabled: false,
+                he_32bit_ba: false,
+                he_ack_enabled: false,
+                he_default_pe_dur: 0,
+                he_txop_rts_th: 0,
+                ht_cap: false,
+                ht_secondary_offset: 0,
+                vht_cap: false,
+                vht_chan_width: 0,
+                vht_center_ch: 0,
+                vht_center_ch1: 0,
+                wmm_supported: true,
+                beacon_interval: 100,
+                capability: 0x0011,
+                beacons_seen: 1,
+            };
+            if i > 0 {
+                ap.channel = ((i % 11) + 1) as u8;
+            }
+            insert_scan_ap(&mut aps, ap, &priority);
+        }
+
+        // Now real 5 GHz WPA3-SAE AP arrives on Ch 36 with SAME (real_bssid, real_rsn)
+        let real_ap = ScannedAp {
+            bssid: real_bssid,
+            ssid: "HomeWiFi".into(),
+            channel: 36,
+            rssi_dbm: -62,
+            security: crate::ieee80211::WifiSecurity::Wpa3Sae,
+            rsn_ie_raw: real_rsn,
+            rsn_mfpc: true,
+            rsn_mfpr: true,
+            rsn_psk_sha256: false,
+            wifi6_he: true,
+            he_bss_color: 1,
+            he_bss_color_disabled: false,
+            he_32bit_ba: false,
+            he_ack_enabled: false,
+            he_default_pe_dur: 0,
+            he_txop_rts_th: 0,
+            ht_cap: true,
+            ht_secondary_offset: 0,
+            vht_cap: true,
+            vht_chan_width: 1,
+            vht_center_ch: 42,
+            vht_center_ch1: 0,
+            wmm_supported: true,
+            beacon_interval: 100,
+            capability: 0x0011,
+            beacons_seen: 1,
+        };
+        insert_scan_ap(&mut aps, real_ap, &priority);
+
+        assert!(
+            aps.values()
+                .any(|a| a.ssid == "HomeWiFi" && a.channel == 36 && a.bssid == real_bssid),
+            "Priority 5 GHz SAE AP must never be shadowed or dropped by Ch 1 floods"
+        );
+    }
 
     #[test]
     fn umac_scan_struct_sizes_match_linux_iwlwifi_v15_v17() {

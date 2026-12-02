@@ -17,8 +17,8 @@ use crate::ipc::{
 };
 use crate::ipv6::{
     ALL_DHCPV6_RELAYS, ALL_ROUTERS_MCAST, DHCPV6_SERVER_PORT, build_dhcpv6_info_request,
-    build_router_solicitation, parse_dhcpv6_reply, parse_router_advertisement,
-    recv_icmpv6_with_hoplimit,
+    build_router_solicitation, is_ipv6_link_local, parse_dhcpv6_reply, parse_router_advertisement,
+    recv_dhcpv6_packet_from, recv_icmpv6_with_hoplimit,
 };
 use anyhow::{Context, Result, bail};
 use nexum_dnsd::sandbox::{
@@ -35,6 +35,9 @@ use tracing::{debug, info, warn};
 
 /// Per-interface per-tick receive cap to prevent a LAN packet flood from starving the worker loop.
 const MAX_PKTS_PER_TICK: usize = 32;
+
+/// Maximum lifetime of an outstanding stateless DHCPv6 Information-Request transaction ID.
+const DHCPV6_XID_TTL: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone)]
 enum Dhcp4State {
@@ -72,7 +75,7 @@ struct WorkerIface {
     dhcp4_state: Dhcp4State,
     next_rs_tx: Option<Instant>,
     rs_sent: u8,
-    dhcp6_xid: Option<[u8; 3]>,
+    dhcp6_xid: Option<([u8; 3], Instant)>,
     last_v6_lease: Option<ValidatedLeaseV6>,
 }
 
@@ -245,6 +248,7 @@ pub fn run_worker(no_sandbox: bool) -> Result<()> {
                                     wi.carrier_up = false;
                                     wi.dhcp4_state = Dhcp4State::Idle;
                                     wi.next_rs_tx = None;
+                                    wi.dhcp6_xid = None;
                                     wi.last_v6_lease = None;
                                 }
                             }
@@ -262,6 +266,9 @@ pub fn run_worker(no_sandbox: bool) -> Result<()> {
                                     wi.init.dhcp6 = dhcp6;
                                     if !dhcp4 {
                                         wi.dhcp4_state = Dhcp4State::Idle;
+                                    }
+                                    if !dhcp6 {
+                                        wi.dhcp6_xid = None;
                                     }
                                     if wi.carrier_up {
                                         start_interface_acquisitions(wi);
@@ -592,7 +599,7 @@ fn poll_ipv6(wi: &mut WorkerIface, secret: &[u8; 32], now: Instant) -> Option<Wo
             if let Ok(req) = build_dhcpv6_info_request(xid) {
                 let dst = SocketAddrV6::new(ALL_DHCPV6_RELAYS, DHCPV6_SERVER_PORT, 0, wi.init.ifindex);
                 send_to_ipv6(wi.dhcp6_fd.as_raw_fd(), &req, dst);
-                wi.dhcp6_xid = Some(xid);
+                wi.dhcp6_xid = Some((xid, now + DHCPV6_XID_TTL));
             }
         }
         wi.next_rs_tx = None;
@@ -600,36 +607,49 @@ fn poll_ipv6(wi: &mut WorkerIface, secret: &[u8; 32], now: Instant) -> Option<Wo
         updated_v6 = Some(ra.lease);
     }
 
-    // 3. Drain DHCPv6 replies (bounded per tick; merges stateless DNS/DNSSL into active IPv6 lease)
-    if let Some(xid) = wi.dhcp6_xid {
-        for _ in 0..MAX_PKTS_PER_TICK {
-            let Ok(pkt) = recv_raw_packet(wi.dhcp6_fd.as_raw_fd()) else {
-                break;
-            };
-            if let Some((dns, domains)) = parse_dhcpv6_reply(xid, &pkt) {
-                wi.dhcp6_xid = None;
-                let lease = wi.last_v6_lease.get_or_insert_with(|| ValidatedLeaseV6 {
-                    iface: wi.init.name.clone(),
-                    addresses: Vec::new(),
-                    gateway: None,
-                    router_lifetime_secs: 0,
-                    dns_servers: Vec::new(),
-                    search_domains: Vec::new(),
-                    mtu: None,
-                    captive_portal_url: None,
-                });
-                for ip in dns {
-                    if !lease.dns_servers.contains(&ip) && lease.dns_servers.len() < 4 {
-                        lease.dns_servers.push(ip);
-                    }
+    // Expire stale DHCPv6 transaction IDs after DHCPV6_XID_TTL
+    if let Some((_, exp)) = wi.dhcp6_xid
+        && now >= exp
+    {
+        wi.dhcp6_xid = None;
+    }
+
+    // 3. Always drain DHCPv6 socket (bounded per tick) so stale/off-link packets cannot wedge the queue;
+    //    accept a reply ONLY from an on-link fe80:: server on UDP port 547 matching an active XID.
+    for _ in 0..MAX_PKTS_PER_TICK {
+        let Ok((pkt, src_ip, src_port)) = recv_dhcpv6_packet_from(wi.dhcp6_fd.as_raw_fd()) else {
+            break;
+        };
+        let Some((xid, _)) = wi.dhcp6_xid else {
+            continue;
+        };
+        if !is_ipv6_link_local(src_ip) || src_port != DHCPV6_SERVER_PORT {
+            continue;
+        }
+        if let Some((dns, domains)) = parse_dhcpv6_reply(xid, &pkt) {
+            wi.dhcp6_xid = None;
+            let lease = wi.last_v6_lease.get_or_insert_with(|| ValidatedLeaseV6 {
+                iface: wi.init.name.clone(),
+                addresses: Vec::new(),
+                gateway: None,
+                router_lifetime_secs: 0,
+                dns_servers: Vec::new(),
+                search_domains: Vec::new(),
+                mtu: None,
+                captive_portal_url: None,
+            });
+            for ip in dns {
+                if !lease.dns_servers.contains(&ip) && lease.dns_servers.len() < 4 {
+                    lease.dns_servers.push(ip);
                 }
-                for dom in domains {
-                    if !lease.search_domains.contains(&dom) && lease.search_domains.len() < 4 {
-                        lease.search_domains.push(dom);
-                    }
-                }
-                updated_v6 = Some(lease.clone());
             }
+            for dom in domains {
+                if !lease.search_domains.contains(&dom) && lease.search_domains.len() < 4 {
+                    lease.search_domains.push(dom);
+                }
+            }
+            updated_v6 = Some(lease.clone());
+            break;
         }
     }
 

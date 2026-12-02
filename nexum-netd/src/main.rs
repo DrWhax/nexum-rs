@@ -13,8 +13,8 @@ use nexum_netd::ipc::{
 use nexum_netd::ipv6::{open_dhcpv6_udp_socket, open_icmpv6_ra_socket};
 use nexum_netd::netlink::{
     ManagedIfaceState, apply_lease_v4, apply_lease_v6, apply_static_profile,
-    disable_kernel_accept_ra, discover_managed_links, flush_interface_leases,
-    flush_interface_v4_lease,
+    disable_kernel_accept_ra, discover_managed_links, flush_iface_default_routes_v6,
+    flush_interface_leases, flush_interface_v4_lease,
 };
 use futures::stream::StreamExt;
 use rtnetlink::constants::RTMGRP_LINK;
@@ -189,6 +189,7 @@ async fn run_supervisor(args: Args) -> Result<()> {
                 ipv4_lease: None,
                 static_ipv4: None,
                 ipv6_lease: None,
+                ipv6_gw_expires: None,
                 installed_v6: Vec::new(),
             },
         );
@@ -304,8 +305,13 @@ async fn run_supervisor(args: Args) -> Result<()> {
 
         tokio::spawn(async move {
             loop {
-                let Ok((mut stream, _)) = ctrl_listener.accept().await else {
-                    break;
+                let (mut stream, _) = match ctrl_listener.accept().await {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        warn!(err = %e, "nexum-netd control socket accept failed; retrying");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
                 };
                 let peer_uid = match stream.peer_cred() {
                     Ok(c) => c.uid(),
@@ -462,7 +468,7 @@ async fn run_supervisor(args: Args) -> Result<()> {
                     };
                     if let Ok(mut out) = serde_json::to_string(&resp) {
                         out.push('\n');
-                        let _ = stream.write_all(out.as_bytes()).await;
+                        let _ = timeout(Duration::from_secs(2), stream.write_all(out.as_bytes())).await;
                     }
                 });
             }
@@ -471,6 +477,7 @@ async fn run_supervisor(args: Args) -> Result<()> {
 
     // 8. Main supervisor loop: bridge rtnetlink carrier changes <-> worker lease events
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut v6_expiry_tick = tokio::time::interval(Duration::from_secs(5));
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -480,6 +487,23 @@ async fn run_supervisor(args: Args) -> Result<()> {
             _ = sigterm.recv() => {
                 info!("Received SIGTERM; shutting down nexum-netd");
                 break;
+            }
+            _ = v6_expiry_tick.tick() => {
+                let now = std::time::Instant::now();
+                let mut map = states.lock().await;
+                for st in map.values_mut() {
+                    if let Some(exp) = st.ipv6_gw_expires
+                        && now >= exp
+                    {
+                        warn!(iface = %st.cfg.name, "IPv6 default router lifetime expired; flushing v6 default route");
+                        flush_iface_default_routes_v6(&nl_handle, st.ifindex).await;
+                        st.ipv6_gw_expires = None;
+                        if let Some(v6) = st.ipv6_lease.as_mut() {
+                            v6.gateway = None;
+                            v6.router_lifetime_secs = 0;
+                        }
+                    }
+                }
             }
             nl_item = nl_msgs.next() => {
                 let Some((msg, _)) = nl_item else {
@@ -538,6 +562,7 @@ async fn run_supervisor(args: Args) -> Result<()> {
                         let mut map = states.lock().await;
                         if let Some(st) = map.get_mut(&lease.iface)
                             && st.active_profile == "dhcp"
+                            && st.cfg.dhcp4
                             && st.carrier_up
                         {
                             if let Err(e) = apply_lease_v4(&nl_handle, st, lease, &cfg.dnsd_socket).await {
@@ -568,6 +593,8 @@ async fn run_supervisor(args: Args) -> Result<()> {
                     WorkerToSup::LeaseV6Expired { iface } => {
                         let mut map = states.lock().await;
                         if let Some(st) = map.get_mut(&iface) {
+                            flush_iface_default_routes_v6(&nl_handle, st.ifindex).await;
+                            st.ipv6_gw_expires = None;
                             st.ipv6_lease = None;
                         }
                     }
