@@ -756,7 +756,14 @@ pub fn generate_bundle(ans: &InitAnswers) -> Result<BTreeMap<String, String>> {
                  [Service]\n\
                  Type=oneshot\n\
                  RemainAfterExit=yes\n\
-                 ExecStart={LIBEXECDIR}/nexum-wifi-prep.sh {} wlan-rs0 {}\n\n\
+                 ExecStart={LIBEXECDIR}/nexum-wifi-prep.sh {} wlan-rs0 {}\n\
+                 NoNewPrivileges=yes\n\
+                 ProtectHome=yes\n\
+                 PrivateTmp=yes\n\
+                 LimitCORE=0\n\
+                 RestrictNamespaces=yes\n\
+                 RestrictSUIDSGID=yes\n\
+                 LockPersonality=yes\n\n\
                  [Install]\n\
                  WantedBy=multi-user.target\n",
                 ans.wifi_iommu_group, ans.wifi_pci, ans.wifi_mac
@@ -828,7 +835,7 @@ pub fn generate_bundle(ans: &InitAnswers) -> Result<BTreeMap<String, String>> {
             format!(
                 "[Unit]\n\
                  Description=Sandboxed Pure-Rust Intel AX201 USB Bluetooth Driver + HCI/L2CAP Firewall (nexum-bt)\n\
-                 After=systemd-udev-settle.service\n\
+                 After=systemd-udev-settle.service usbguard-rs-desktop.service\n\
                  Before=bluetooth.service\n\
                  Wants=bluetooth.service\n\
                  Conflicts=nexum-ble.service nexum-bthost.service\n\n\
@@ -948,7 +955,14 @@ pub fn generate_bundle(ans: &InitAnswers) -> Result<BTreeMap<String, String>> {
                  [Service]\n\
                  Type=oneshot\n\
                  RemainAfterExit=yes\n\
-                 ExecStart={LIBEXECDIR}/nexum-eth-prep.sh eth-rs0 {}\n\n\
+                 ExecStart={LIBEXECDIR}/nexum-eth-prep.sh eth-rs0 {}\n\
+                 NoNewPrivileges=yes\n\
+                 ProtectHome=yes\n\
+                 PrivateTmp=yes\n\
+                 LimitCORE=0\n\
+                 RestrictNamespaces=yes\n\
+                 RestrictSUIDSGID=yes\n\
+                 LockPersonality=yes\n\n\
                  [Install]\n\
                  WantedBy=multi-user.target\n",
                 ans.usb_eth_mac
@@ -959,7 +973,7 @@ pub fn generate_bundle(ans: &InitAnswers) -> Result<BTreeMap<String, String>> {
             format!(
                 "[Unit]\n\
                  Description=Hardened 100% Pure-Rust Userspace USB CDC-ECM Gigabit Ethernet Driver (nexum-eth)\n\
-                 After=nexum-eth-prep.service systemd-udev-settle.service\n\
+                 After=nexum-eth-prep.service systemd-udev-settle.service usbguard-rs-desktop.service\n\
                  Requires=nexum-eth-prep.service\n\
                  Wants=nexum-netd.service\n\n\
                  [Service]\n\
@@ -1371,6 +1385,63 @@ mod tests {
     use super::*;
     use nexum_dnsd::config::DnsConfig;
     use nexum_netd::config::NetConfig;
+
+    /// `nexumctl init` must generate the same units/rules as the reviewed `deploy/` templates
+    /// (ignoring comments and Description=), so hardening added to one cannot silently miss the
+    /// other. The probe reproduces the host the templates were written for. `99-nexum-eth.rules`
+    /// is deliberately not compared: init pins the probed VID:PID (plus an interface-class guard)
+    /// instead of the template's generic multi-device rule.
+    #[test]
+    fn generated_units_match_deploy_templates() {
+        let probe = HostProbe {
+            desktop_user: Some(("jurre".into(), 1000)),
+            vtd_enabled: true,
+            landlock_enabled: true,
+            wifi: Some(WifiProbe {
+                pci_dev: "0000:00:14.3".into(),
+                iommu_group: 10,
+                sole_in_group: true,
+                otp_mac: Some("f0:57:a6:c5:df:91".into()),
+            }),
+            bt_usb_port: Some("3-10".into()),
+            bt_usb_ambiguous: Vec::new(),
+            usb_eth: Some(UsbEthProbe {
+                vid_pid: "0bda:8153".into(),
+                vid: "0bda".into(),
+                pid: "8153".into(),
+                usb_port: "2-3".into(),
+                mac: Some("00:e0:4c:33:69:b8".into()),
+            }),
+            wired_ifaces: vec!["enp0s31f6".into()],
+            tailscale_suffix: None,
+            tailscale_ips: Vec::new(),
+            has_ntpd_rs: false,
+        };
+        let bundle = generate_bundle(&InitAnswers::from_probe(&probe)).expect("valid answers");
+        let bin = format!("{BINDIR}/nexum");
+        let libexec = format!("{LIBEXECDIR}/nexum");
+        let norm = |text: &str| -> Vec<String> {
+            text.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("Description="))
+                .map(|l| {
+                    l.replace(&bin, "/usr/local/bin/nexum")
+                        .replace(&libexec, "/usr/local/libexec/nexum")
+                })
+                .collect()
+        };
+        for (name, template) in [
+            ("nexum-wifi-prep.service", include_str!("../../deploy/nexum-wifi-prep.service")),
+            ("nexum-wifi.service", include_str!("../../deploy/nexum-wifi.service")),
+            ("nexum-bt.service", include_str!("../../deploy/nexum-bt.service")),
+            ("nexum-eth-prep.service", include_str!("../../deploy/nexum-eth-prep.service")),
+            ("nexum-eth.service", include_str!("../../deploy/nexum-eth.service")),
+            ("99-nexum-bt.rules", include_str!("../../deploy/99-nexum-bt.rules")),
+            ("10-wlan-rs0.link", include_str!("../../deploy/10-wlan-rs0.link")),
+        ] {
+            assert_eq!(norm(&bundle[name]), norm(template), "generated {name} differs from deploy/{name}");
+        }
+    }
 
     #[test]
     fn init_bundle_generates_valid_parseable_netd_and_dnsd_configs_and_tailored_units() {
