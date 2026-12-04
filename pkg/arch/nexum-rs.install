@@ -1,0 +1,40 @@
+post_install() {
+  cat <<'EOF'
+==> nexum-rs installed. Nothing is enabled and no host configuration was changed.
+
+    1. Generate the host-specific bundle (PCI address, MACs, USB ports, desktop user,
+       udev rules, polkit rule, daemon configs, unit drop-ins):
+         sudo nexumctl init --output-dir /root/nexum-deploy
+    2. Review it, then apply it:
+         sudo bash /root/nexum-deploy/apply.sh
+    3. Enable what you use, e.g.:
+         sudo systemctl enable --now nexum-wifi-prep nexum-wifi nexum-netd
+         sudo systemctl enable --now nexum-dnsd.socket nexum-dnsd nexum-dnsd-blocklist-update.timer
+         sudo systemctl enable --now nexum-bthost      # or nexum-bt / nexum-ble
+         systemctl --user enable --now nexum-tray
+
+    Switching the host from NetworkManager / systemd-resolved, blacklisting btusb and the
+    USB-Ethernet kernel drivers are deliberate manual steps: see
+    /usr/share/doc/nexum-rs/README.md and the templates in /usr/share/nexum-rs/deploy/.
+
+    The Bluetooth allowlist (/var/lib/nexum-bt/allowlist.txt) starts empty.
+EOF
+  _nexum_migration_note
+}
+
+_nexum_migration_note() {
+  if [ -e /usr/local/bin/nexum-wifi ] || [ -e /usr/local/bin/nexum-netd ]; then
+    cat <<'EOF'
+==> A script install of nexum-rs exists in /usr/local/bin. Units in /etc/systemd/system that
+    point at /usr/local/bin keep running those old binaries. Re-run `nexumctl init` + apply.sh
+    (generated units now use /usr/bin), copy any hand-edited units from
+    /usr/share/nexum-rs/deploy/, then remove /usr/local/bin/nexum-* and /usr/local/libexec/nexum-*.
+EOF
+  fi
+}
+
+post_upgrade() {
+  _nexum_migration_note
+  echo '==> Restart running nexum services to pick up the new binaries, e.g.:'
+  echo '    sudo systemctl try-restart nexum-bthost nexum-netd nexum-dnsd nexum-wifi'
+}

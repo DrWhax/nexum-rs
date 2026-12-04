@@ -11,6 +11,20 @@ use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::process::Command;
 
+/// Directory holding the nexum binaries referenced by generated units. Overridable at build time
+/// (e.g. `NEXUM_BINDIR=/usr/bin` for distro packages); defaults to where `deploy/install-*.sh`
+/// install them.
+const BINDIR: &str = match option_env!("NEXUM_BINDIR") {
+    Some(d) => d,
+    None => "/usr/local/bin",
+};
+/// Directory holding the prep helper scripts (`nexum-wifi-prep.sh`, `nexum-eth-prep.sh`).
+/// Overridable at build time (`NEXUM_LIBEXECDIR=/usr/lib/nexum-rs` for distro packages).
+const LIBEXECDIR: &str = match option_env!("NEXUM_LIBEXECDIR") {
+    Some(d) => d,
+    None => "/usr/local/libexec",
+};
+
 #[derive(Debug, Clone, Default)]
 pub struct WifiProbe {
     pub pci_dev: String,
@@ -742,7 +756,7 @@ pub fn generate_bundle(ans: &InitAnswers) -> Result<BTreeMap<String, String>> {
                  [Service]\n\
                  Type=oneshot\n\
                  RemainAfterExit=yes\n\
-                 ExecStart=/usr/local/libexec/nexum-wifi-prep.sh {} wlan-rs0 {}\n\n\
+                 ExecStart={LIBEXECDIR}/nexum-wifi-prep.sh {} wlan-rs0 {}\n\n\
                  [Install]\n\
                  WantedBy=multi-user.target\n",
                 ans.wifi_iommu_group, ans.wifi_pci, ans.wifi_mac
@@ -764,7 +778,7 @@ pub fn generate_bundle(ans: &InitAnswers) -> Result<BTreeMap<String, String>> {
                  RuntimeDirectoryMode=0755\n\
                  StateDirectory=nexum-wifi\n\
                  StateDirectoryMode=0700\n\
-                 ExecStart=/usr/local/bin/nexum-wifi --daemon --pci-dev {} --tap wlan-rs0 --control-socket /run/nexum-wifi/control.sock --control-uid {} --status-file /run/nexum-wifi/status.json --profiles-file /var/lib/nexum-wifi/profiles.json\n\
+                 ExecStart={BINDIR}/nexum-wifi --daemon --pci-dev {} --tap wlan-rs0 --control-socket /run/nexum-wifi/control.sock --control-uid {} --status-file /run/nexum-wifi/status.json --profiles-file /var/lib/nexum-wifi/profiles.json\n\
                  Restart=on-failure\n\
                  RestartSec=3\n\
                  LimitMEMLOCK=64M\n\
@@ -826,7 +840,7 @@ pub fn generate_bundle(ans: &InitAnswers) -> Result<BTreeMap<String, String>> {
                  RuntimeDirectoryMode=0755\n\
                  StateDirectory=nexum-bt\n\
                  StateDirectoryMode=0750\n\
-                 ExecStart=/usr/local/bin/nexum-bt --usb-port {} --allowlist-only --allow-file /var/lib/nexum-bt/allowlist.txt --control-socket /run/nexum-bt/control.sock --control-uid {}\n\
+                 ExecStart={BINDIR}/nexum-bt --usb-port {} --allowlist-only --allow-file /var/lib/nexum-bt/allowlist.txt --control-socket /run/nexum-bt/control.sock --control-uid {}\n\
                  Restart=on-failure\n\
                  RestartSec=2\n\
                  LimitCORE=0\n\
@@ -886,7 +900,7 @@ pub fn generate_bundle(ans: &InitAnswers) -> Result<BTreeMap<String, String>> {
                  # Install to: /etc/systemd/system/nexum-ble.service.d/10-nexumctl-init.conf\n\
                  [Service]\n\
                  ExecStart=\n\
-                 ExecStart=/usr/local/bin/nexum-ble --usb-port {} --bond-file /var/lib/nexum-ble/bonds.json --status-file /run/nexum-ble/status.json\n",
+                 ExecStart={BINDIR}/nexum-ble --usb-port {} --bond-file /var/lib/nexum-ble/bonds.json --status-file /run/nexum-ble/status.json\n",
                 ans.bt_usb_port
             ),
         );
@@ -897,7 +911,7 @@ pub fn generate_bundle(ans: &InitAnswers) -> Result<BTreeMap<String, String>> {
                  # Install to: /etc/systemd/system/nexum-bthost.service.d/10-nexumctl-init.conf\n\
                  [Service]\n\
                  ExecStart=\n\
-                 ExecStart=/usr/local/bin/nexum-bthost --usb-port {} --control-uid {}\n",
+                 ExecStart={BINDIR}/nexum-bthost --usb-port {} --control-uid {}\n",
                 ans.bt_usb_port, ans.desktop_uid
             ),
         );
@@ -934,7 +948,7 @@ pub fn generate_bundle(ans: &InitAnswers) -> Result<BTreeMap<String, String>> {
                  [Service]\n\
                  Type=oneshot\n\
                  RemainAfterExit=yes\n\
-                 ExecStart=/usr/local/libexec/nexum-eth-prep.sh eth-rs0 {}\n\n\
+                 ExecStart={LIBEXECDIR}/nexum-eth-prep.sh eth-rs0 {}\n\n\
                  [Install]\n\
                  WantedBy=multi-user.target\n",
                 ans.usb_eth_mac
@@ -954,7 +968,7 @@ pub fn generate_bundle(ans: &InitAnswers) -> Result<BTreeMap<String, String>> {
                  Group=nexum-eth\n\
                  RuntimeDirectory=nexum-eth\n\
                  RuntimeDirectoryMode=0755\n\
-                 ExecStart=/usr/local/bin/nexum-eth --vid 0x{} --pid 0x{} --tap eth-rs0 --control-socket /run/nexum-eth/control.sock --control-uid {}\n\
+                 ExecStart={BINDIR}/nexum-eth --vid 0x{} --pid 0x{} --tap eth-rs0 --control-socket /run/nexum-eth/control.sock --control-uid {}\n\
                  Restart=on-failure\n\
                  RestartSec=3\n\
                  LimitCORE=0\n\
@@ -1426,9 +1440,9 @@ mod tests {
         assert!(bundle["99-nexum-bt.rules"].contains("SUBSYSTEM==\"misc\", KERNEL==\"vhci\""));
         assert!(bundle["99-nexum-bt.rules"].contains("SUBSYSTEM==\"misc\", KERNEL==\"uhid\""));
         assert!(bundle["nexum-ble-10-nexumctl-init.conf"]
-            .contains("ExecStart=\nExecStart=/usr/local/bin/nexum-ble --usb-port 1-14 "));
+            .contains(&format!("ExecStart=\nExecStart={BINDIR}/nexum-ble --usb-port 1-14 ")));
         assert!(bundle["nexum-bthost-10-nexumctl-init.conf"]
-            .contains("ExecStart=/usr/local/bin/nexum-bthost --usb-port 1-14 --control-uid 1001\n"));
+            .contains(&format!("ExecStart={BINDIR}/nexum-bthost --usb-port 1-14 --control-uid 1001\n")));
         assert!(bundle["bluetooth-10-nexum-condition.conf"]
             .contains("ConditionPathExists=!/run/nexum-bthost"));
         let apply_sh = &bundle["apply.sh"];

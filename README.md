@@ -153,6 +153,16 @@ If configuring manually, the templates in [`deploy/`](deploy/) default to the re
 
 ## Build, Test & Install
 
+### Arch Linux package
+
+[`pkg/arch/PKGBUILD`](pkg/arch/PKGBUILD) builds `nexum-rs-git` from `main`:
+
+```bash
+cd pkg/arch && makepkg -si
+```
+
+The package installs binaries to `/usr/bin` and helper scripts to `/usr/lib/nexum-rs`. It also ships the generic systemd units (netd, dnsd, ble, bthost, tray), sysusers and tmpfiles, and puts every template from `deploy/` in `/usr/share/nexum-rs/deploy`. It enables nothing and changes no host configuration. `nexumctl init` generates the host-specific units, udev rules and polkit rule; the pacman install message lists the steps. Switching away from NetworkManager and systemd-resolved, and blacklisting kernel drivers, are manual steps, described in sections 2–4 below. Script installs (sections 2–5) use `/usr/local` instead.
+
 ### 1. Build & Run All Tests (including Landlock/Seccomp tests)
 ```bash
 cargo test --workspace --all-targets

@@ -178,7 +178,11 @@ impl SharedState {
                 return exe;
             }
         }
-        PathBuf::from("/usr/local/bin/nexum-tray")
+        // Build-time install prefix (`NEXUM_BINDIR=/usr/bin` for distro packages).
+        match option_env!("NEXUM_BINDIR") {
+            Some(dir) => PathBuf::from(dir).join("nexum-tray"),
+            None => PathBuf::from("/usr/local/bin/nexum-tray"),
+        }
     }
 
     fn open_control_window(&mut self, auto_scan: bool) {
