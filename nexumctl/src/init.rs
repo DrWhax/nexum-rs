@@ -1389,8 +1389,8 @@ mod tests {
     /// `nexumctl init` must generate the same units/rules as the reviewed `deploy/` templates
     /// (ignoring comments and Description=), so hardening added to one cannot silently miss the
     /// other. The probe reproduces the host the templates were written for. `99-nexum-eth.rules`
-    /// is deliberately not compared: init pins the probed VID:PID (plus an interface-class guard)
-    /// instead of the template's generic multi-device rule.
+    /// is compared by containment: init emits only the rule for the probed VID:PID, which must be
+    /// one of the template's rules (including its interface-class guard).
     #[test]
     fn generated_units_match_deploy_templates() {
         let probe = HostProbe {
@@ -1440,6 +1440,14 @@ mod tests {
             ("10-wlan-rs0.link", include_str!("../../deploy/10-wlan-rs0.link")),
         ] {
             assert_eq!(norm(&bundle[name]), norm(template), "generated {name} differs from deploy/{name}");
+        }
+        let eth_template = norm(include_str!("../../deploy/99-nexum-eth.rules"));
+        for rule in norm(&bundle["99-nexum-eth.rules"]) {
+            assert!(eth_template.contains(&rule), "generated eth rule not in deploy/99-nexum-eth.rules: {rule}");
+        }
+        // Every template rule that hands a device to nexum-eth carries an interface-class guard.
+        for rule in eth_template.iter().filter(|r| r.contains("GROUP=\"nexum-eth\"")) {
+            assert!(rule.contains("ENV{ID_USB_INTERFACES}!=\"*:01*|*:0202*|*:03*|"), "unguarded rule: {rule}");
         }
     }
 
