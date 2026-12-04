@@ -1296,7 +1296,7 @@ impl ControlPanelApp {
 
 /// Fixed widget id of the Wi-Fi passphrase field (TRAY-R1).
 fn wifi_passphrase_edit_id() -> egui::Id {
-    egui::Id::new("nexum-wifi-passphrase")
+    egui::Id::unique("nexum-wifi-passphrase")
 }
 
 /// Drop the passphrase field's egui state (cursor + undo history) when the prompt closes.

@@ -170,8 +170,8 @@ pub fn parse_router_advertisement(
             // the listed servers, so those are kept (as withdrawals) instead of being dropped.
             ND_OPT_RDNSS if opt.len() >= 24 => {
                 let lifetime = u32::from_be_bytes([opt[4], opt[5], opt[6], opt[7]]);
-                for chunk in opt[8..].chunks_exact(16) {
-                    let addr = Ipv6Addr::from(<[u8; 16]>::try_from(chunk).ok()?);
+                for chunk in opt[8..].as_chunks::<16>().0 {
+                    let addr = Ipv6Addr::from(*chunk);
                     if !is_allowed_ipv6_dns_server(addr) || rdnss.iter().any(|(a, _)| *a == addr) {
                         continue;
                     }
