@@ -867,10 +867,10 @@ where
     // a pre-upgrade IRK into trouble-host RAM and cause a false `bond_intact` lockout!
     for bond in &mut bond_store.bonds {
         bond.identity.irk = None;
-        if let Err(e) = stack.add_bond_information(bond.clone()) {
-            warn!("Could not load stored BLE bond into stack: {e:?}");
-        }
     }
+    // Fail closed: every persisted bond must be in trouble-host RAM exactly as stored (sanitized),
+    // otherwise later drift checks could never converge.
+    resync_stack_bonds(&stack, &bond_store).context("Loading stored BLE bonds into trouble-host")?;
 
     let mut runner = stack.runner();
     let central_lock = tokio::sync::Mutex::new(stack.central());
@@ -912,7 +912,16 @@ where
             warn!("{msg}");
             runner_err = Some(msg);
         }
-        _ = run_all_forever(worker_futs) => {}
+        res = run_all_forever(worker_futs) => {
+            // Workers only return on a fatal error (e.g. the trouble-host bond table could not be
+            // brought back in sync with bonds.json): stop the whole BLE host fail-closed.
+            let msg = match res {
+                Ok(()) => "BLE HID device workers stopped unexpectedly".to_string(),
+                Err(e) => format!("BLE HID device worker failed: {e:#}"),
+            };
+            warn!("{msg}");
+            runner_err = Some(msg);
+        }
     }
 
     // Mark all BLE devices disconnected when the subsystem stops (and UhidDevice drops destroy /dev/uhid!)
@@ -985,7 +994,8 @@ async fn run_hid_device_worker<'a, 'stack, C>(
     bond_lock: &tokio::sync::Mutex<BondStore>,
     status_lock: &tokio::sync::Mutex<BleUhidStatus>,
     live_status: Option<&Arc<std::sync::Mutex<BleUhidStatus>>>,
-) where
+) -> Result<()>
+where
     C: Controller,
 {
     let filter = [target_addr];
@@ -1000,6 +1010,13 @@ async fn run_hid_device_worker<'a, 'stack, C>(
     let target_str = target.to_string();
 
     loop {
+        // A PairingComplete that trouble-host could not deliver (e.g. 2-slot connection event
+        // queue overflow) leaves a peer IRK in RAM; resync before every connection attempt so a
+        // stray entry can neither persist nor lock out the other bonded devices.
+        {
+            let bs = bond_lock.lock().await;
+            resync_stack_bonds(stack, &bs)?;
+        }
         update_device_status(
             status_lock,
             live_status,
@@ -1231,13 +1248,12 @@ async fn run_hid_device_worker<'a, 'stack, C>(
         if !encrypted {
             conn.disconnect();
             drop(conn);
-            // Restore original pinned bond (strictly with irk=None) into trouble-host RAM in case
-            // an attacker triggered fallback pairing eviction!
-            if let Some(ref exp) = expected_bond {
-                let mut restored = exp.clone();
-                restored.identity.irk = None;
-                let _ = stack.remove_bond_information(restored.identity);
-                let _ = stack.add_bond_information(restored);
+            // Bring trouble-host RAM back to exactly the persisted (IRK-stripped) bond set: undoes
+            // fallback-pairing eviction, partial rollbacks, and bonds stored by trouble-host whose
+            // PairingComplete event was never observed.
+            {
+                let bs = bond_lock.lock().await;
+                resync_stack_bonds(stack, &bs)?;
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
             continue;
@@ -1690,27 +1706,87 @@ async fn drive_all<F: std::future::Future<Output = ()>>(futs: Vec<F>) {
     .await
 }
 
-async fn run_all_forever<F: std::future::Future<Output = ()>>(futs: Vec<F>) {
+/// Poll all workers concurrently. Resolves with the first worker error (fail-closed), or `Ok(())`
+/// once every worker has returned `Ok(())`.
+async fn run_all_forever<F: std::future::Future<Output = Result<()>>>(futs: Vec<F>) -> Result<()> {
     let mut pinned: Vec<Option<std::pin::Pin<Box<F>>>> =
         futs.into_iter().map(|f| Some(Box::pin(f))).collect();
     std::future::poll_fn(|cx| {
         let mut any_pending = false;
         for slot in &mut pinned {
             if let Some(f) = slot {
-                if f.as_mut().poll(cx).is_ready() {
-                    *slot = None;
-                } else {
-                    any_pending = true;
+                match f.as_mut().poll(cx) {
+                    std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
+                    std::task::Poll::Ready(Ok(())) => *slot = None,
+                    std::task::Poll::Pending => any_pending = true,
                 }
             }
         }
         if any_pending {
             std::task::Poll::Pending
         } else {
-            std::task::Poll::Ready(())
+            std::task::Poll::Ready(Ok(()))
         }
     })
     .await
+}
+
+fn sanitized_bond(b: &BondInformation) -> BondInformation {
+    let mut r = b.clone();
+    r.identity.irk = None;
+    r
+}
+
+/// True iff trouble-host's RAM bond table equals the persisted bond set with every IRK stripped,
+/// comparing complete records (LTK, identity, is_bonded, security_level and, with
+/// `legacy-pairing`, EDIV/Rand/key length).
+fn stack_bonds_in_sync(ram: &[BondInformation], persisted: &[BondInformation]) -> bool {
+    let expected: Vec<BondInformation> = persisted.iter().map(sanitized_bond).collect();
+    ram.len() == expected.len()
+        && expected.iter().all(|e| ram.contains(e))
+        && ram.iter().all(|r| expected.contains(r))
+}
+
+/// Make trouble-host's RAM bond table exactly the persisted, IRK-stripped bond set.
+///
+/// MUST stay synchronous (no `.await`): the runner and all workers are polled from one task, so a
+/// synchronous resync is atomic with respect to them and no reconnect can observe a partial table.
+/// Only rewrites on drift so normal reconnects do not churn the controller resolving list. Any
+/// failure is returned so the caller can stop the BLE host instead of running with a partial table.
+fn resync_stack_bonds<C: Controller>(
+    stack: &Stack<'_, C, DefaultPacketPool>,
+    bs: &BondStore,
+) -> Result<()> {
+    if stack.with_bond_information(|ram| stack_bonds_in_sync(ram, &bs.bonds)) {
+        return Ok(());
+    }
+    // An empty table is the initial load at startup, not drift.
+    if stack.with_bond_information(|ram| !ram.is_empty()) {
+        warn!("SECURITY: trouble-host bond table drifted from the bond file — resyncing");
+    }
+    // Always remove the FIRST entry by its own identity: trouble-host's `match_identity` also
+    // matches via IRK resolution, so removing by an arbitrary identity could hit a different entry.
+    let max_iters = stack.with_bond_information(|ram| ram.len()) + 1;
+    for _ in 0..max_iters {
+        let Some(id) = stack.with_bond_information(|ram| ram.first().map(|b| b.identity)) else {
+            break;
+        };
+        stack
+            .remove_bond_information(id)
+            .map_err(|e| anyhow!("removing bond from trouble-host RAM failed: {e:?}"))?;
+    }
+    if stack.with_bond_information(|ram| !ram.is_empty()) {
+        bail!("trouble-host bond table could not be cleared during resync");
+    }
+    for b in &bs.bonds {
+        stack
+            .add_bond_information(sanitized_bond(b))
+            .map_err(|e| anyhow!("restoring bond into trouble-host RAM failed: {e:?}"))?;
+    }
+    if !stack.with_bond_information(|ram| stack_bonds_in_sync(ram, &bs.bonds)) {
+        bail!("trouble-host bond table does not match the bond file after resync");
+    }
+    Ok(())
 }
 
 async fn read_pnp_id<C: Controller>(
@@ -1738,6 +1814,43 @@ async fn read_pnp_id<C: Controller>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_bond(last: u8, ltk: u128, irk: Option<u128>) -> BondInformation {
+        BondInformation::new(
+            Identity {
+                addr: Address::random([0xc0, 0x11, 0x22, 0x33, 0x44, last]),
+                irk: irk.map(|k| IdentityResolvingKey(std::num::NonZeroU128::new(k).unwrap())),
+            },
+            LongTermKey::new(ltk),
+            SecurityLevel::EncryptedAuthenticated,
+            true,
+        )
+    }
+
+    #[test]
+    fn bond_sync_detects_stray_irk_extra_missing_and_changed_records() {
+        let persisted = vec![test_bond(1, 0xaa, None), test_bond(2, 0xbb, None)];
+        // Persisted bonds that still carry an IRK compare equal to their stripped RAM form.
+        let persisted_with_irk = vec![test_bond(1, 0xaa, Some(7)), test_bond(2, 0xbb, None)];
+        let ram_ok = vec![test_bond(2, 0xbb, None), test_bond(1, 0xaa, None)];
+        assert!(stack_bonds_in_sync(&ram_ok, &persisted));
+        assert!(stack_bonds_in_sync(&ram_ok, &persisted_with_irk));
+
+        // Stray bond stored by trouble-host whose PairingComplete was never observed.
+        let mut ram_stray = ram_ok.clone();
+        ram_stray.push(test_bond(3, 0xcc, Some(9)));
+        assert!(!stack_bonds_in_sync(&ram_stray, &persisted));
+        // IRK left on an otherwise matching entry.
+        let ram_irk = vec![test_bond(1, 0xaa, Some(9)), test_bond(2, 0xbb, None)];
+        assert!(!stack_bonds_in_sync(&ram_irk, &persisted));
+        // Missing entry, changed LTK, changed security level.
+        assert!(!stack_bonds_in_sync(&ram_ok[..1], &persisted));
+        let ram_ltk = vec![test_bond(1, 0xab, None), test_bond(2, 0xbb, None)];
+        assert!(!stack_bonds_in_sync(&ram_ltk, &persisted));
+        let mut ram_level = ram_ok.clone();
+        ram_level[0].security_level = SecurityLevel::Encrypted;
+        assert!(!stack_bonds_in_sync(&ram_level, &persisted));
+    }
 
     #[test]
     fn imports_bluez_lesc_bond_and_rejects_legacy_or_short_key() {

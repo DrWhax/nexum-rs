@@ -62,7 +62,12 @@ pub enum StackMode {
     KernelFreeBle,
     /// `nexum-bthost` kernel-free dual-mode host: Classic audio (A2DP/HFP) + BLE HID
     BtHost,
+    /// Every Bluetooth stack unit (including `bluetooth.service`) is inactive or failed.
     Stopped,
+    /// Unknown / transitioning: a `systemctl` query failed, a stack unit is activating
+    /// (incl. auto-restart) or deactivating, or `bluetooth.service` runs without `nexum-bt`.
+    /// Never treated as "off".
+    Unknown,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -110,17 +115,90 @@ pub fn read_ble_status() -> Option<BleUhidStatus> {
     serde_json::from_str(&txt).ok()
 }
 
-pub fn detect_stack_mode() -> StackMode {
-    // `nexum-bthost` conflicts with the other stacks, so check it first.
-    if is_service_active("nexum-bthost.service") {
-        StackMode::BtHost
-    } else if is_service_active("nexum-bt.service") {
-        StackMode::VhciFirewall
-    } else if is_service_active("nexum-ble.service") {
-        StackMode::KernelFreeBle
-    } else {
-        StackMode::Stopped
+/// Every Bluetooth stack service; "Bluetooth off" stops all of them.
+const BT_STACK_UNITS: [&str; 4] = [
+    "nexum-bthost.service",
+    "nexum-bt.service",
+    "nexum-ble.service",
+    "bluetooth.service",
+];
+
+/// Parse `systemctl show -p LoadState -p ActiveState` output (`Key=Value` lines, any order).
+fn parse_unit_state(unit: &str, out: &str) -> Result<(String, String)> {
+    let (mut load, mut active) = (None, None);
+    for line in out.lines() {
+        match line.split_once('=') {
+            Some(("LoadState", v)) => load = Some(v.trim().to_owned()),
+            Some(("ActiveState", v)) => active = Some(v.trim().to_owned()),
+            _ => {}
+        }
     }
+    let load = load.with_context(|| format!("systemctl show {unit}: no LoadState"))?;
+    let active = active.with_context(|| format!("systemctl show {unit}: no ActiveState"))?;
+    Ok((load, active))
+}
+
+/// Fallible `(LoadState, ActiveState)` query. Any failure is an error, never "inactive".
+pub fn unit_state(unit: &str) -> Result<(String, String)> {
+    let o = Command::new("/usr/bin/systemctl")
+        .env("LC_ALL", "C")
+        .args(["show", "-p", "LoadState", "-p", "ActiveState", unit])
+        .output()
+        .with_context(|| format!("Failed executing /usr/bin/systemctl show {unit}"))?;
+    if !o.status.success() {
+        bail!("systemctl show {unit} failed ({})", o.status);
+    }
+    parse_unit_state(unit, &String::from_utf8_lossy(&o.stdout))
+}
+
+/// Stop a unit unless it is both inactive and not installed (`systemctl stop` exits 5 for
+/// not-loaded units). Units in activating/auto-restart/deactivating are stopped too.
+fn unit_must_stop((load, active): &(String, String)) -> bool {
+    active != "inactive" || load == "loaded" || load == "masked"
+}
+
+fn unit_stopped_ok((_, active): &(String, String)) -> bool {
+    active == "inactive" || active == "failed"
+}
+
+/// Map the ActiveStates of [`BT_STACK_UNITS`] (same order) to a [`StackMode`].
+fn stack_mode_from_states(states: &[&str; 4]) -> StackMode {
+    let mut running = [false; 4];
+    for (i, st) in states.iter().enumerate() {
+        match *st {
+            "active" | "reloading" | "refreshing" => running[i] = true,
+            "inactive" | "failed" => {}
+            // activating (incl. auto-restart), deactivating, maintenance, anything new
+            _ => return StackMode::Unknown,
+        }
+    }
+    match running {
+        // `nexum-bthost` conflicts with the other stacks, so check it first.
+        [true, ..] => StackMode::BtHost,
+        [false, true, ..] => StackMode::VhciFirewall,
+        [false, false, true, _] => StackMode::KernelFreeBle,
+        // bluetoothd without nexum-bt: Bluetooth is not off, but it is no nexum mode either.
+        [false, false, false, true] => StackMode::Unknown,
+        [false, false, false, false] => StackMode::Stopped,
+    }
+}
+
+/// Current Bluetooth stack. Query failures and transitional states map to
+/// [`StackMode::Unknown`], never to [`StackMode::Stopped`].
+pub fn detect_stack_mode() -> StackMode {
+    let mut states: [String; 4] = Default::default();
+    for (slot, unit) in states.iter_mut().zip(BT_STACK_UNITS) {
+        match unit_state(unit) {
+            Ok((_, active)) => *slot = active,
+            Err(_) => return StackMode::Unknown,
+        }
+    }
+    stack_mode_from_states(&[
+        states[0].as_str(),
+        states[1].as_str(),
+        states[2].as_str(),
+        states[3].as_str(),
+    ])
 }
 
 pub fn is_service_active(unit: &str) -> bool {
@@ -183,27 +261,33 @@ pub fn set_bluetooth(on: bool) -> Result<()> {
     switch_mode(if on { preferred_bt_mode() } else { StackMode::Stopped })
 }
 
+/// Stop `units` and fail closed: every unit that is not (inactive and not installed) is
+/// stopped, including ones in activating/auto-restart; afterwards each must be inactive or
+/// failed. Any `systemctl` query error is an error, never "stopped".
 fn stop_active_units(units: &[&str]) -> Result<()> {
-    let active: Vec<&str> = units
-        .iter()
-        .copied()
-        .filter(|u| is_service_active(u))
-        .collect();
-    if !active.is_empty() {
-        let mut args = Vec::with_capacity(1 + active.len());
+    let mut must_stop: Vec<&str> = Vec::with_capacity(units.len());
+    for &u in units {
+        if unit_must_stop(&unit_state(u)?) {
+            must_stop.push(u);
+        }
+    }
+    if !must_stop.is_empty() {
+        let mut args = Vec::with_capacity(1 + must_stop.len());
         args.push("stop");
-        args.extend_from_slice(&active);
+        args.extend_from_slice(&must_stop);
         run_systemctl(&args)?;
     }
-    let still_active: Vec<&str> = units
-        .iter()
-        .copied()
-        .filter(|u| is_service_active(u))
-        .collect();
-    if !still_active.is_empty() {
+    let mut still_running: Vec<String> = Vec::new();
+    for &u in units {
+        let st = unit_state(u)?;
+        if !unit_stopped_ok(&st) {
+            still_running.push(format!("{u} ({})", sanitize_display(&st.1, 24)));
+        }
+    }
+    if !still_running.is_empty() {
         bail!(
             "Failed stopping Bluetooth service(s): {}",
-            still_active.join(", ")
+            still_running.join(", ")
         );
     }
     Ok(())
@@ -232,13 +316,10 @@ pub fn switch_mode(target: StackMode) -> Result<()> {
             run_systemctl(&["start", "nexum-bthost.service"])?;
         }
         StackMode::Stopped => {
-            stop_active_units(&[
-                "bluetooth.service",
-                "nexum-bt.service",
-                "nexum-ble.service",
-                "nexum-bthost.service",
-            ])?;
+            // Includes bluetooth.service: "Bluetooth off" stops every stack.
+            stop_active_units(&BT_STACK_UNITS)?;
         }
+        StackMode::Unknown => bail!("Refusing to switch to an unknown Bluetooth mode"),
     }
     Ok(())
 }
@@ -462,6 +543,44 @@ pub fn finish_captive_portal(iface: Option<&str>) -> Result<DnsDaemonStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stack_mode_is_fail_closed_for_transitional_and_unmanaged_states() {
+        let st = parse_unit_state("x", "ActiveState=activating\nLoadState=loaded\n").unwrap();
+        assert_eq!(st, ("loaded".to_string(), "activating".to_string()));
+        assert!(unit_must_stop(&st));
+        assert!(!unit_stopped_ok(&st));
+        assert!(parse_unit_state("x", "ActiveState=active\n").is_err());
+        let absent = ("not-found".to_string(), "inactive".to_string());
+        assert!(!unit_must_stop(&absent));
+        assert!(unit_stopped_ok(&absent));
+        assert!(unit_must_stop(&("masked".to_string(), "inactive".to_string())));
+
+        let off = ["inactive", "inactive", "failed", "inactive"];
+        assert_eq!(stack_mode_from_states(&off), StackMode::Stopped);
+        assert_eq!(
+            stack_mode_from_states(&["active", "inactive", "inactive", "inactive"]),
+            StackMode::BtHost
+        );
+        assert_eq!(
+            stack_mode_from_states(&["inactive", "active", "inactive", "active"]),
+            StackMode::VhciFirewall
+        );
+        // auto-restart reports ActiveState=activating: never "off"
+        assert_eq!(
+            stack_mode_from_states(&["inactive", "inactive", "activating", "inactive"]),
+            StackMode::Unknown
+        );
+        assert_eq!(
+            stack_mode_from_states(&["deactivating", "inactive", "inactive", "inactive"]),
+            StackMode::Unknown
+        );
+        // bluetoothd alone is not "Bluetooth off"
+        assert_eq!(
+            stack_mode_from_states(&["inactive", "inactive", "inactive", "active"]),
+            StackMode::Unknown
+        );
+    }
 
     #[test]
     fn portal_url_validation_allows_http_https_and_rejects_dangerous_schemes() {

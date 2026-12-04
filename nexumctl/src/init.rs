@@ -30,12 +30,15 @@ pub struct UsbEthProbe {
 
 #[derive(Debug, Clone, Default)]
 pub struct HostProbe {
-    pub desktop_user: String,
-    pub desktop_uid: u32,
+    /// Desktop account `(name, uid)` resolved via getpwnam; `None` if it could not be determined.
+    pub desktop_user: Option<(String, u32)>,
     pub vtd_enabled: bool,
     pub landlock_enabled: bool,
     pub wifi: Option<WifiProbe>,
+    /// Set only when exactly one Intel AX201 BT device (8087:0026) is attached.
     pub bt_usb_port: Option<String>,
+    /// All 8087:0026 ports when more than one was found (port left undecided).
+    pub bt_usb_ambiguous: Vec<String>,
     pub usb_eth: Option<UsbEthProbe>,
     pub wired_ifaces: Vec<String>,
     pub tailscale_suffix: Option<String>,
@@ -89,8 +92,13 @@ impl InitAnswers {
         };
         let (enable_bt, bt_usb_port) = match &p.bt_usb_port {
             Some(port) => (true, port.clone()),
+            // Hardware present but the port is ambiguous: leave it empty (fails validation)
+            // so `--yes` refuses and interactive mode must pick one.
+            None if !p.bt_usb_ambiguous.is_empty() => (true, String::new()),
             None => (false, "3-10".into()),
         };
+        // An undetermined desktop user yields an empty name / UID 0, which validate_answers rejects.
+        let (desktop_user, desktop_uid) = p.desktop_user.clone().unwrap_or_default();
         let (enable_usb_eth, usb_eth_vid, usb_eth_pid, usb_eth_mac) = match &p.usb_eth {
             Some(e) => (
                 true,
@@ -101,8 +109,8 @@ impl InitAnswers {
             None => (false, "0bda".into(), "8153".into(), "02:00:00:00:00:02".into()),
         };
         Self {
-            desktop_user: p.desktop_user.clone(),
-            desktop_uid: p.desktop_uid,
+            desktop_user,
+            desktop_uid,
             enable_wifi,
             wifi_pci,
             wifi_iommu_group,
@@ -130,34 +138,77 @@ fn read_trimmed(path: &Path) -> Option<String> {
     fs::read_to_string(path).ok().map(|s| s.trim().to_string())
 }
 
-fn detect_desktop_user() -> (String, u32) {
-    let user = std::env::var("SUDO_USER")
+/// Resolve a login name through getpwnam. The UID always comes from that account (never
+/// synthesized); unknown accounts and UID 0 yield `None`.
+#[cfg(unix)]
+fn lookup_desktop_user(name: &str) -> Option<(String, u32)> {
+    if name.is_empty() || name == "root" {
+        return None;
+    }
+    let c = std::ffi::CString::new(name).ok()?;
+    let pw = unsafe { libc::getpwnam(c.as_ptr()) };
+    if pw.is_null() {
+        return None;
+    }
+    let uid = unsafe { (*pw).pw_uid };
+    (uid != 0).then(|| (name.to_string(), uid))
+}
+
+#[cfg(not(unix))]
+fn lookup_desktop_user(_name: &str) -> Option<(String, u32)> {
+    None
+}
+
+/// Name of the invoking (non-root) account from getpwuid(getuid()).
+#[cfg(unix)]
+fn current_login_name() -> Option<String> {
+    let uid = unsafe { libc::getuid() };
+    if uid == 0 {
+        return None;
+    }
+    let pw = unsafe { libc::getpwuid(uid) };
+    if pw.is_null() {
+        return None;
+    }
+    let name_ptr = unsafe { (*pw).pw_name };
+    if name_ptr.is_null() {
+        return None;
+    }
+    unsafe { std::ffi::CStr::from_ptr(name_ptr) }
+        .to_str()
         .ok()
-        .filter(|u| !u.is_empty() && u != "root")
-        .or_else(|| std::env::var("USER").ok().filter(|u| !u.is_empty()))
-        .unwrap_or_else(|| "user".into());
+        .map(str::to_owned)
+}
 
-    #[cfg(unix)]
-    let uid = {
-        std::ffi::CString::new(user.as_str())
+#[cfg(not(unix))]
+fn current_login_name() -> Option<String> {
+    None
+}
+
+/// Auto-detect the desktop account: SUDO_USER, else USER (each non-empty and != root), else the
+/// invoking account if not root. The chosen name must resolve via getpwnam; otherwise `None`.
+fn detect_desktop_user() -> Option<(String, u32)> {
+    let env_user = |var: &str| {
+        std::env::var(var)
             .ok()
-            .and_then(|c| {
-                let pw = unsafe { libc::getpwnam(c.as_ptr()) };
-                if pw.is_null() {
-                    None
-                } else {
-                    Some(unsafe { (*pw).pw_uid })
-                }
-            })
-            .unwrap_or_else(|| {
-                let u = unsafe { libc::getuid() };
-                if u == 0 { 1000 } else { u }
-            })
+            .filter(|u| !u.is_empty() && u != "root")
     };
-    #[cfg(not(unix))]
-    let uid = 1000u32;
+    let name = env_user("SUDO_USER")
+        .or_else(|| env_user("USER"))
+        .or_else(current_login_name)?;
+    lookup_desktop_user(&name)
+}
 
-    (user, uid)
+/// Resolve an explicitly supplied `--desktop-user` (or interactively entered) account name.
+/// Unknown accounts and UID 0 are errors.
+fn resolve_desktop_user(name: &str) -> Result<(String, u32)> {
+    let name = name.trim();
+    if !is_valid_unix_user(name) {
+        bail!("Invalid desktop username {:?}", name);
+    }
+    lookup_desktop_user(name).with_context(|| {
+        format!("Desktop user {name:?} does not exist (getpwnam) or is UID 0")
+    })
 }
 
 fn probe_wifi() -> Option<WifiProbe> {
@@ -207,12 +258,25 @@ fn probe_wifi() -> Option<WifiProbe> {
     None
 }
 
-fn probe_usb_devices() -> (Option<String>, Option<UsbEthProbe>) {
-    let mut bt_port = None;
+/// Pick the Intel AX201 BT USB port only if exactly one 8087:0026 device was found.
+/// Returns `(port, ambiguous_ports)`; with several matches the port is left undecided.
+fn pick_bt_port(mut matches: Vec<String>) -> (Option<String>, Vec<String>) {
+    matches.sort();
+    matches.dedup();
+    if matches.len() == 1 {
+        (matches.pop(), Vec::new())
+    } else {
+        (None, matches)
+    }
+}
+
+/// Returns `(bt_port, bt_ambiguous_ports, usb_eth)`.
+fn probe_usb_devices() -> (Option<String>, Vec<String>, Option<UsbEthProbe>) {
+    let mut bt_ports: Vec<String> = Vec::new();
     let mut usb_eth = None;
 
     let Ok(entries) = fs::read_dir("/sys/bus/usb/devices") else {
-        return (None, None);
+        return (None, Vec::new(), None);
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -227,7 +291,7 @@ fn probe_usb_devices() -> (Option<String>, Option<UsbEthProbe>) {
             continue;
         };
         if vid.eq_ignore_ascii_case("8087") && pid.eq_ignore_ascii_case("0026") {
-            bt_port = Some(name.clone());
+            bt_ports.push(name.clone());
         }
         let is_rtl8153 = vid.eq_ignore_ascii_case("0bda") && pid.eq_ignore_ascii_case("8153");
         let has_cdc_ecm = fs::read_dir(&path)
@@ -265,7 +329,8 @@ fn probe_usb_devices() -> (Option<String>, Option<UsbEthProbe>) {
             });
         }
     }
-    (bt_port, usb_eth)
+    let (bt_port, bt_ambiguous) = pick_bt_port(bt_ports);
+    (bt_port, bt_ambiguous, usb_eth)
 }
 
 fn probe_wired_ifaces() -> Vec<String> {
@@ -346,7 +411,8 @@ fn probe_tailscale_suffix() -> Option<String> {
 }
 
 pub fn probe_host() -> HostProbe {
-    let (desktop_user, desktop_uid) = detect_desktop_user();
+    // Never bails: interactive mode and --dry-run must work; the wizard decides on `None`.
+    let desktop_user = detect_desktop_user();
     let vtd_enabled = fs::read_dir("/sys/kernel/iommu_groups")
         .ok()
         .and_then(|mut rd| rd.next())
@@ -355,7 +421,7 @@ pub fn probe_host() -> HostProbe {
         .map(|s| s.split(',').any(|m| m.trim() == "landlock"))
         .unwrap_or(false);
     let wifi = probe_wifi();
-    let (bt_usb_port, usb_eth) = probe_usb_devices();
+    let (bt_usb_port, bt_usb_ambiguous, usb_eth) = probe_usb_devices();
     let wired_ifaces = probe_wired_ifaces();
     let tailscale_suffix = probe_tailscale_suffix();
     let tailscale_ips = if tailscale_suffix.is_some() {
@@ -369,11 +435,11 @@ pub fn probe_host() -> HostProbe {
 
     HostProbe {
         desktop_user,
-        desktop_uid,
         vtd_enabled,
         landlock_enabled,
         wifi,
         bt_usb_port,
+        bt_usb_ambiguous,
         usb_eth,
         wired_ifaces,
         tailscale_suffix,
@@ -800,6 +866,52 @@ pub fn generate_bundle(ans: &InitAnswers) -> Result<BTreeMap<String, String>> {
                 ans.bt_usb_port, ans.desktop_uid
             ),
         );
+        // udev rule pinned to the detected/chosen port (same lines as deploy/99-nexum-bt.rules).
+        files.insert(
+            "99-nexum-bt.rules".into(),
+            format!(
+                "# Generated by `nexumctl init` — grant unprivileged `nexum-bt` group access to Intel AX201 USB, /dev/vhci, and /dev/uhid\n\
+                 # Install to: /etc/udev/rules.d/99-nexum-bt.rules\n\
+                 SUBSYSTEM==\"usb\", ENV{{DEVTYPE}}==\"usb_device\", KERNEL==\"{}\", ATTR{{idVendor}}==\"8087\", ATTR{{idProduct}}==\"0026\", GROUP=\"nexum-bt\", MODE=\"0660\"\n\
+                 SUBSYSTEM==\"misc\", KERNEL==\"vhci\", GROUP=\"nexum-bt\", MODE=\"0660\"\n\
+                 SUBSYSTEM==\"misc\", KERNEL==\"uhid\", GROUP=\"nexum-bt\", MODE=\"0660\"\n",
+                ans.bt_usb_port
+            ),
+        );
+        // ExecStart= drop-ins for the static nexum-ble / nexum-bthost units (install-bt.sh).
+        files.insert(
+            "nexum-ble-10-nexumctl-init.conf".into(),
+            format!(
+                "# Generated by `nexumctl init` — host-specific USB port for nexum-ble.\n\
+                 # Install to: /etc/systemd/system/nexum-ble.service.d/10-nexumctl-init.conf\n\
+                 [Service]\n\
+                 ExecStart=\n\
+                 ExecStart=/usr/local/bin/nexum-ble --usb-port {} --bond-file /var/lib/nexum-ble/bonds.json --status-file /run/nexum-ble/status.json\n",
+                ans.bt_usb_port
+            ),
+        );
+        files.insert(
+            "nexum-bthost-10-nexumctl-init.conf".into(),
+            format!(
+                "# Generated by `nexumctl init` — host-specific USB port and control UID for nexum-bthost.\n\
+                 # Install to: /etc/systemd/system/nexum-bthost.service.d/10-nexumctl-init.conf\n\
+                 [Service]\n\
+                 ExecStart=\n\
+                 ExecStart=/usr/local/bin/nexum-bthost --usb-port {} --control-uid {}\n",
+                ans.bt_usb_port, ans.desktop_uid
+            ),
+        );
+        // Keep D-Bus-activated bluetoothd down while nexum-ble / nexum-bthost run (same
+        // Conditions as deploy/bluetooth-hardening.conf; duplicates are harmless, all are ANDed).
+        files.insert(
+            "bluetooth-10-nexum-condition.conf".into(),
+            "# Generated by `nexumctl init` — keep bluetooth.service stopped while nexum-ble or nexum-bthost is active.\n\
+             # Install to: /etc/systemd/system/bluetooth.service.d/10-nexum-condition.conf\n\
+             [Unit]\n\
+             ConditionPathExists=!/run/nexum-ble\n\
+             ConditionPathExists=!/run/nexum-bthost\n"
+                .into(),
+        );
     }
 
     // 6. USB CDC-ECM Ethernet units + udev rule tailored to VID/PID/MAC/UID
@@ -947,7 +1059,12 @@ pub fn generate_bundle(ans: &InitAnswers) -> Result<BTreeMap<String, String>> {
     }
     if ans.enable_bt {
         apply.push_str(
-            "install -m 0644 \"$DIR/nexum-bt.service\" /etc/systemd/system/nexum-bt.service\n",
+            "install -m 0644 \"$DIR/nexum-bt.service\" /etc/systemd/system/nexum-bt.service\n\
+             install -m 0644 \"$DIR/99-nexum-bt.rules\" /etc/udev/rules.d/99-nexum-bt.rules\n\
+             install -d -m 0755 /etc/systemd/system/nexum-ble.service.d /etc/systemd/system/nexum-bthost.service.d /etc/systemd/system/bluetooth.service.d\n\
+             install -m 0644 \"$DIR/nexum-ble-10-nexumctl-init.conf\" /etc/systemd/system/nexum-ble.service.d/10-nexumctl-init.conf\n\
+             install -m 0644 \"$DIR/nexum-bthost-10-nexumctl-init.conf\" /etc/systemd/system/nexum-bthost.service.d/10-nexumctl-init.conf\n\
+             install -m 0644 \"$DIR/bluetooth-10-nexum-condition.conf\" /etc/systemd/system/bluetooth.service.d/10-nexum-condition.conf\n",
         );
     }
     if ans.enable_usb_eth {
@@ -965,9 +1082,16 @@ pub fn generate_bundle(ans: &InitAnswers) -> Result<BTreeMap<String, String>> {
              systemctl enable --now ntpd-rs.service\n",
         );
     }
+    apply.push_str("udevadm control --reload-rules\n");
+    if ans.enable_bt {
+        apply.push_str(
+            "udevadm trigger --subsystem-match=usb --attr-match=idVendor=8087 --attr-match=idProduct=0026\n\
+             udevadm trigger --subsystem-match=misc --sysname-match=vhci\n\
+             udevadm trigger --subsystem-match=misc --sysname-match=uhid\n",
+        );
+    }
     apply.push_str(
-        "udevadm control --reload-rules\n\
-         sysctl --quiet --load /etc/sysctl.d/99-nexum-netd.conf 2>/dev/null || true\n\
+        "sysctl --quiet --load /etc/sysctl.d/99-nexum-netd.conf 2>/dev/null || true\n\
          systemctl daemon-reload\n\
          echo 'Tailored nexum-rs host configs applied!'\n",
     );
@@ -976,11 +1100,24 @@ pub fn generate_bundle(ans: &InitAnswers) -> Result<BTreeMap<String, String>> {
     Ok(files)
 }
 
-pub fn run_init_wizard(output_dir: &Path, assume_yes: bool, dry_run: bool) -> Result<()> {
-    let probe = probe_host();
+pub fn run_init_wizard(
+    output_dir: &Path,
+    assume_yes: bool,
+    dry_run: bool,
+    desktop_user: Option<&str>,
+) -> Result<()> {
+    // An explicitly supplied --desktop-user must exist; it is never replaced by a guess.
+    let explicit_user = desktop_user.map(resolve_desktop_user).transpose()?;
+    let mut probe = probe_host();
+    if explicit_user.is_some() {
+        probe.desktop_user = explicit_user;
+    }
 
     println!("=== nexum-rs Setup Wizard (Hardware & Host Auto-Detection) ===");
-    println!("  Desktop user:     {} (UID {})", probe.desktop_user, probe.desktop_uid);
+    match &probe.desktop_user {
+        Some((name, uid)) => println!("  Desktop user:     {name} (UID {uid})"),
+        None => println!("  Desktop user:     NOT DETERMINED (pass --desktop-user <name>)"),
+    }
     println!(
         "  Kernel VT-d:      {}",
         if probe.vtd_enabled { "ENABLED" } else { "NOT DETECTED" }
@@ -999,10 +1136,18 @@ pub fn run_init_wizard(output_dir: &Path, assume_yes: bool, dry_run: bool) -> Re
         ),
         None => println!("  Intel AX201 Wi-Fi: not found (8086:a0f0)"),
     }
-    println!(
-        "  Intel AX201 BT:   {}",
-        probe.bt_usb_port.as_deref().unwrap_or("not found (8087:0026)")
-    );
+    if probe.bt_usb_ambiguous.is_empty() {
+        println!(
+            "  Intel AX201 BT:   {}",
+            probe.bt_usb_port.as_deref().unwrap_or("not found (8087:0026)")
+        );
+    } else {
+        println!(
+            "  Intel AX201 BT:   AMBIGUOUS — {} devices 8087:0026 on ports {}; port must be chosen interactively",
+            probe.bt_usb_ambiguous.len(),
+            probe.bt_usb_ambiguous.join(", ")
+        );
+    }
     match &probe.usb_eth {
         Some(e) => println!(
             "  USB CDC-ECM Eth:  {} on port {} (MAC={})",
@@ -1032,10 +1177,28 @@ pub fn run_init_wizard(output_dir: &Path, assume_yes: bool, dry_run: bool) -> Re
 
     let mut ans = InitAnswers::from_probe(&probe);
 
-    if !assume_yes {
-        ans.desktop_user = prompt_string("Desktop username (Polkit access)", &ans.desktop_user)?;
-        let uid_str = prompt_string("Desktop numeric UID (SO_PEERCRED)", &ans.desktop_uid.to_string())?;
-        ans.desktop_uid = uid_str.parse().context("Invalid numeric UID")?;
+    if assume_yes {
+        if probe.desktop_user.is_none() {
+            bail!("cannot determine desktop user; pass --desktop-user <name>");
+        }
+        if ans.enable_bt && probe.bt_usb_port.is_none() {
+            bail!(
+                "Bluetooth: no unambiguous Intel AX201 USB port detected (8087:0026 on {}); \
+                 rerun `nexumctl init` without --yes to choose the port interactively",
+                if probe.bt_usb_ambiguous.is_empty() {
+                    "none".to_string()
+                } else {
+                    probe.bt_usb_ambiguous.join(", ")
+                }
+            );
+        }
+    } else {
+        // The control UID is always taken from the account (getpwnam), never typed in.
+        let name = prompt_string("Desktop username (Polkit access + control UID)", &ans.desktop_user)?;
+        let (name, uid) = resolve_desktop_user(&name)?;
+        println!("  -> {name} has UID {uid}");
+        ans.desktop_user = name;
+        ans.desktop_uid = uid;
 
         ans.enable_wifi = prompt_bool("Enable nexum-wifi (VT-d VFIO Intel AX201 Wi-Fi)?", ans.enable_wifi)?;
         if ans.enable_wifi {
@@ -1047,6 +1210,12 @@ pub fn run_init_wizard(output_dir: &Path, assume_yes: bool, dry_run: bool) -> Re
 
         ans.enable_bt = prompt_bool("Enable nexum-bt / nexum-ble (USB Bluetooth firewall)?", ans.enable_bt)?;
         if ans.enable_bt {
+            if !probe.bt_usb_ambiguous.is_empty() {
+                println!(
+                    "  Several Intel AX201 BT devices found on ports: {}",
+                    probe.bt_usb_ambiguous.join(", ")
+                );
+            }
             ans.bt_usb_port = prompt_string("  AX201 USB topology port", &ans.bt_usb_port)?;
         }
 
@@ -1192,8 +1361,7 @@ mod tests {
     #[test]
     fn init_bundle_generates_valid_parseable_netd_and_dnsd_configs_and_tailored_units() {
         let probe = HostProbe {
-            desktop_user: "alice".into(),
-            desktop_uid: 1001,
+            desktop_user: Some(("alice".into(), 1001)),
             vtd_enabled: true,
             landlock_enabled: true,
             wifi: Some(WifiProbe {
@@ -1203,6 +1371,7 @@ mod tests {
                 otp_mac: Some("aa:bb:cc:dd:ee:ff".into()),
             }),
             bt_usb_port: Some("1-14".into()),
+            bt_usb_ambiguous: Vec::new(),
             usb_eth: Some(UsbEthProbe {
                 vid_pid: "0bda:8153".into(),
                 vid: "0bda".into(),
@@ -1251,6 +1420,26 @@ mod tests {
         assert!(bundle["nexum-wifi.service"].contains("--control-uid 1001"));
         assert!(bundle["50-nexum-polkit.rules"].contains("subject.user == \"alice\""));
         assert!(bundle["nexum-bt.service"].contains("--usb-port 1-14"));
+        // DEP-R3: udev rule + ble/bthost drop-ins follow the detected port (not the static 3-10).
+        assert!(bundle["99-nexum-bt.rules"].contains("KERNEL==\"1-14\""));
+        assert!(!bundle["99-nexum-bt.rules"].contains("3-10"));
+        assert!(bundle["99-nexum-bt.rules"].contains("SUBSYSTEM==\"misc\", KERNEL==\"vhci\""));
+        assert!(bundle["99-nexum-bt.rules"].contains("SUBSYSTEM==\"misc\", KERNEL==\"uhid\""));
+        assert!(bundle["nexum-ble-10-nexumctl-init.conf"]
+            .contains("ExecStart=\nExecStart=/usr/local/bin/nexum-ble --usb-port 1-14 "));
+        assert!(bundle["nexum-bthost-10-nexumctl-init.conf"]
+            .contains("ExecStart=/usr/local/bin/nexum-bthost --usb-port 1-14 --control-uid 1001\n"));
+        assert!(bundle["bluetooth-10-nexum-condition.conf"]
+            .contains("ConditionPathExists=!/run/nexum-bthost"));
+        let apply_sh = &bundle["apply.sh"];
+        assert!(apply_sh.contains("/etc/udev/rules.d/99-nexum-bt.rules"));
+        assert!(apply_sh.contains("/etc/systemd/system/nexum-ble.service.d/10-nexumctl-init.conf"));
+        assert!(apply_sh.contains("/etc/systemd/system/nexum-bthost.service.d/10-nexumctl-init.conf"));
+        let reload = apply_sh.find("udevadm control --reload-rules").unwrap();
+        let trigger = apply_sh
+            .find("udevadm trigger --subsystem-match=usb --attr-match=idVendor=8087 --attr-match=idProduct=0026")
+            .unwrap();
+        assert!(reload < trigger);
         assert!(bundle["99-nexum-eth.rules"].contains("idVendor}==\"0bda\""));
         assert!(bundle.contains_key("ntpd-rs-nts.toml"));
         assert!(bundle.contains_key("apply.sh"));
@@ -1293,5 +1482,42 @@ mod tests {
         let mut bad_nic = ans;
         bad_nic.wired_ifaces = vec!["eth0\n[malicious]".into()];
         assert!(generate_bundle(&bad_nic).is_err());
+    }
+
+    #[test]
+    fn bt_port_probe_requires_a_single_unambiguous_match() {
+        assert_eq!(pick_bt_port(Vec::new()), (None, Vec::new()));
+        assert_eq!(pick_bt_port(vec!["1-14".into()]), (Some("1-14".into()), Vec::new()));
+        assert_eq!(
+            pick_bt_port(vec!["3-10".into(), "1-14".into()]),
+            (None, vec!["1-14".to_string(), "3-10".to_string()])
+        );
+
+        // An ambiguous probe keeps BT enabled with an undecided (invalid) port: generation fails
+        // closed until a port is chosen interactively.
+        let probe = HostProbe {
+            desktop_user: Some(("alice".into(), 1001)),
+            bt_usb_port: None,
+            bt_usb_ambiguous: vec!["1-14".into(), "3-10".into()],
+            ..Default::default()
+        };
+        let ans = InitAnswers::from_probe(&probe);
+        assert!(ans.enable_bt);
+        assert!(ans.bt_usb_port.is_empty());
+        assert!(generate_bundle(&ans).is_err());
+    }
+
+    #[test]
+    fn undetermined_desktop_user_fails_closed() {
+        let probe = HostProbe {
+            desktop_user: None,
+            ..Default::default()
+        };
+        let ans = InitAnswers::from_probe(&probe);
+        assert_eq!(ans.desktop_uid, 0);
+        assert!(ans.desktop_user.is_empty());
+        assert!(generate_bundle(&ans).is_err());
+        assert!(resolve_desktop_user("root").is_err());
+        assert!(resolve_desktop_user("Bad Name").is_err());
     }
 }

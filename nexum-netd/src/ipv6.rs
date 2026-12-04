@@ -65,11 +65,21 @@ pub fn derive_rfc7217_slaac_addr(
     Ipv6Addr::from(octets)
 }
 
+/// Most IPv6 DNS servers / search domains carried in one lease or `DnsV6` update.
+pub const MAX_V6_DNS_ENTRIES: usize = 4;
+
 #[derive(Debug, Clone)]
 pub struct ParsedRa {
     pub managed_flag: bool,
     pub other_flag: bool,
     pub lease: ValidatedLeaseV6,
+    /// Every validated RDNSS server with its own option lifetime (RFC 8106 §5.1), including
+    /// lifetime 0 (= withdraw that server). At most [`MAX_V6_DNS_ENTRIES`] live entries plus
+    /// [`MAX_V6_DNS_ENTRIES`] withdrawals; first occurrence of an address wins.
+    pub rdnss: Vec<(Ipv6Addr, u32)>,
+    /// Every normalized DNSSL suffix with its own option lifetime (RFC 8106 §5.2), including
+    /// lifetime 0 (= withdraw that suffix). Same caps as `rdnss`.
+    pub dnssl: Vec<(String, u32)>,
 }
 
 /// Strictly parse an ICMPv6 Router Advertisement (RFC 4861 §6.1.2 + RFC 8106).
@@ -103,6 +113,9 @@ pub fn parse_router_advertisement(
     let mut addresses = Vec::new();
     let mut dns_servers = Vec::new();
     let mut search_domains = Vec::new();
+    let mut rdnss: Vec<(Ipv6Addr, u32)> = Vec::new();
+    let mut dnssl: Vec<(String, u32)> = Vec::new();
+    let (mut rdnss_withdrawn, mut dnssl_withdrawn) = (0usize, 0usize);
     let mut mtu = None;
     let mut captive_portal_url: Option<String> = None;
 
@@ -153,32 +166,49 @@ pub fn parse_router_advertisement(
                     mtu = Some(raw_mtu);
                 }
             }
+            // RFC 8106 §5.1: each RDNSS option carries its own lifetime; lifetime 0 withdraws
+            // the listed servers, so those are kept (as withdrawals) instead of being dropped.
             ND_OPT_RDNSS if opt.len() >= 24 => {
                 let lifetime = u32::from_be_bytes([opt[4], opt[5], opt[6], opt[7]]);
-                if lifetime > 0 {
-                    for chunk in opt[8..].chunks_exact(16) {
-                        if dns_servers.len() >= 4 {
-                            break;
-                        }
-                        let addr = Ipv6Addr::from(<[u8; 16]>::try_from(chunk).ok()?);
-                        if is_allowed_ipv6_dns_server(addr) {
-                            dns_servers.push(addr);
-                        }
+                for chunk in opt[8..].chunks_exact(16) {
+                    let addr = Ipv6Addr::from(<[u8; 16]>::try_from(chunk).ok()?);
+                    if !is_allowed_ipv6_dns_server(addr) || rdnss.iter().any(|(a, _)| *a == addr) {
+                        continue;
                     }
+                    if lifetime > 0 {
+                        if dns_servers.len() >= MAX_V6_DNS_ENTRIES {
+                            continue;
+                        }
+                        dns_servers.push(addr);
+                    } else {
+                        if rdnss_withdrawn >= MAX_V6_DNS_ENTRIES {
+                            continue;
+                        }
+                        rdnss_withdrawn += 1;
+                    }
+                    rdnss.push((addr, lifetime));
                 }
             }
+            // RFC 8106 §5.2: same per-option lifetime semantics for DNSSL.
             ND_OPT_DNSSL if opt.len() >= 16 => {
                 let lifetime = u32::from_be_bytes([opt[4], opt[5], opt[6], opt[7]]);
-                if lifetime > 0 {
-                    for dom in parse_dns_wire_domain_list(&opt[8..]) {
-                        if search_domains.len() >= 4 {
-                            break;
-                        }
-                        let norm = normalize_dns_suffix(&dom);
-                        if !norm.is_empty() && !search_domains.contains(&norm) {
-                            search_domains.push(norm);
-                        }
+                for dom in parse_dns_wire_domain_list(&opt[8..]) {
+                    let norm = normalize_dns_suffix(&dom);
+                    if norm.is_empty() || dnssl.iter().any(|(d, _)| *d == norm) {
+                        continue;
                     }
+                    if lifetime > 0 {
+                        if search_domains.len() >= MAX_V6_DNS_ENTRIES {
+                            continue;
+                        }
+                        search_domains.push(norm.clone());
+                    } else {
+                        if dnssl_withdrawn >= MAX_V6_DNS_ENTRIES {
+                            continue;
+                        }
+                        dnssl_withdrawn += 1;
+                    }
+                    dnssl.push((norm, lifetime));
                 }
             }
             // Option 37: RFC 8910 Captive Portal URI (padded with trailing NULs to 8-octet boundary)
@@ -212,6 +242,8 @@ pub fn parse_router_advertisement(
         managed_flag,
         other_flag,
         lease,
+        rdnss,
+        dnssl,
     })
 }
 
@@ -311,19 +343,11 @@ pub fn validate_lease_v6(lease: &ValidatedLeaseV6) -> Result<()> {
     if lease.addresses.len() > MAX_LEASE_V6_ADDRS {
         bail!("Refusing IPv6 lease with {} addresses (max {MAX_LEASE_V6_ADDRS})", lease.addresses.len());
     }
-    if lease.dns_servers.len() > 4 || lease.search_domains.len() > 4 {
-        bail!("Refusing IPv6 lease with too many DNS servers/search domains");
-    }
-    for &dns in &lease.dns_servers {
-        if !is_allowed_ipv6_dns_server(dns) {
-            bail!("Refusing forbidden IPv6 DNS server {dns}");
-        }
-    }
-    for d in &lease.search_domains {
-        if d.is_empty() || d.len() > 253 || normalize_dns_suffix(d) != *d {
-            bail!("Refusing unnormalized/invalid IPv6 search domain");
-        }
-    }
+    validate_v6_dns_fields(
+        &lease.dns_servers,
+        &lease.search_domains,
+        lease.captive_portal_url.as_deref(),
+    )?;
     for &(addr, plen, pref, valid) in &lease.addresses {
         if !is_allowed_ipv6_prefix(addr) {
             bail!("Refusing reserved/Tailscale-overlapping IPv6 address {addr}");
@@ -336,8 +360,31 @@ pub fn validate_lease_v6(lease: &ValidatedLeaseV6) -> Result<()> {
             bail!("Invalid IPv6 lifetimes pref={pref} valid={valid}");
         }
     }
-    if let Some(ref url) = lease.captive_portal_url
-        && sanitize_captive_portal_url(url).as_deref() != Some(url.as_str())
+    Ok(())
+}
+
+/// DNS server / search domain / captive portal checks shared by [`validate_lease_v6`] and the
+/// supervisor's `WorkerToSup::DnsV6` handler — enforced on the privileged side too.
+pub fn validate_v6_dns_fields(
+    dns_servers: &[Ipv6Addr],
+    search_domains: &[String],
+    captive_portal_url: Option<&str>,
+) -> Result<()> {
+    if dns_servers.len() > MAX_V6_DNS_ENTRIES || search_domains.len() > MAX_V6_DNS_ENTRIES {
+        bail!("Refusing IPv6 lease with too many DNS servers/search domains");
+    }
+    for &dns in dns_servers {
+        if !is_allowed_ipv6_dns_server(dns) {
+            bail!("Refusing forbidden IPv6 DNS server {dns}");
+        }
+    }
+    for d in search_domains {
+        if d.is_empty() || d.len() > 253 || normalize_dns_suffix(d) != *d {
+            bail!("Refusing unnormalized/invalid IPv6 search domain");
+        }
+    }
+    if let Some(url) = captive_portal_url
+        && sanitize_captive_portal_url(url).as_deref() != Some(url)
     {
         bail!("Refusing invalid RFC 8910 captive portal URL in IPv6 RA lease");
     }
@@ -727,5 +774,45 @@ mod tests {
         assert!(!is_allowed_ipv6_prefix("2001:0000:4136::1".parse().unwrap()));
         assert!(is_allowed_ipv6_prefix("2001:db8:1::1".parse().unwrap()));
         assert!(is_allowed_ipv6_prefix("fd12:3456:789a::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn ra_keeps_per_option_rdnss_dnssl_lifetimes_including_zero_withdrawals() {
+        let secret = [0x42u8; 32];
+        let src: Ipv6Addr = "fe80::1".parse().unwrap();
+        let mut ra = vec![0u8; 16];
+        ra[0] = ICMPV6_ROUTER_ADVERTISEMENT;
+        ra[6..8].copy_from_slice(&1800u16.to_be_bytes());
+
+        let live: Ipv6Addr = "2001:db8::53".parse().unwrap();
+        let gone: Ipv6Addr = "2001:db8::54".parse().unwrap();
+        let forbidden: Ipv6Addr = "::1".parse().unwrap();
+        for (addr, lt) in [(live, 600u32), (gone, 0), (forbidden, 600)] {
+            let mut opt = vec![0u8; 24];
+            opt[0] = ND_OPT_RDNSS;
+            opt[1] = 3;
+            opt[4..8].copy_from_slice(&lt.to_be_bytes());
+            opt[8..24].copy_from_slice(&addr.octets());
+            ra.extend_from_slice(&opt);
+        }
+        for (name, lt) in [(&b"home"[..], 900u32), (&b"lan"[..], 0)] {
+            let mut opt = vec![0u8; 16];
+            opt[0] = ND_OPT_DNSSL;
+            opt[1] = 2;
+            opt[4..8].copy_from_slice(&lt.to_be_bytes());
+            opt[8] = name.len() as u8;
+            opt[9..9 + name.len()].copy_from_slice(name);
+            ra.extend_from_slice(&opt);
+        }
+
+        let parsed = parse_router_advertisement("wlan-rs0", &secret, src, 255, &ra).unwrap();
+        assert_eq!(parsed.rdnss, vec![(live, 600), (gone, 0)]);
+        assert_eq!(
+            parsed.dnssl,
+            vec![("home.".to_string(), 900), ("lan.".to_string(), 0)]
+        );
+        // The lease lists only carry live (lifetime > 0) entries.
+        assert_eq!(parsed.lease.dns_servers, vec![live]);
+        assert_eq!(parsed.lease.search_domains, vec!["home.".to_string()]);
     }
 }

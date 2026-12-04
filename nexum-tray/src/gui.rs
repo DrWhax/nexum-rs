@@ -259,6 +259,7 @@ impl ControlPanelApp {
             StackMode::VhciFirewall => "Switching to Full Mode (starting nexum-bt + BlueZ)…",
             StackMode::BtHost => "Starting nexum-bthost (Classic audio + BLE HID)…",
             StackMode::Stopped => "Stopping Bluetooth stack…",
+            StackMode::Unknown => "Bluetooth state unknown / transitioning…",
         };
         self.busy_action = Some(label.to_string());
         let tx = self.bg_tx.clone();
@@ -277,6 +278,9 @@ impl ControlPanelApp {
                                 .to_string()
                         }
                         StackMode::Stopped => "Bluetooth stack stopped".to_string(),
+                        StackMode::Unknown => {
+                            "Bluetooth state unknown / transitioning".to_string()
+                        }
                     };
                     BgResult::Message {
                         text,
@@ -1140,13 +1144,19 @@ impl ControlPanelApp {
                         .strong(),
                 );
                 ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.wifi_passphrase_input)
-                            .password(true)
-                            .hint_text("Wi-Fi passphrase")
-                            .desired_width(240.0),
-                    );
+                    // Fixed id (no undo history shared via an auto id across SSIDs) and an undoer
+                    // cleared every frame: egui snapshots the plaintext into it even in password mode.
+                    let pass_id = wifi_passphrase_edit_id();
+                    let mut out = egui::TextEdit::singleline(&mut self.wifi_passphrase_input)
+                        .id(pass_id)
+                        .password(true)
+                        .hint_text("Wi-Fi passphrase")
+                        .desired_width(240.0)
+                        .show(ui);
+                    out.state.clear_undoer();
+                    out.state.store(ui.ctx(), pass_id);
                     if ui.button("Connect").clicked() && !self.wifi_passphrase_input.is_empty() {
+                        forget_wifi_passphrase_edit_state(ui.ctx());
                         // WifiControlRequest implements Drop zeroization on `passphrase`;
                         // keep a fresh 128-byte buffer in place so future typing avoids reallocs.
                         let pass = std::mem::replace(
@@ -1169,6 +1179,7 @@ impl ControlPanelApp {
                     }
                     if ui.button("Cancel").clicked() {
                         self.wifi_passphrase_input.zeroize();
+                        forget_wifi_passphrase_edit_state(ui.ctx());
                         self.wifi_selected_ssid = None;
                         self.wifi_selected_min_security = None;
                     }
@@ -1271,6 +1282,7 @@ impl ControlPanelApp {
                                                 None
                                             };
                                         self.wifi_passphrase_input.zeroize();
+                                        forget_wifi_passphrase_edit_state(ui.ctx());
                                     }
                                 },
                             );
@@ -1280,6 +1292,16 @@ impl ControlPanelApp {
             });
         }
     }
+}
+
+/// Fixed widget id of the Wi-Fi passphrase field (TRAY-R1).
+fn wifi_passphrase_edit_id() -> egui::Id {
+    egui::Id::new("nexum-wifi-passphrase")
+}
+
+/// Drop the passphrase field's egui state (cursor + undo history) when the prompt closes.
+fn forget_wifi_passphrase_edit_state(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(wifi_passphrase_edit_id()));
 }
 
 impl Drop for ControlPanelApp {
@@ -1370,6 +1392,7 @@ impl eframe::App for ControlPanelApp {
                 });
                 if prev_tab != self.active_tab && self.active_tab != ActiveTab::WifiVfio {
                     self.wifi_passphrase_input.zeroize();
+                    forget_wifi_passphrase_edit_state(ui.ctx());
                     self.wifi_selected_ssid = None;
                     self.wifi_selected_min_security = None;
                 }
@@ -1421,6 +1444,12 @@ impl eframe::App for ControlPanelApp {
                                 egui::Color32::from_rgb(250, 204, 21),
                             ),
                         },
+                        // Query failed, a unit is activating/deactivating, or bluetoothd runs
+                        // without nexum-bt: never shown as "stopped".
+                        (_, StackMode::Unknown) => (
+                            "BLUETOOTH — STATE UNKNOWN / TRANSITIONING".to_string(),
+                            egui::Color32::from_rgb(250, 204, 21),
+                        ),
                         (Some(st), _) if st.pairing_remaining_secs > 0 => (
                             format!("PAIRING & SCANNING ({}s left)", st.pairing_remaining_secs),
                             egui::Color32::from_rgb(245, 158, 11),

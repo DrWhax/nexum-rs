@@ -1,7 +1,10 @@
 [Unit]
 Description=Hardened 100% Pure-Rust Kernel-Free BLE HID Host (nexum-ble Travel Mode — zero bluetooth.ko)
 After=systemd-udev-settle.service usbguard-rs-desktop.service
-Conflicts=bluetooth.service nexum-bt.service nexum-bthost.service
+# No Conflicts=bluetooth.service: Conflicts= is bidirectional, so any D-Bus activation of
+# org.bluez would stop this unit. bluetoothd is stopped by the ExecStartPre= below instead, and
+# kept down by the ConditionPathExists=!/run/nexum-ble drop-in (bluetooth-hardening.conf).
+Conflicts=nexum-bt.service nexum-bthost.service
 
 [Service]
 Type=simple
@@ -9,8 +12,14 @@ User=nexum-bt
 Group=nexum-bt
 RuntimeDirectory=nexum-ble
 RuntimeDirectoryMode=0755
+# Keep /run/nexum-ble during the RestartSec window so the bluetooth.service Condition holds.
+RuntimeDirectoryPreserve=restart
 StateDirectory=nexum-ble
 StateDirectoryMode=0700
+
+# Privileged (`+`) pre-start: stop bluetoothd, then FAIL CLOSED unless a successful query shows it
+# inactive/failed (a not-installed unit reports inactive). `$$` is systemd's literal `$`.
+ExecStartPre=+/bin/sh -c '/usr/bin/systemctl --no-ask-password stop bluetooth.service >/dev/null 2>&1; s=$$(/usr/bin/systemctl show -p ActiveState --value bluetooth.service) || exit 1; case "$$s" in inactive|failed) exit 0;; *) echo "bluetooth.service still $$s" >&2; exit 1;; esac'
 
 # Zero root hooks! `uhid` is loaded via /etc/modules-load.d/nexum-bt.conf.
 # Pins to internal USB port 3-10, reads target & LTK from 0600 bonds.json,

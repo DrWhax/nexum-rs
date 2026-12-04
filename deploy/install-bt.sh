@@ -19,7 +19,13 @@ sudo install -Dm755 "$TRAY_BIN" /usr/local/bin/nexum-tray
 sudo install -Dm644 "$ROOT_DIR/deploy/nexum-bt.sysusers" /etc/sysusers.d/nexum-bt.conf
 sudo systemd-sysusers
 sudo install -Dm644 "$ROOT_DIR/deploy/nexum-bt-modules.conf" /etc/modules-load.d/nexum-bt.conf
-sudo install -Dm644 "$ROOT_DIR/deploy/99-nexum-bt.rules" /etc/udev/rules.d/99-nexum-bt.rules
+# Never clobber an existing rule: `nexumctl init` generates one pinned to this host's detected
+# USB port, and the static deploy copy is pinned to 3-10.
+if [[ -e /etc/udev/rules.d/99-nexum-bt.rules || -L /etc/udev/rules.d/99-nexum-bt.rules ]]; then
+  echo "NOTICE: keeping existing /etc/udev/rules.d/99-nexum-bt.rules (not overwritten; compare with $ROOT_DIR/deploy/99-nexum-bt.rules)" >&2
+else
+  sudo install -Dm644 "$ROOT_DIR/deploy/99-nexum-bt.rules" /etc/udev/rules.d/99-nexum-bt.rules
+fi
 sudo install -Dm644 "$ROOT_DIR/deploy/blacklist-btusb.conf" /etc/modprobe.d/blacklist-btusb.conf
 
 # Tier 1: Hardened BlueZ config + systemd sandbox drop-in + scoped Polkit rule

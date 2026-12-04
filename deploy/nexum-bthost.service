@@ -1,18 +1,26 @@
 [Unit]
 Description=Zero-bluetooth.ko Pure-Rust Dual-Mode BR/EDR Audio + BLE HID Host (nexum-bthost)
 After=systemd-udev-settle.service
-Conflicts=bluetooth.service nexum-bt.service nexum-ble.service
+# No Conflicts=bluetooth.service: Conflicts= is bidirectional, so any D-Bus activation of
+# org.bluez would stop this unit. bluetoothd is stopped by the ExecStartPre= below instead, and
+# kept down by the ConditionPathExists=!/run/nexum-bthost drop-in (bluetooth-hardening.conf).
+Conflicts=nexum-bt.service nexum-ble.service
 
 [Service]
 Type=simple
 User=nexum-bt
 Group=nexum-bt
+# Privileged (`+`) pre-start: stop bluetoothd, then FAIL CLOSED unless a successful query shows it
+# inactive/failed (a not-installed unit reports inactive). `$$` is systemd's literal `$`.
+ExecStartPre=+/bin/sh -c '/usr/bin/systemctl --no-ask-password stop bluetooth.service >/dev/null 2>&1; s=$$(/usr/bin/systemctl show -p ActiveState --value bluetooth.service) || exit 1; case "$$s" in inactive|failed) exit 0;; *) echo "bluetooth.service still $$s" >&2; exit 1;; esac'
 ExecStart=/usr/local/bin/nexum-bthost --usb-port 3-10 --control-uid 1000
 Restart=on-failure
 RestartSec=2
 
 RuntimeDirectory=nexum-bthost
 RuntimeDirectoryMode=0755
+# Keep /run/nexum-bthost during the RestartSec window so the bluetooth.service Condition holds.
+RuntimeDirectoryPreserve=restart
 StateDirectory=nexum-bthost
 StateDirectoryMode=0700
 UMask=0077

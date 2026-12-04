@@ -151,7 +151,17 @@ pub struct SavedWifiProfile {
     /// Stable per-SSID locally-administered MAC (`xx:xx:xx:xx:xx:xx`) generated once when `randomize_mac=true`.
     #[serde(default)]
     pub random_mac: Option<String>,
+    /// `(bssid, channel, rsn_ie_raw)` of BSSes with which a full SAE / 4-way handshake (including
+    /// the M3 RSN IE match against the beacon) completed for this profile. Most-recent-first, at
+    /// most [`MAX_VERIFIED_BSS_PINS`]. Never recorded for Open networks or for SSIDs containing
+    /// U+FFFD (lossy-decoded SSIDs are not a unique identity). Pinned scan entries are protected
+    /// from quota eviction by spoofed beacons.
+    #[serde(default)]
+    pub verified_bss: Vec<([u8; 6], u8, Vec<u8>)>,
 }
+
+/// Maximum number of verified BSS pins kept per saved profile.
+pub const MAX_VERIFIED_BSS_PINS: usize = 8;
 
 impl fmt::Debug for SavedWifiProfile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -163,6 +173,7 @@ impl fmt::Debug for SavedWifiProfile {
             .field("min_security", &self.min_security)
             .field("randomize_mac", &self.randomize_mac)
             .field("random_mac", &self.random_mac)
+            .field("verified_bss", &self.verified_bss.len())
             .finish()
     }
 }

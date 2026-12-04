@@ -8,7 +8,7 @@
 use crate::config::{IfaceConfig, NetConfig, parse_ipv4_cidr};
 use crate::dhcp4::validate_lease_v4;
 use crate::ipc::{IfaceLeaseStatus, ValidatedLeaseV4, ValidatedLeaseV6};
-use crate::ipv6::validate_lease_v6;
+use crate::ipv6::{validate_lease_v6, validate_v6_dns_fields};
 use anyhow::{Context, Result, bail};
 use nexum_dnsd::control::DnsControlRequest;
 use futures::stream::TryStreamExt;
@@ -452,9 +452,11 @@ pub async fn apply_lease_v6(
             }
         }
     }
-    // Preserve existing IPv6 DNS/search-domains/portal/addresses when a secondary non-default
-    // router RA (e.g. Thread/Matter border router or rogue on-link node with router_lifetime==0)
-    // omits or tries to replace the active primary router's settings.
+    // The worker's lease DNS/search-domain/portal fields are authoritative: it tracks per-entry
+    // RDNSS/DNSSL lifetimes and expiries and always sends the composed state, so nothing is
+    // inherited from the previous lease here (an empty list or `None` portal means "none").
+    // A secondary non-default router RA (e.g. Thread/Matter border router or rogue on-link node
+    // with router_lifetime==0) contributes NO DNS/portal: keep the primary's values verbatim.
     if let Some(prev) = prev_lease {
         let is_secondary_non_default =
             lease.gateway.is_none() && prev_gw.is_some() && prev_gw != lease.router_src;
@@ -462,33 +464,9 @@ pub async fn apply_lease_v6(
         lease.router_lifetime_secs = effective_router_lifetime;
         if is_secondary_non_default {
             lease.router_src = prev.router_src;
-            // Keep primary router's DNS servers and search domains first; never allow a
-            // non-default RA to overwrite the primary router's RDNSS or captive portal URL!
-            let mut merged_dns = prev.dns_servers;
-            for s in lease.dns_servers {
-                if merged_dns.len() < 4 && !merged_dns.contains(&s) {
-                    merged_dns.push(s);
-                }
-            }
-            lease.dns_servers = merged_dns;
-            let mut merged_dom = prev.search_domains;
-            for d in lease.search_domains {
-                if merged_dom.len() < 4 && !merged_dom.contains(&d) {
-                    merged_dom.push(d);
-                }
-            }
-            lease.search_domains = merged_dom;
+            lease.dns_servers = prev.dns_servers;
+            lease.search_domains = prev.search_domains;
             lease.captive_portal_url = prev.captive_portal_url;
-        } else {
-            if lease.dns_servers.is_empty() {
-                lease.dns_servers = prev.dns_servers;
-            }
-            if lease.search_domains.is_empty() {
-                lease.search_domains = prev.search_domains;
-            }
-            if lease.captive_portal_url.is_none() {
-                lease.captive_portal_url = prev.captive_portal_url;
-            }
         }
         for prev_addr in prev.addresses {
             if state.installed_v6.iter().any(|(a, _)| *a == prev_addr.0)
@@ -510,6 +488,42 @@ pub async fn apply_lease_v6(
     Ok(())
 }
 
+/// Apply a worker `DnsV6` update (an RA RDNSS/DNSSL/portal entry expired or was withdrawn, or a
+/// DHCPv6 Info-Reply changed the DNS set) to the existing IPv6 lease: replaces ONLY its DNS
+/// servers, search domains and captive portal URL, never addresses or routes (re-applying a full
+/// lease would re-install addresses and renew their lifetimes). Ignored without an IPv6 lease.
+pub async fn apply_dns_v6(
+    state: &mut ManagedIfaceState,
+    dns_servers: Vec<Ipv6Addr>,
+    search_domains: Vec<String>,
+    captive_portal_url: Option<String>,
+    dnsd_sock: &Path,
+) -> Result<()> {
+    validate_v6_dns_fields(&dns_servers, &search_domains, captive_portal_url.as_deref())?;
+    let Some(lease) = state.ipv6_lease.as_mut() else {
+        debug!(iface = %state.cfg.name, "Ignored IPv6 DNS update without an active IPv6 lease");
+        return Ok(());
+    };
+    if lease.dns_servers == dns_servers
+        && lease.search_domains == search_domains
+        && lease.captive_portal_url == captive_portal_url
+    {
+        return Ok(());
+    }
+    lease.dns_servers = dns_servers;
+    lease.search_domains = search_domains;
+    lease.captive_portal_url = captive_portal_url;
+    info!(
+        iface = %state.cfg.name,
+        dns = lease.dns_servers.len(),
+        domains = lease.search_domains.len(),
+        portal = lease.captive_portal_url.is_some(),
+        "Updated IPv6 DNS/captive-portal state"
+    );
+    push_dns_update(state, dnsd_sock).await;
+    Ok(())
+}
+
 /// Flush addresses & routes on carrier drop or lease expiry (never touches link-local `fe80::`!).
 /// Drop only the DHCPv4 lease (addresses, v4 default route) after a NAK or expiry. IPv6/RA state
 /// is independent and must not be torn down by an IPv4 event (a spoofed DHCPNAK would otherwise
@@ -522,19 +536,6 @@ pub async fn flush_interface_v4_lease(
     flush_iface_ipv4(handle, state.ifindex, None).await;
     flush_iface_default_routes_v4(handle, state.ifindex).await;
     state.ipv4_lease = None;
-    push_dns_update(state, dnsd_sock).await;
-}
-
-pub async fn flush_interface_v6_lease(
-    handle: &Handle,
-    state: &mut ManagedIfaceState,
-    dnsd_sock: &Path,
-) {
-    flush_iface_global_ipv6(handle, state.ifindex).await;
-    flush_iface_default_routes_v6(handle, state.ifindex).await;
-    state.ipv6_lease = None;
-    state.ipv6_gw_expires = None;
-    state.installed_v6.clear();
     push_dns_update(state, dnsd_sock).await;
 }
 

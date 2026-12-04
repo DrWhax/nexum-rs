@@ -12,9 +12,9 @@ use nexum_netd::ipc::{
 };
 use nexum_netd::ipv6::{open_dhcpv6_udp_socket, open_icmpv6_ra_socket};
 use nexum_netd::netlink::{
-    ManagedIfaceState, apply_lease_v4, apply_lease_v6, apply_static_profile,
+    ManagedIfaceState, apply_dns_v6, apply_lease_v4, apply_lease_v6, apply_static_profile,
     disable_kernel_accept_ra, discover_managed_links, flush_iface_default_routes_v6,
-    flush_interface_leases, flush_interface_v4_lease, flush_interface_v6_lease,
+    flush_interface_leases, flush_interface_v4_lease,
 };
 use futures::stream::StreamExt;
 use rtnetlink::constants::RTMGRP_LINK;
@@ -597,12 +597,21 @@ async fn run_supervisor(args: Args) -> Result<()> {
                             warn!(iface = %st.cfg.name, err = %e, "Rejected/failed applying IPv6 lease");
                         }
                     }
-                    WorkerToSup::LeaseV6Expired { iface } => {
+                    WorkerToSup::DnsV6 { iface, dns_servers, search_domains, captive_portal_url } => {
                         let mut map = states.lock().await;
                         if let Some(st) = map.get_mut(&iface)
+                            && st.carrier_up
                             && st.ipv6_permitted()
+                            && let Err(e) = apply_dns_v6(
+                                st,
+                                dns_servers,
+                                search_domains,
+                                captive_portal_url,
+                                &cfg.dnsd_socket,
+                            )
+                            .await
                         {
-                            flush_interface_v6_lease(&nl_handle, st, &cfg.dnsd_socket).await;
+                            warn!(iface = %st.cfg.name, err = %e, "Rejected/failed applying IPv6 DNS update");
                         }
                     }
                 }

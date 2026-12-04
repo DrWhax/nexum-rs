@@ -3,8 +3,8 @@ use clap::Parser;
 use nexum_sandbox::{LandlockAccess, SeccompProfile, apply_landlock, apply_seccomp};
 use nexum_wifi::control::{
     DEFAULT_WIFI_CONTROL_SOCKET, DEFAULT_WIFI_PROFILES_FILE, DEFAULT_WIFI_STATUS_FILE,
-    SavedWifiProfile, WifiApInfo, WifiControlRequest, WifiControlResponse, WifiDaemonStatus,
-    WifiProfileStore, write_status_file,
+    MAX_VERIFIED_BSS_PINS, SavedWifiProfile, WifiApInfo, WifiControlRequest, WifiControlResponse,
+    WifiDaemonStatus, WifiProfileStore, write_status_file,
 };
 use nexum_wifi::csr::{
     CSR_INT_COALESCING, MSIX_FH_INT_CAUSES_Q0, MSIX_HW_INT_CAUSES_REG_ALIVE,
@@ -20,7 +20,7 @@ use nexum_wifi::ieee80211::{
 };
 use nexum_wifi::mvm::{
     BA_NOTIF, DATA_PATH_GROUP, LEGACY_GROUP, MISSED_BEACONS_NOTIFICATION, MvmClient, NvmInfo,
-    TLC_MNG_UPDATE_NOTIF,
+    ScanEntryKey, TLC_MNG_UPDATE_NOTIF,
 };
 use nexum_wifi::ring::{
     DEFAULT_RX_RING_SIZE, Gen2DmaState, MVM_ALIVE, REPLY_RX_MPDU_CMD, parse_alive_payload,
@@ -319,6 +319,125 @@ fn select_target_ap<'a>(
     min_security: Option<&str>,
 ) -> Result<&'a ScannedAp> {
     select_target_aps(aps, ssid, band, has_passphrase, min_security).map(|v| v[0])
+}
+
+/// Maximum connection attempts per scan cycle.
+const MAX_CANDIDATES_PER_CYCLE: usize = 4;
+/// Maximum connection attempts per BSSID per scan cycle.
+const MAX_CANDIDATES_PER_BSSID: usize = 2;
+/// Slots (after the best candidate) reserved for handshake-verified ("pinned") BSSes.
+const MAX_PINNED_RESERVED_CANDIDATES: usize = 2;
+/// Pinned BSSes at or below this RSSI get no reserved slot: mesh roaming triggers at <= -76 dBm,
+/// so retrying a weak pinned AP first would cause a roam loop.
+const PINNED_RESERVE_MIN_RSSI_DBM: i8 = -76;
+
+/// Build the per-cycle connection candidate list from `ordered` (the output of
+/// `select_target_aps`, already policy/SAE filtered and sorted). Deduplicates by
+/// `(bssid, channel, rsn_ie_raw)`, allows at most [`MAX_CANDIDATES_PER_BSSID`] per BSSID and
+/// [`MAX_CANDIDATES_PER_CYCLE`] in total. After the best candidate, up to
+/// [`MAX_PINNED_RESERVED_CANDIDATES`] slots go to not-yet-selected pinned BSSes stronger than
+/// [`PINNED_RESERVE_MIN_RSSI_DBM`], so rogue beacons cannot crowd the real AP out of the cycle.
+/// The remaining slots are filled in `ordered` order. Only entries from `ordered` are used, so
+/// pins never bypass the policy / SAE-only filter.
+fn build_connect_candidates<'a>(
+    ordered: &[&'a ScannedAp],
+    is_pinned: impl Fn(&ScannedAp) -> bool,
+) -> Vec<&'a ScannedAp> {
+    fn try_push<'a>(
+        ap: &'a ScannedAp,
+        candidates: &mut Vec<&'a ScannedAp>,
+        seen_keys: &mut Vec<([u8; 6], u8, &'a [u8])>,
+        bssid_counts: &mut std::collections::BTreeMap<[u8; 6], usize>,
+    ) -> bool {
+        if candidates.len() >= MAX_CANDIDATES_PER_CYCLE {
+            return false;
+        }
+        let key = (ap.bssid, ap.channel, ap.rsn_ie_raw.as_slice());
+        if seen_keys.contains(&key) {
+            return false;
+        }
+        let cnt = bssid_counts.entry(ap.bssid).or_insert(0);
+        if *cnt >= MAX_CANDIDATES_PER_BSSID {
+            return false;
+        }
+        *cnt += 1;
+        seen_keys.push(key);
+        candidates.push(ap);
+        true
+    }
+
+    let mut seen_keys: Vec<([u8; 6], u8, &'a [u8])> = Vec::new();
+    let mut bssid_counts: std::collections::BTreeMap<[u8; 6], usize> =
+        std::collections::BTreeMap::new();
+    let mut candidates: Vec<&'a ScannedAp> = Vec::new();
+
+    // 1. Best candidate in normal order.
+    if let Some(&first) = ordered.first() {
+        try_push(first, &mut candidates, &mut seen_keys, &mut bssid_counts);
+    }
+    // 2. Reserved slots for strong-enough pinned BSSes not yet selected.
+    let mut reserved = 0usize;
+    for &ap in ordered {
+        if reserved >= MAX_PINNED_RESERVED_CANDIDATES
+            || candidates.len() >= MAX_CANDIDATES_PER_CYCLE
+        {
+            break;
+        }
+        if is_pinned(ap)
+            && ap.rssi_dbm > PINNED_RESERVE_MIN_RSSI_DBM
+            && try_push(ap, &mut candidates, &mut seen_keys, &mut bssid_counts)
+        {
+            reserved += 1;
+        }
+    }
+    // 3. Fill the rest in normal order.
+    for &ap in ordered {
+        if candidates.len() >= MAX_CANDIDATES_PER_CYCLE {
+            break;
+        }
+        try_push(ap, &mut candidates, &mut seen_keys, &mut bssid_counts);
+    }
+    candidates
+}
+
+/// Full scan keys `(bssid, ssid, channel, rsn_ie_raw)` of every handshake-verified BSS across
+/// all saved profiles. The SSID (the profile key) is part of the key, so a pinned tuple replayed
+/// under another SSID is not pinned.
+fn pinned_scan_keys(profiles: &WifiProfileStore) -> Vec<ScanEntryKey> {
+    let mut keys = Vec::new();
+    for (ssid, p) in &profiles.profiles {
+        if ssid.contains('\u{FFFD}') {
+            continue;
+        }
+        for (bssid, channel, rsn) in &p.verified_bss {
+            keys.push((*bssid, ssid.clone(), *channel, rsn.clone()));
+        }
+    }
+    keys
+}
+
+/// Return `old` with `ap`'s `(bssid, channel, rsn_ie_raw)` moved/inserted at the front when the
+/// connection was keyed (`verified_pin` non-empty, i.e. SAE / 4-way handshake completed with the
+/// M3 RSN IE checked against the beacon), truncated to [`MAX_VERIFIED_BSS_PINS`]. Open
+/// connections and SSIDs containing U+FFFD (lossy-decoded, not a unique identity) are never pinned.
+fn record_verified_bss(
+    old: &[([u8; 6], u8, Vec<u8>)],
+    verified_pin: &str,
+    ssid: &str,
+    ap: &ScannedAp,
+) -> Vec<([u8; 6], u8, Vec<u8>)> {
+    let mut v = old.to_vec();
+    if !verified_pin.is_empty()
+        && !ap.rsn_ie_raw.is_empty()
+        && !ssid.contains('\u{FFFD}')
+        && !ap.ssid.contains('\u{FFFD}')
+    {
+        let entry = (ap.bssid, ap.channel, ap.rsn_ie_raw.clone());
+        v.retain(|e| *e != entry);
+        v.insert(0, entry);
+    }
+    v.truncate(MAX_VERIFIED_BSS_PINS);
+    v
 }
 
 /// Boot AX201 firmware via VFIO Gen2 Context Info and run unified init -> `MvmClient` + `NvmInfo`.
@@ -2440,7 +2559,13 @@ fn run_daemon(
             {
                 priority_ssids.push(target.ssid.clone());
             }
-            let aps = mvm.scan_wifi_prioritized(&nvm, Duration::from_secs(10), &priority_ssids)?;
+            let pinned = pinned_scan_keys(&profiles);
+            let aps = mvm.scan_wifi_prioritized(
+                &nvm,
+                Duration::from_secs(10),
+                &priority_ssids,
+                &pinned,
+            )?;
             if SHUTDOWN.load(Ordering::Relaxed) {
                 return Ok(None);
             }
@@ -2496,28 +2621,13 @@ fn run_daemon(
                 // Deduplicate by (bssid, channel, rsn_ie_raw) with at most 2 entries per BSSID and
                 // cap attempts per cycle (max 4). Never deduplicate strictly by BSSID alone: 1 spoofed
                 // beacon claiming WPA3-SAE on a fake channel/RSN IE would otherwise shadow the real AP!
-                const MAX_CANDIDATES_PER_CYCLE: usize = 4;
-                const MAX_CANDIDATES_PER_BSSID: usize = 2;
-                let mut seen_keys: Vec<([u8; 6], u8, &[u8])> = Vec::new();
-                let mut bssid_counts: std::collections::BTreeMap<[u8; 6], usize> =
-                    std::collections::BTreeMap::new();
-                let mut candidates: Vec<&ScannedAp> = Vec::new();
-                for ap in raw_candidates {
-                    let key = (ap.bssid, ap.channel, ap.rsn_ie_raw.as_slice());
-                    if seen_keys.contains(&key) {
-                        continue;
-                    }
-                    let cnt = bssid_counts.entry(ap.bssid).or_insert(0);
-                    if *cnt >= MAX_CANDIDATES_PER_BSSID {
-                        continue;
-                    }
-                    *cnt += 1;
-                    seen_keys.push(key);
-                    candidates.push(ap);
-                    if candidates.len() >= MAX_CANDIDATES_PER_CYCLE {
-                        break;
-                    }
-                }
+                // Pinned (handshake-verified) BSSes that passed the SAE-only filter above get up to 2
+                // reserved slots after the best candidate so rogue SAE beacons cannot crowd them out.
+                let candidates = build_connect_candidates(&raw_candidates, |a: &ScannedAp| {
+                    pinned.iter().any(|k| {
+                        k.0 == a.bssid && k.2 == a.channel && k.1 == a.ssid && k.3 == a.rsn_ie_raw
+                    })
+                });
                 let mut last_err = None;
                 for (cand_idx, ap) in candidates.iter().enumerate() {
                     if cand_idx > 0 {
@@ -2544,11 +2654,20 @@ fn run_daemon(
                             (Some("wpa2"), _) | (_, "wpa2") => Some("wpa2".to_string()),
                             _ => None,
                         };
+                        // Carry over verified BSS pins (the profile is rebuilt from scratch below)
+                        // and MRU-insert this BSS if the connection was keyed.
+                        let old_verified_bss: Vec<([u8; 6], u8, Vec<u8>)> = profiles
+                            .profiles
+                            .get(ssid)
+                            .map(|p| p.verified_bss.clone())
+                            .unwrap_or_default();
+                        let verified_bss =
+                            record_verified_bss(&old_verified_bss, verified_pin, ssid, ap);
                         let should_save = target.persist_on_connect
                             || profiles
                                 .profiles
                                 .get(ssid)
-                                .map(|p| p.min_security != new_pin)
+                                .map(|p| p.min_security != new_pin || p.verified_bss != verified_bss)
                                 .unwrap_or(false);
                         if should_save {
                             profiles.last_ssid = Some(ssid.clone());
@@ -2566,6 +2685,7 @@ fn run_daemon(
                                     } else {
                                         None
                                     },
+                                    verified_bss,
                                 },
                             );
                             if let Err(e) = profiles.save(&args.profiles_file) {
@@ -2988,6 +3108,110 @@ mod tests {
         // A WPA2-only network (no SAE BSS seen) still works.
         let wpa2_only = [aps[1].clone()];
         assert_eq!(select_target_aps(&wpa2_only, "CorpNet", "auto", true, None).unwrap().len(), 1);
+    }
+
+    fn count_bssid(cands: &[&ScannedAp], bssid: [u8; 6]) -> usize {
+        cands.iter().filter(|a| a.bssid == bssid).count()
+    }
+
+    #[test]
+    fn pinned_real_ap_gets_reserved_slot_against_rogue_sae_flood() {
+        // 4 strong rogue SAE BSSIDs + the pinned real SAE AP: the real AP must still be tried.
+        let mut aps: Vec<ScannedAp> = (0..4u8)
+            .map(|i| mock_ap("HomeNet", 0x20 + i, 36, -30, WifiSecurity::Wpa3Sae))
+            .collect();
+        let real = mock_ap("HomeNet", 0x10, 36, -60, WifiSecurity::Wpa3Sae);
+        let real_bssid = real.bssid;
+        aps.push(real);
+        let ordered = select_target_aps(&aps, "HomeNet", "auto", true, None).unwrap();
+        // Without pins the real AP is crowded out (documents the attack).
+        let unpinned = build_connect_candidates(&ordered, |_: &ScannedAp| false);
+        assert_eq!(unpinned.len(), MAX_CANDIDATES_PER_CYCLE);
+        assert!(!unpinned.iter().any(|a| a.bssid == real_bssid));
+        let cands = build_connect_candidates(&ordered, |a: &ScannedAp| a.bssid == real_bssid);
+        assert!(cands.len() <= MAX_CANDIDATES_PER_CYCLE);
+        assert!(cands.iter().any(|a| a.bssid == real_bssid), "pinned real AP crowded out");
+        // Best normal candidate stays first (no "pinned first" roam loop).
+        assert_eq!(cands[0].bssid, ordered[0].bssid);
+
+        // Pins never bypass the SAE-only filter: a pinned WPA2 BSS is not a candidate when an
+        // SAE-capable BSS exists for the SSID.
+        let wpa2_pinned = mock_ap("HomeNet", 0x11, 36, -40, WifiSecurity::Wpa2Psk);
+        let wpa2_bssid = wpa2_pinned.bssid;
+        let mixed = [mock_ap("HomeNet", 0x30, 36, -30, WifiSecurity::Wpa3Sae), wpa2_pinned];
+        let ordered = select_target_aps(&mixed, "HomeNet", "auto", true, None).unwrap();
+        let cands = build_connect_candidates(&ordered, |a: &ScannedAp| a.bssid == wpa2_bssid);
+        assert!(cands.iter().all(|a| a.security != WifiSecurity::Wpa2Psk));
+    }
+
+    #[test]
+    fn candidate_per_bssid_cap_holds_for_pinned_entries() {
+        let rogue_x = mock_ap("HomeNet", 0x10, 1, -20, WifiSecurity::Wpa3Sae);
+        let x = rogue_x.bssid;
+        let pinned_x36 = mock_ap("HomeNet", 0x10, 36, -50, WifiSecurity::Wpa3Sae);
+        let pinned_x40 = mock_ap("HomeNet", 0x10, 40, -55, WifiSecurity::Wpa3Sae);
+        let pinned_x44 = mock_ap("HomeNet", 0x10, 44, -58, WifiSecurity::Wpa3Sae);
+        let other_y = mock_ap("HomeNet", 0x40, 36, -70, WifiSecurity::Wpa3Sae);
+        let y = other_y.bssid;
+        let ordered: Vec<&ScannedAp> =
+            vec![&rogue_x, &pinned_x36, &pinned_x40, &pinned_x44, &other_y];
+        let cands = build_connect_candidates(&ordered, |a: &ScannedAp| {
+            a.bssid == x && a.channel != 1
+        });
+        assert!(cands.len() <= MAX_CANDIDATES_PER_CYCLE);
+        assert_eq!(count_bssid(&cands, x), MAX_CANDIDATES_PER_BSSID);
+        assert_eq!(count_bssid(&cands, y), 1);
+        assert_eq!(cands.len(), 3);
+
+        // All pinned, same BSSID: still capped at 2 per BSSID.
+        let ordered: Vec<&ScannedAp> = vec![&pinned_x36, &pinned_x40, &pinned_x44];
+        let cands = build_connect_candidates(&ordered, |_: &ScannedAp| true);
+        assert_eq!(cands.len(), MAX_CANDIDATES_PER_BSSID);
+
+        // Duplicate (bssid, channel, rsn) entries are never selected twice.
+        let ordered: Vec<&ScannedAp> = vec![&pinned_x36, &pinned_x36, &other_y];
+        let cands = build_connect_candidates(&ordered, |_: &ScannedAp| true);
+        assert_eq!(cands.len(), 2);
+    }
+
+    #[test]
+    fn weak_pinned_ap_gets_no_reserved_slot() {
+        let rogues: Vec<ScannedAp> = (0..4u8)
+            .map(|i| mock_ap("HomeNet", 0x20 + i, 36, -30, WifiSecurity::Wpa3Sae))
+            .collect();
+        let weak = mock_ap("HomeNet", 0x10, 36, -80, WifiSecurity::Wpa3Sae);
+        let weak_bssid = weak.bssid;
+        let mut ordered: Vec<&ScannedAp> = rogues.iter().collect();
+        ordered.push(&weak);
+        let cands = build_connect_candidates(&ordered, |a: &ScannedAp| a.bssid == weak_bssid);
+        assert_eq!(cands.len(), MAX_CANDIDATES_PER_CYCLE);
+        assert!(!cands.iter().any(|a| a.bssid == weak_bssid));
+        // At exactly the roam threshold (-76 dBm) there is no reservation either.
+        let edge = mock_ap("HomeNet", 0x10, 36, -76, WifiSecurity::Wpa3Sae);
+        let mut ordered: Vec<&ScannedAp> = rogues.iter().collect();
+        ordered.push(&edge);
+        let cands = build_connect_candidates(&ordered, |a: &ScannedAp| a.bssid == weak_bssid);
+        assert!(!cands.iter().any(|a| a.bssid == weak_bssid));
+    }
+
+    #[test]
+    fn verified_bss_pins_are_mru_capped_and_never_for_open_or_lossy_ssids() {
+        let mut ap = mock_ap("HomeNet", 0x10, 36, -50, WifiSecurity::Wpa3Sae);
+        ap.rsn_ie_raw = vec![0x30, 0x02, 0x01, 0x00];
+        // Open / unkeyed connection: no pin.
+        assert!(record_verified_bss(&[], "", "HomeNet", &ap).is_empty());
+        // Lossy-decoded SSID: no pin.
+        let mut lossy = ap.clone();
+        lossy.ssid = "Home\u{FFFD}".into();
+        assert!(record_verified_bss(&[], "wpa3", "Home\u{FFFD}", &lossy).is_empty());
+        // Keyed: MRU insert, dedup, cap.
+        let old: Vec<([u8; 6], u8, Vec<u8>)> =
+            (0..8u8).map(|i| ([0xaa, 0, 0, 0, 0, i], 1, vec![0x30, 0x00])).collect();
+        let v = record_verified_bss(&old, "wpa3", "HomeNet", &ap);
+        assert_eq!(v.len(), MAX_VERIFIED_BSS_PINS);
+        assert_eq!(v[0], (ap.bssid, ap.channel, ap.rsn_ie_raw.clone()));
+        let v2 = record_verified_bss(&v, "wpa3", "HomeNet", &ap);
+        assert_eq!(v2, v, "re-connecting to the MRU BSS must not change the pin list");
     }
 
     #[test]

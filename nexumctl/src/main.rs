@@ -75,6 +75,10 @@ enum TopCmd {
         /// Show detected hardware and files that would be generated without writing anything
         #[arg(long)]
         dry_run: bool,
+        /// Desktop account granted Polkit access and control-socket UID (must exist; never root).
+        /// Default: SUDO_USER, then USER, then the invoking non-root account.
+        #[arg(long, value_name = "NAME")]
+        desktop_user: Option<String>,
     },
     /// Manage pure-Rust VFIO Wi-Fi (`nexum-wifi`)
     Wifi {
@@ -294,33 +298,75 @@ fn unit_is_active(unit: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Parse `systemctl show -p LoadState -p ActiveState` output (`Key=Value` lines, any order).
+fn parse_unit_state(unit: &str, out: &str) -> Result<(String, String)> {
+    let (mut load, mut active) = (None, None);
+    for line in out.lines() {
+        match line.split_once('=') {
+            Some(("LoadState", v)) => load = Some(v.trim().to_owned()),
+            Some(("ActiveState", v)) => active = Some(v.trim().to_owned()),
+            _ => {}
+        }
+    }
+    let load = load.with_context(|| format!("systemctl show {unit}: no LoadState"))?;
+    let active = active.with_context(|| format!("systemctl show {unit}: no ActiveState"))?;
+    Ok((load, active))
+}
+
+/// Fallible `(LoadState, ActiveState)` query. Any failure is an error, never "inactive".
+fn unit_state(unit: &str) -> Result<(String, String)> {
+    let o = Command::new("/usr/bin/systemctl")
+        .env("LC_ALL", "C")
+        .args(["show", "-p", "LoadState", "-p", "ActiveState", unit])
+        .output()
+        .with_context(|| format!("Failed executing /usr/bin/systemctl show {unit}"))?;
+    if !o.status.success() {
+        bail!("systemctl show {unit} failed ({})", o.status);
+    }
+    parse_unit_state(unit, &String::from_utf8_lossy(&o.stdout))
+}
+
+/// Stop a unit unless it is both inactive and not installed (`systemctl stop` exits 5 for
+/// not-loaded units). Units in activating/auto-restart/deactivating are stopped too.
+fn unit_must_stop((load, active): &(String, String)) -> bool {
+    active != "inactive" || load == "loaded" || load == "masked"
+}
+
+fn unit_stopped_ok((_, active): &(String, String)) -> bool {
+    active == "inactive" || active == "failed"
+}
+
 /// Stop every Bluetooth stack except `keep`, then start `keep`. Fails closed if any unit to be
-/// stopped cannot be stopped or remains active.
+/// stopped cannot be stopped, remains in any state other than inactive/failed, or its state
+/// cannot be queried.
 fn switch_bt_stack(keep: &[&str]) -> Result<()> {
     let to_stop: Vec<&str> = BT_STACK_UNITS
         .iter()
         .copied()
         .filter(|u| !keep.contains(u))
         .collect();
-    let active_stop: Vec<&str> = to_stop
-        .iter()
-        .copied()
-        .filter(|u| unit_is_active(u))
-        .collect();
-    if !active_stop.is_empty() {
+    let mut must_stop: Vec<&str> = Vec::new();
+    for &u in &to_stop {
+        if unit_must_stop(&unit_state(u)?) {
+            must_stop.push(u);
+        }
+    }
+    if !must_stop.is_empty() {
         let mut args = vec!["stop"];
-        args.extend_from_slice(&active_stop);
+        args.extend_from_slice(&must_stop);
         run_systemctl_interactive(&args)?;
     }
-    let still_active: Vec<&str> = to_stop
-        .iter()
-        .copied()
-        .filter(|u| unit_is_active(u))
-        .collect();
-    if !still_active.is_empty() {
+    let mut still_running: Vec<String> = Vec::new();
+    for &u in &to_stop {
+        let st = unit_state(u)?;
+        if !unit_stopped_ok(&st) {
+            still_running.push(format!("{u} ({})", sanitize_display(&st.1, 24)));
+        }
+    }
+    if !still_running.is_empty() {
         bail!(
             "Failed stopping Bluetooth service(s): {}",
-            still_active.join(", ")
+            still_running.join(", ")
         );
     }
     if !keep.is_empty() {
@@ -655,8 +701,9 @@ fn main() -> Result<()> {
             output_dir,
             yes,
             dry_run,
+            desktop_user,
         } => {
-            init::run_init_wizard(&output_dir, yes, dry_run)?;
+            init::run_init_wizard(&output_dir, yes, dry_run, desktop_user.as_deref())?;
         }
         TopCmd::Eth { cmd } => match cmd {
             EthCmd::Status => {
@@ -1065,4 +1112,28 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unit_state_parsing_and_stop_rules() {
+        let st = parse_unit_state("x", "ActiveState=activating\nLoadState=loaded\n").unwrap();
+        assert_eq!(st, ("loaded".to_string(), "activating".to_string()));
+        assert!(unit_must_stop(&st));
+        assert!(!unit_stopped_ok(&st));
+        assert!(parse_unit_state("x", "LoadState=loaded\n").is_err());
+        assert!(parse_unit_state("x", "").is_err());
+
+        let absent = ("not-found".to_string(), "inactive".to_string());
+        assert!(!unit_must_stop(&absent));
+        assert!(unit_stopped_ok(&absent));
+        assert!(unit_must_stop(&("loaded".to_string(), "inactive".to_string())));
+        assert!(unit_must_stop(&("masked".to_string(), "inactive".to_string())));
+        assert!(unit_must_stop(&("not-found".to_string(), "deactivating".to_string())));
+        assert!(unit_stopped_ok(&("loaded".to_string(), "failed".to_string())));
+        assert!(!unit_stopped_ok(&("loaded".to_string(), "deactivating".to_string())));
+    }
 }

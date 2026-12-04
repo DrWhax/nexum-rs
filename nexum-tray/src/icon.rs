@@ -14,6 +14,8 @@ pub enum TrayBadge {
     BtHost,
     /// No Rust Bluetooth daemon currently running
     Offline,
+    /// Bluetooth stack state unknown or transitioning (query failed / activating / deactivating)
+    Unknown,
 }
 
 pub fn render_tray_icon(badge: TrayBadge) -> Icon {
@@ -26,6 +28,7 @@ pub fn render_tray_icon(badge: TrayBadge) -> Icon {
         TrayBadge::KernelFreeBle => (56u8, 189u8, 248u8), // Sky cyan
         TrayBadge::BtHost => (167u8, 139u8, 250u8),       // Violet
         TrayBadge::Offline => (148u8, 163u8, 184u8),      // Slate gray
+        TrayBadge::Unknown => (250u8, 204u8, 21u8),       // Yellow
     };
 
     let mut data = vec![0u8; (W * H * 4) as usize];

@@ -322,20 +322,25 @@ fn check_daemons_and_sandboxes(checks: &mut Vec<CheckItem>) {
     // 4. nexum-bthost (Dual-Mode) / nexum-bt (Full Mode) / nexum-ble (Travel Mode)
     if let Ok(bh) = bthost_call(&BtHostRequest::Status) {
         let cap_info = check_service_zero_cap("nexum-bthost.service");
+        let sandbox_base = bh.landlock_abi > 0 && bh.seccomp_active;
         let (status, cap_desc) = match &cap_info {
-            Some((_, true, d)) => (CheckStatus::Pass, d.clone()),
+            Some((_, true, d)) if sandbox_base => (CheckStatus::Pass, d.clone()),
+            Some((_, true, d)) => (CheckStatus::Fail, d.clone()),
             Some((_, false, d)) => (CheckStatus::Fail, d.clone()),
-            None => (CheckStatus::Warn, "sandbox=unverified".to_string()),
+            None if sandbox_base => (CheckStatus::Warn, "sandbox=unverified".to_string()),
+            None => (CheckStatus::Fail, "sandbox=unverified".to_string()),
         };
         checks.push(CheckItem {
             category: "daemon",
             name: "nexum-bthost".into(),
             status,
             detail: format!(
-                "Dual-Mode (port {}, {} paired, {} BLE, {cap_desc})",
+                "Dual-Mode (port {}, {} paired, {} BLE, {cap_desc}, Landlock v{}, Seccomp={})",
                 sanitize_display(&bh.usb_port, 16),
                 bh.paired_devices.len(),
-                bh.ble_devices.len()
+                bh.ble_devices.len(),
+                bh.landlock_abi,
+                if bh.seccomp_active { "ON" } else { "OFF" }
             ),
         });
     } else if let Ok(b) = bt_call(&ControlRequest::Status) {

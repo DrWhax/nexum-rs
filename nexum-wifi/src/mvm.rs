@@ -986,17 +986,20 @@ impl<'a> MvmClient<'a> {
     /// Configure UMAC scanner (`SCAN_CFG_CMD` API v5) and run a passive 2.4 + 5 GHz Wi-Fi scan,
     /// returning all discovered access points sorted by signal strength (strongest first).
     pub fn scan_wifi(&mut self, nvm: &NvmInfo, timeout: Duration) -> Result<Vec<ScannedAp>> {
-        self.scan_wifi_prioritized(nvm, timeout, &[])
+        self.scan_wifi_prioritized(nvm, timeout, &[], &[])
     }
 
     /// Passive 2.4 + 5 GHz Wi-Fi scan that prioritizes `priority_ssids` (saved / target SSIDs)
     /// against scan-table exhaustion and keys entries by `(bssid, ssid, channel, rsn_ie_raw)` so
     /// spoofed Channel-1 beacons can neither shadow a real AP nor bypass SAE downgrade locking.
+    /// `pinned` holds full scan keys of previously handshake-verified BSSes; such entries are
+    /// never evicted by quota pressure.
     pub fn scan_wifi_prioritized(
         &mut self,
         nvm: &NvmInfo,
         timeout: Duration,
         priority_ssids: &[String],
+        pinned: &[ScanEntryKey],
     ) -> Result<Vec<ScannedAp>> {
         let tx_chains = if nvm.tx_chains != 0 { nvm.tx_chains } else { 0x3 };
         let rx_chains = if nvm.rx_chains != 0 { nvm.rx_chains } else { 0x3 };
@@ -1134,7 +1137,7 @@ impl<'a> MvmClient<'a> {
                 if pkt.group_id == LEGACY_GROUP && pkt.cmd_id == REPLY_RX_MPDU_CMD {
                     raw_mpdus += 1;
                     if let Some(ap) = parse_rx_mpdu_scan_frame(&pkt.payload) {
-                        insert_scan_ap(&mut aps, ap, priority_ssids);
+                        insert_scan_ap(&mut aps, ap, priority_ssids, pinned);
                     }
                 } else if pkt.cmd_id == SCAN_COMPLETE_UMAC
                     || pkt.cmd_id == SCAN_ITERATION_COMPLETE_UMAC
@@ -1788,30 +1791,32 @@ impl<'a> MvmClient<'a> {
     }
 }
 
-type ScanEntryKey = ([u8; 6], String, u8, Vec<u8>);
+/// Scan-table key `(bssid, ssid, channel, rsn_ie_raw)`. Also used as the identity of a
+/// handshake-verified ("pinned") BSS so a pinned tuple replayed under another SSID is not pinned.
+pub type ScanEntryKey = ([u8; 6], String, u8, Vec<u8>);
 
 const MAX_SCAN_ENTRIES: usize = 256;
 const MAX_SCAN_ENTRIES_PER_BSSID: usize = 4;
 const MAX_SCAN_ENTRIES_PER_CHANNEL: usize = 48;
 
-/// Insert a discovered AP into the scan table keyed by `(bssid, ssid, channel, rsn_ie_raw)`.
-/// Enforces per-BSSID and per-channel quotas and evicts weakest-RSSI non-priority entries when
-/// full so spoofed Channel-1 floods cannot poison a real AP's SSID/channel or crowd out 5 GHz APs.
-pub(crate) fn scan_security_rank(sec: &crate::ieee80211::WifiSecurity) -> u8 {
+/// Single security bit kept in the scan ranking: SAE-capable (WPA3-SAE or WPA2/WPA3 transition).
+/// It stops strong WPA2-claiming spoofs from evicting an unpinned real SAE AP (which would let
+/// the client fall back to a WPA2 4-way handshake with the attacker).
+fn sae_capable(sec: &crate::ieee80211::WifiSecurity) -> bool {
     use crate::ieee80211::WifiSecurity;
-    match sec {
-        WifiSecurity::Wpa3Sae => 4,
-        WifiSecurity::Wpa2Wpa3Transition => 3,
-        WifiSecurity::Wpa2Psk => 2,
-        WifiSecurity::Wpa2Enterprise => 1,
-        WifiSecurity::Wpa | WifiSecurity::Wep | WifiSecurity::Open => 0,
-    }
+    matches!(sec, WifiSecurity::Wpa3Sae | WifiSecurity::Wpa2Wpa3Transition)
 }
 
+/// Insert a discovered AP into the scan table keyed by `(bssid, ssid, channel, rsn_ie_raw)`.
+/// Enforces per-(BSSID, channel), per-channel and global quotas, evicting the lowest-ranked
+/// entry by `(priority SSID, pinned, SAE-capable, RSSI)`. Pinned (handshake-verified) entries are
+/// never evicted, and spoofed copies of a BSSID on one channel never count against (or evict)
+/// that BSSID's entries on another channel.
 fn insert_scan_ap(
     aps: &mut BTreeMap<ScanEntryKey, ScannedAp>,
     ap: ScannedAp,
     priority_ssids: &[String],
+    pinned: &[ScanEntryKey],
 ) {
     let key: ScanEntryKey = (ap.bssid, ap.ssid.clone(), ap.channel, ap.rsn_ie_raw.clone());
     if let Some(existing) = aps.get_mut(&key) {
@@ -1827,25 +1832,31 @@ fn insert_scan_ap(
     }
 
     let is_priority = !ap.ssid.is_empty() && priority_ssids.iter().any(|s| s == &ap.ssid);
-    let in_rank = (is_priority, scan_security_rank(&ap.security), ap.rssi_dbm);
-    let entry_rank = |v: &ScannedAp| {
+    let in_rank = (is_priority, pinned.contains(&key), sae_capable(&ap.security), ap.rssi_dbm);
+    let entry_rank = |k: &ScanEntryKey, v: &ScannedAp| {
         let v_prio = !v.ssid.is_empty() && priority_ssids.iter().any(|s| s == &v.ssid);
-        (v_prio, scan_security_rank(&v.security), v.rssi_dbm)
+        (v_prio, pinned.contains(k), sae_capable(&v.security), v.rssi_dbm)
     };
+    // An entry may be evicted only if it is not pinned and ranks strictly below `ap`.
+    let evictable =
+        |k: &ScanEntryKey, v: &ScannedAp| !pinned.contains(k) && in_rank > entry_rank(k, v);
 
     // Determine all required evictions BEFORE mutating `aps` so a failed per-channel or global
     // quota check never evicts a per-BSSID entry without inserting `ap`.
-    let mut victims = Vec::new();
+    let mut victims: Vec<ScanEntryKey> = Vec::new();
 
-    // Per-BSSID quota: prevent 1 spoofed BSSID with 256 random RSN IEs from filling the table,
-    // while ALWAYS allowing higher-priority or higher-security (WPA3-SAE/Transition) beacons to
-    // evict weaker entries (e.g. 4 spoofed Ch1 WPA2-PSK beacons cannot block a 5GHz WPA3-SAE AP).
-    let bssid_count = aps.keys().filter(|k| k.0 == ap.bssid).count();
+    // Per-(BSSID, channel) quota: prevent 1 spoofed BSSID with 256 random RSN IEs from filling
+    // the table. Counted per channel so spoofs of a real BSSID on Ch 1 (scanned before 5 GHz)
+    // can neither fill the real AP's quota nor evict its entry on another channel.
+    let bssid_count = aps
+        .keys()
+        .filter(|k| k.0 == ap.bssid && k.2 == ap.channel)
+        .count();
     if bssid_count >= MAX_SCAN_ENTRIES_PER_BSSID {
         if let Some(victim) = aps
             .iter()
-            .filter(|(k, v)| k.0 == ap.bssid && in_rank > entry_rank(v))
-            .min_by_key(|(_, v)| entry_rank(v))
+            .filter(|(k, v)| k.0 == ap.bssid && k.2 == ap.channel && evictable(k, v))
+            .min_by_key(|(k, v)| entry_rank(k, v))
             .map(|(k, _)| k.clone())
         {
             victims.push(victim);
@@ -1862,8 +1873,8 @@ fn insert_scan_ap(
     if ch_count >= MAX_SCAN_ENTRIES_PER_CHANNEL {
         if let Some(victim) = aps
             .iter()
-            .filter(|(k, v)| k.2 == ap.channel && !victims.contains(k) && in_rank > entry_rank(v))
-            .min_by_key(|(_, v)| entry_rank(v))
+            .filter(|(k, v)| k.2 == ap.channel && !victims.contains(k) && evictable(k, v))
+            .min_by_key(|(k, v)| entry_rank(k, v))
             .map(|(k, _)| k.clone())
         {
             victims.push(victim);
@@ -1872,12 +1883,12 @@ fn insert_scan_ap(
         }
     }
 
-    // Global cap: evict weakest entry by (priority, security_rank, rssi)
+    // Global cap: evict the lowest-ranked non-pinned entry by (priority, pinned, SAE, rssi)
     if aps.len().saturating_sub(victims.len()) >= MAX_SCAN_ENTRIES {
         if let Some(victim) = aps
             .iter()
-            .filter(|(k, v)| !victims.contains(k) && in_rank > entry_rank(v))
-            .min_by_key(|(_, v)| entry_rank(v))
+            .filter(|(k, v)| !victims.contains(k) && evictable(k, v))
+            .min_by_key(|(k, v)| entry_rank(k, v))
             .map(|(k, _)| k.clone())
         {
             victims.push(victim);
@@ -1940,7 +1951,7 @@ mod tests {
             if i > 0 {
                 ap.channel = ((i % 11) + 1) as u8;
             }
-            insert_scan_ap(&mut aps, ap, &priority);
+            insert_scan_ap(&mut aps, ap, &priority, &[]);
         }
 
         // Regression: 4 spoofed Ch1 WPA2-PSK beacons copying (real_bssid, "HomeWiFi") with
@@ -1976,7 +1987,7 @@ mod tests {
                 capability: 0x0011,
                 beacons_seen: 1,
             };
-            insert_scan_ap(&mut aps, spoof_wpa2, &priority);
+            insert_scan_ap(&mut aps, spoof_wpa2, &priority, &[]);
         }
 
         // Now real 5 GHz WPA3-SAE AP arrives on Ch 36 with SAME (real_bssid, real_rsn)
@@ -2008,13 +2019,233 @@ mod tests {
             capability: 0x0011,
             beacons_seen: 1,
         };
-        insert_scan_ap(&mut aps, real_ap, &priority);
+        insert_scan_ap(&mut aps, real_ap, &priority, &[]);
 
         assert!(
             aps.values()
                 .any(|a| a.ssid == "HomeWiFi" && a.channel == 36 && a.bssid == real_bssid),
             "Priority 5 GHz SAE AP must never be shadowed or dropped by Ch 1 floods"
         );
+    }
+
+    fn mk_scan_ap(
+        bssid: [u8; 6],
+        ssid: &str,
+        channel: u8,
+        rssi_dbm: i8,
+        security: crate::ieee80211::WifiSecurity,
+        rsn_ie_raw: Vec<u8>,
+    ) -> ScannedAp {
+        ScannedAp {
+            bssid,
+            ssid: ssid.into(),
+            channel,
+            rssi_dbm,
+            security,
+            rsn_ie_raw,
+            rsn_mfpc: true,
+            rsn_mfpr: false,
+            rsn_psk_sha256: false,
+            wifi6_he: false,
+            he_bss_color: 0,
+            he_bss_color_disabled: false,
+            he_32bit_ba: false,
+            he_ack_enabled: false,
+            he_default_pe_dur: 0,
+            he_txop_rts_th: 0,
+            ht_cap: true,
+            ht_secondary_offset: 0,
+            vht_cap: false,
+            vht_chan_width: 0,
+            vht_center_ch: 0,
+            vht_center_ch1: 0,
+            wmm_supported: true,
+            beacon_interval: 100,
+            capability: 0x0011,
+            beacons_seen: 1,
+        }
+    }
+
+    fn scan_key(ap: &ScannedAp) -> ScanEntryKey {
+        (ap.bssid, ap.ssid.clone(), ap.channel, ap.rsn_ie_raw.clone())
+    }
+
+    fn has_entry(aps: &BTreeMap<ScanEntryKey, ScannedAp>, key: &ScanEntryKey) -> bool {
+        aps.contains_key(key)
+    }
+
+    const REAL_BSSID: [u8; 6] = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60];
+
+    /// Fill channel `ch` up to the per-channel quota with non-priority filler APs so later
+    /// inserts on that channel must evict.
+    fn fill_channel(aps: &mut BTreeMap<ScanEntryKey, ScannedAp>, ch: u8, rssi: i8) {
+        use crate::ieee80211::WifiSecurity;
+        for i in 0..MAX_SCAN_ENTRIES_PER_CHANNEL {
+            let ap = mk_scan_ap(
+                [0xaa, 0xbb, ch, i as u8, 0x01, 0x02],
+                &format!("Filler-{ch}-{i}"),
+                ch,
+                rssi,
+                WifiSecurity::Wpa3Sae,
+                vec![0x30, 0x02, 0x01, 0x00],
+            );
+            insert_scan_ap(aps, ap, &[], &[]);
+        }
+    }
+
+    #[test]
+    fn sae_claiming_ch1_spoofs_cannot_block_pinned_real_wpa2_ap() {
+        use crate::ieee80211::WifiSecurity;
+        let priority = vec!["HomeWiFi".to_string()];
+        let real_rsn = vec![0x30, 0x14, 0x01, 0x00, 0xaa];
+        let real = mk_scan_ap(REAL_BSSID, "HomeWiFi", 36, -70, WifiSecurity::Wpa2Psk, real_rsn);
+        let pinned = vec![scan_key(&real)];
+
+        let mut aps = BTreeMap::new();
+        // Ch 36 is already full of strong SAE-claiming entries: the real WPA2 AP must evict one.
+        fill_channel(&mut aps, 36, -30);
+        // 4 SAE-claiming spoofs with the real BSSID + SSID on Ch 1 (scanned before 5 GHz).
+        for j in 0..4u8 {
+            let spoof = mk_scan_ap(
+                REAL_BSSID,
+                "HomeWiFi",
+                1,
+                -20,
+                WifiSecurity::Wpa3Sae,
+                vec![0x30, 0x14, 0x01, 0x00, j],
+            );
+            insert_scan_ap(&mut aps, spoof, &priority, &pinned);
+        }
+        insert_scan_ap(&mut aps, real.clone(), &priority, &pinned);
+        assert!(has_entry(&aps, &scan_key(&real)), "pinned real WPA2 AP must be in the table");
+
+        // More spoofs afterwards (same channel, strong, SAE-claiming) must never evict it.
+        for j in 0..8u8 {
+            let spoof = mk_scan_ap(
+                REAL_BSSID,
+                "HomeWiFi",
+                36,
+                -20,
+                WifiSecurity::Wpa3Sae,
+                vec![0x30, 0x14, 0x02, 0x00, j],
+            );
+            insert_scan_ap(&mut aps, spoof, &priority, &pinned);
+        }
+        assert!(has_entry(&aps, &scan_key(&real)), "pinned entry must never be a victim");
+    }
+
+    #[test]
+    fn strong_wpa2_spoofs_cannot_evict_or_block_unpinned_real_sae_ap() {
+        use crate::ieee80211::WifiSecurity;
+        let priority = vec!["HomeWiFi".to_string()];
+        let real = mk_scan_ap(
+            REAL_BSSID,
+            "HomeWiFi",
+            36,
+            -62,
+            WifiSecurity::Wpa3Sae,
+            vec![0x30, 0x14, 0x01, 0x00, 0xaa],
+        );
+        let spoof = |j: u8| {
+            mk_scan_ap(
+                REAL_BSSID,
+                "HomeWiFi",
+                36,
+                -25,
+                WifiSecurity::Wpa2Psk,
+                vec![0x30, 0x14, 0x01, 0x00, j],
+            )
+        };
+
+        // Spoofs first: they fill the (bssid, channel) quota, the real SAE AP must still get in.
+        let mut aps = BTreeMap::new();
+        for j in 0..4u8 {
+            insert_scan_ap(&mut aps, spoof(j), &priority, &[]);
+        }
+        insert_scan_ap(&mut aps, real.clone(), &priority, &[]);
+        assert!(has_entry(&aps, &scan_key(&real)), "real SAE AP blocked by WPA2 spoofs");
+
+        // Real SAE AP first: later strong WPA2 spoofs must never evict it.
+        let mut aps = BTreeMap::new();
+        insert_scan_ap(&mut aps, real.clone(), &priority, &[]);
+        for j in 0..8u8 {
+            insert_scan_ap(&mut aps, spoof(j), &priority, &[]);
+        }
+        assert!(has_entry(&aps, &scan_key(&real)), "real SAE AP evicted by WPA2 spoofs");
+
+        // Same with a full channel: per-channel eviction must not pick the SAE AP either.
+        let mut aps = BTreeMap::new();
+        insert_scan_ap(&mut aps, real.clone(), &priority, &[]);
+        for i in 0..(2 * MAX_SCAN_ENTRIES_PER_CHANNEL) {
+            let ap = mk_scan_ap(
+                [0xcc, 0xdd, 0x00, i as u8, 0x01, 0x02],
+                "HomeWiFi",
+                36,
+                -25,
+                WifiSecurity::Wpa2Psk,
+                vec![0x30, 0x02, 0x01, 0x00],
+            );
+            insert_scan_ap(&mut aps, ap, &priority, &[]);
+        }
+        assert!(has_entry(&aps, &scan_key(&real)), "real SAE AP evicted by channel flood");
+    }
+
+    #[test]
+    fn pinned_tuple_copied_under_other_ssids_does_not_block_real_pinned_entry() {
+        use crate::ieee80211::WifiSecurity;
+        let priority = vec!["HomeWiFi".to_string()];
+        let real_rsn = vec![0x30, 0x14, 0x01, 0x00, 0xaa];
+        let real = mk_scan_ap(REAL_BSSID, "HomeWiFi", 36, -70, WifiSecurity::Wpa2Psk, real_rsn.clone());
+        let pinned = vec![scan_key(&real)];
+
+        let mut aps = BTreeMap::new();
+        // Attacker replays the pinned (bssid, channel, rsn) under 4 other SSIDs first.
+        for j in 0..4u8 {
+            let copy = mk_scan_ap(
+                REAL_BSSID,
+                &format!("Other-{j}"),
+                36,
+                -20,
+                WifiSecurity::Wpa3Sae,
+                real_rsn.clone(),
+            );
+            assert!(!pinned.contains(&scan_key(&copy)));
+            insert_scan_ap(&mut aps, copy, &priority, &pinned);
+        }
+        insert_scan_ap(&mut aps, real.clone(), &priority, &pinned);
+        assert!(has_entry(&aps, &scan_key(&real)), "copies under other SSIDs blocked the real AP");
+    }
+
+    #[test]
+    fn ch1_bssid_spoofs_do_not_consume_real_aps_quota_on_other_channel() {
+        use crate::ieee80211::WifiSecurity;
+        let priority = vec!["HomeWiFi".to_string()];
+        let real = mk_scan_ap(
+            REAL_BSSID,
+            "HomeWiFi",
+            36,
+            -70,
+            WifiSecurity::Wpa2Psk,
+            vec![0x30, 0x14, 0x01, 0x00, 0xaa],
+        );
+
+        // No pins: 4 stronger SAE-claiming spoofs with the real BSSID on Ch 1 come first.
+        let mut aps = BTreeMap::new();
+        for j in 0..4u8 {
+            let spoof = mk_scan_ap(
+                REAL_BSSID,
+                "HomeWiFi",
+                1,
+                -20,
+                WifiSecurity::Wpa3Sae,
+                vec![0x30, 0x14, 0x01, 0x00, j],
+            );
+            insert_scan_ap(&mut aps, spoof, &priority, &[]);
+        }
+        assert_eq!(aps.len(), 4);
+        insert_scan_ap(&mut aps, real.clone(), &priority, &[]);
+        assert!(has_entry(&aps, &scan_key(&real)), "per-(bssid, channel) quota must apply");
+        assert_eq!(aps.len(), 5, "no Ch 1 entry should have been evicted either");
     }
 
     #[test]

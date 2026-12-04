@@ -130,6 +130,9 @@ impl SharedState {
                 None => TrayBadge::Offline,
             };
         }
+        if self.mode == StackMode::Unknown {
+            return TrayBadge::Unknown;
+        }
         match (&self.status, self.mode) {
             (Some(st), _) if st.pairing_remaining_secs > 0 => TrayBadge::PairingOpen,
             (Some(_), _) => TrayBadge::Protected,
@@ -218,6 +221,9 @@ impl ksni::Tray for NexumTray {
                 None => "nexum: Bluetooth host starting…".into(),
             };
         }
+        if st.mode == StackMode::Unknown {
+            return "nexum: Bluetooth state unknown / transitioning".into();
+        }
         match (&st.status, &st.ble_status, st.mode) {
             (Some(s), _, _) if s.pairing_remaining_secs > 0 => {
                 format!("nexum: PAIRING OPEN ({}s)", s.pairing_remaining_secs)
@@ -273,6 +279,7 @@ impl ksni::Tray for NexumTray {
                 Some(b) => format!("Bluetooth (nexum-bthost) • {}", bthost_summary(b)),
                 None => "Bluetooth (nexum-bthost) • starting…".into(),
             },
+            (_, _, StackMode::Unknown) => "Bluetooth • state unknown / transitioning".into(),
             (Some(s), _, _) if s.pairing_remaining_secs > 0 => {
                 format!("Pairing Open ({}s remaining)", s.pairing_remaining_secs)
             }

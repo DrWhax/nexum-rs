@@ -348,7 +348,18 @@ pub enum WorkerToSup {
     LeaseV4(ValidatedLeaseV4),
     LeaseV4Expired { iface: String },
     LeaseV6(ValidatedLeaseV6),
-    LeaseV6Expired { iface: String },
+    /// Composed IPv6 DNS state (live RA RDNSS/DNSSL ∪ DHCPv6 Info-Reply, plus the live RA
+    /// captive portal URL) after a per-entry lifetime expiry, withdrawal, or DHCPv6 reply. Updates
+    /// ONLY the DNS/portal fields of the supervisor's existing IPv6 lease (never addresses or
+    /// routes); ignored when there is no IPv6 lease. Re-validated with
+    /// [`crate::ipv6::validate_v6_dns_fields`].
+    DnsV6 {
+        iface: String,
+        dns_servers: Vec<Ipv6Addr>,
+        search_domains: Vec<String>,
+        #[serde(default)]
+        captive_portal_url: Option<String>,
+    },
 }
 
 /// Send a JSON byte payload + up to 3 file descriptors over a `SOCK_SEQPACKET` / `SOCK_STREAM`
